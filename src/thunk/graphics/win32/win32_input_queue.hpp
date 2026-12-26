@@ -87,6 +87,22 @@ public:
         return captured_.load(std::memory_order_relaxed);
     }
 
+    // UI-thread-only flush emitting a synthetic PointerUp(button_mask=0) before capture/mode switches.
+    void FlushHeldButtons(HWND hwnd, bool was_relative, std::int64_t timestamp_ns = 0) noexcept {
+        if (held_buttons_ == 0) return;
+        DesktopInputEvent up{};
+        up.kind = DesktopInputKind::PointerUp;
+        up.timestamp_ns = (timestamp_ns != 0) ? timestamp_ns : SteadyTimeNs();
+        up.x = last_x_;
+        up.y = last_y_;
+        up.action_button = held_buttons_;
+        up.button_mask = 0;
+        up.is_relative = was_relative;
+        held_buttons_ = 0;
+        Push(up);
+        if (hwnd && ::GetCapture() == hwnd) ::ReleaseCapture();
+    }
+
     bool HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                        Win32PointerCaptureController* capture = nullptr) noexcept {
         DesktopInputEvent ev{};
@@ -129,16 +145,7 @@ public:
         };
 
         auto release_held_buttons = [&]() noexcept {
-            if (held_buttons_ != 0) {
-                DesktopInputEvent up{};
-                up.kind = DesktopInputKind::PointerUp;
-                up.timestamp_ns = ev.timestamp_ns;
-                up.x = last_x_; up.y = last_y_;
-                up.action_button = held_buttons_;
-                held_buttons_ = 0;
-                Push(up);
-                if (hwnd && ::GetCapture() == hwnd) ::ReleaseCapture();
-            }
+            FlushHeldButtons(hwnd, is_captured, ev.timestamp_ns);
         };
 
         auto release_all_held = [&]() noexcept {
@@ -173,6 +180,7 @@ public:
             case WM_RBUTTONDOWN:
             case WM_MBUTTONDOWN:
                 if (msg == WM_LBUTTONDOWN && capture && !is_captured && capture->GuestWantsCapture()) {
+                    FlushHeldButtons(hwnd, false, ev.timestamp_ns);
                     capture->ApplyCaptureOnUiThread(hwnd, true);
                 }
                 ev.kind = DesktopInputKind::PointerDown;
@@ -250,12 +258,16 @@ public:
                 }
                 if (wp == VK_MENU || wp == VK_LMENU || wp == VK_RMENU) {
                     if (was_down) return true;
+                    release_held_buttons();
                     if (capture && is_captured) {
                         capture->SetDesiredCapture(false);
                         capture->ForceReleaseOnUiThread();
                     }
                 }
-                if (wp == VK_ESCAPE && capture && is_captured) capture->ForceReleaseOnUiThread();
+                if (wp == VK_ESCAPE && !was_down) {
+                    release_held_buttons();
+                    if (capture && is_captured) capture->ForceReleaseOnUiThread();
+                }
                 const std::int32_t kc = TranslateWin32VkToAndroidKeyCode(wp, lp);
                 if (kc <= 0) return false;
                 ev.kind = DesktopInputKind::KeyDown;
@@ -294,17 +306,14 @@ public:
             }
             case WM_CAPTURECHANGED:
                 if (held_buttons_ != 0 && reinterpret_cast<HWND>(lp) != hwnd) {
-                    DesktopInputEvent up{};
-                    up.kind = DesktopInputKind::PointerUp;
-                    up.timestamp_ns = ev.timestamp_ns;
-                    up.x = last_x_; up.y = last_y_;
-                    up.action_button = held_buttons_;
-                    held_buttons_ = 0;
-                    Push(up);
+                    FlushHeldButtons(nullptr, is_captured, ev.timestamp_ns);
                 }
                 return true;
             case WM_ACTIVATEAPP:
-                if (wp == FALSE && capture) capture->ForceReleaseOnUiThread();
+                if (wp == FALSE) {
+                    release_held_buttons();
+                    if (capture) capture->ForceReleaseOnUiThread();
+                }
                 return false;
             case WM_KILLFOCUS:
                 ime_composing_.store(false, std::memory_order_release);

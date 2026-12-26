@@ -22,6 +22,9 @@
 | **AGDK 输入入口** | `classes4.dex` `GameActivity.processMotionEvent` (`0x230c4c`) 与 `libminecraftpe.so` `GameActivityEventsInit` (`0x12460068`) | `onGenericMotionEvent` 与 `onTouchEvent` 统一调用 `onTouchEventNative(JLandroid/view/MotionEvent;IIIIIJJIIIIIIFF)Z`，共 16 个参数：前 8 个整型/指针槽走 `x0..x7`，第 9..17 槽走 9 个 AAPCS64 栈槽（`action`, `eventTime`, `downTime`, `flags`, `metaState`, `actionButton`, `buttonState`, `classification`, `edgeFlags`），最后 2 个 `float`（`xPrecision`, `yPrecision`）走 `s0`/`s1`。 |
 | **输入源分流器** | `libminecraftpe.so` `main_android.cpp` `0x6b23914`..`0x6b239a8` | 引擎按 `MotionEvent.getSource()` 严格分流：<br/>- `0x2002`（`AINPUT_SOURCE_MOUSE = 8194`）→ `0xaa68680(ev, is_relative=false)`（绝对桌面鼠标）<br/>- `0x20004`（`AINPUT_SOURCE_MOUSE_RELATIVE = 131076`）或 `0x10004`（`TRACKBALL`）→ **`0xaa68680(ev, is_relative=true)`（3D FPS 相对视角旋转）**<br/>- `0x1002`（`AINPUT_SOURCE_TOUCHSCREEN = 4098`）→ `0x6b2da70(ev)`（触屏多指处理） |
 | **相对鼠标轴读取** | `libminecraftpe.so` `0xaa68680`..`0xaa68780` | 当 `is_relative == true`（`source == 0x20004`）时，引擎通过 `GameActivityPointerAxes_getAxisValue` 读取 **`AXIS_X (0)` 作为 `dx`**、**`AXIS_Y (1)` 作为 `dy`**，并直接喂入 `Mouse::feed`（`0x92b91ac` / `0x92b91d8`）；当 `action == 8`（`ACTION_SCROLL`）时读取 **`AXIS_VSCROLL (9)`** 并乘以 `120.0f`；按键状态读取 `buttonState`（`offset +44`：`BUTTON_PRIMARY=1`、`BUTTON_SECONDARY=2`、`BUTTON_TERTIARY=4`）。 |
+| **`MouseEvent` 动作表与悬停陷阱** | `libminecraftpe.so` `0x0aa68680` 与 `0x092a08d4`（`g_mouseHandler = 0x147ae080`） | 动作映射：`ACTION_MOVE (2) -> type=2`、`ACTION_HOVER_MOVE (7) -> type=3`、`ACTION_SCROLL (8) -> type=1`、`ACTION_DOWN/UP/BUTTON_PRESS/RELEASE -> type=4`。按键差分只读 `buttonState` 并对比 `[0x147ae080 + 0x20]`（`prev_buttonState`）。**关键不变量（`0x092a0b50..0x092a0b60`）**：绝对模式（`is_abs=1`）下若收到 `ACTION_MOVE (type=2)` 且 `buttonState == 0`，引擎会误判为触控板双指滚动；因此无按键悬停移动**必须**发送 `ACTION_HOVER_MOVE (7)`。 |
+| **原生混合裁决器 `MouseMapper::tick`** | `libminecraftpe.so` `0x092b9788` -> `MinecraftGame::vtable[+0x450]`（`0x0fe8b748` -> `0x108dd970`） | Android 版网易 `libminecraftpe.so` **原生内置了 `SOURCE_MOUSE (0x2002)` 的 Bedrock + Cocos2d 逐像素混合路由**：<br/>- 按键点击先调 `CocosUIManager::hitTest(x, y)`：命中 Cocos 控件时跳过 Bedrock 防止穿透，并通过 `vtable[+0x460]` 转译为 `GLViewImpl::handleTouchesBegin/End`（LMB `id=0`、RMB `id=1`）；未命中时走完整桌面 Bedrock 鼠标（含 RMB/MMB/Shift+Click）；<br/>- 悬停/拖拽走 Bedrock `0x201`（悬停高亮与物品 Tooltip）并经 `vtable[+0x468]` 驱动 `GLViewImpl::handleTouchesMove`；<br/>- 滚轮（`ACTION_SCROLL = 8`）命中 Cocos 时经 `vtable[+0x480]` -> `0x109abf3c` 驱动原生 Cocos `ScrollView` 滚轮滚动，未命中时走 Bedrock `0x203` 滚轮；整个过程 Bedrock 稳定保持 `InputMode::Mouse (1)`。 |
+| **网易 `0x14d748d4` 粘滞锁存缺陷** | `libminecraftpe.so` `0x092b98f8..0x092b9914`、`KeyboardMapper::tick` (`0x092b854c` / `0x092b8964`) 与 `MUI.SetCocosUIHasFocus` (`0x0ffad7c0`) | `MouseMapper::tick` 仅在鼠标**按下**（`action == 1`）时将 `hitTest(x, y)` 写入全局 `g_mouseDownHitCocosUI`（`0x14d748d4`，全二进制唯一写点 `0x092b9910`），抬起时**从不清零**；而 `MUI.SetCocosUIHasFocus` 在 Android 端为编译期空操作（no-op）。当 `0x14d748d4 == 1` 时，`MouseMapper::tick` 抑制 Bedrock `0x201` 悬停且 `KeyboardMapper::tick` 抑制全部 Bedrock 键盘映射（`WASD`/`Esc`/`E`），直到下一次 `SOURCE_MOUSE` 按下落在非 Cocos 像素（`hitTest == 0`）才会自然清零。 |
 
 ### 1.2 早期输入管线缺陷根因（设计动因）
 
@@ -215,19 +218,23 @@ public:
    - `axis == 28` (`AXIS_RELATIVE_Y`) → `relY`
 5. **`MotionEvent.getActionButton()I`** vs **`getButtonState()I`**（`jni_input_events.cpp`）：`NativeKbMouse` 下分离存储 `actionButton` 与 `buttonState`；`TouchEmulation` 下严格清零 `buttonState`/`actionButton`、锁定 `source = 4098`、`toolType = TOOL_TYPE_FINGER (1)`，仅发出合法 `ACTION_DOWN(0) -> ACTION_MOVE(2)* -> ACTION_UP(1)` 序列，并通过 `ICpuBackend::SetPendingFloatArgs(1.0f, 1.0f)` 传入 `precisionX/Y`。
 
-### 3.6 3 态上下文输入控制器、宿主权威 `Alt` 切换与游戏内 Cocos2d 弹窗检测（`include/nemc/runtime/input_context.hpp`）
+### 3.6 解耦「光标捕获」与「指针协议」的 3 态上下文控制器（`include/nemc/runtime/input_context.hpp`）
 
-由于 Android 版 `libminecraftpe.so` 的 `CocosUI` 仅监听 `SOURCE_TOUCHSCREEN (0x1002)`，而游戏内 3D 原版菜单（背包/箱子/暂停）需要完整桌面鼠标（`SOURCE_MOUSE 0x2002`），运行时在 L4 提供 `InputContextController` 统一调度 3 个清晰上下文状态：
+基于 1.1 节的 `libminecraftpe.so` 实证结论：引擎内 `MouseMapper::tick (0x092b9788)` 已完整支持 `SOURCE_MOUSE (0x2002)` 对 Bedrock + Cocos2d 混合界面的逐像素裁决，因此宿主侧严格将**光标捕获（`ShouldCapturePointer`）**与**指针协议（`PointerDispatchMode`）**解耦，由 L4 `InputContextController` 统一调度 3 个清晰状态（零二进制补丁）：
 
-| 状态 | 触发条件（默认 `Auto` 模式） | 光标与输入分派行为 |
-| ---- | ---------------------------- | ------------------ |
-| **State A：`Captured3DLook`** | `in_game && cursor_lock_requested && !alt_simulate_touch_active && !cocos_overlay_active && !text_editing_active` | Win32 RawInput + `ClipCursor` + `ShowCursor(FALSE)` + `SOURCE_MOUSE_RELATIVE (0x20004)` |
-| **State B：`FreeDesktopMouse`** | `in_game && !cursor_lock_requested && !alt_simulate_touch_active && !cocos_overlay_active`（`Esc`/背包/箱子/聊天） | 可见解锁光标 + `SOURCE_MOUSE (0x2002)`（悬停提示、右键分半、Shift 快移、滚轮） |
-| **State C：`FreeTouchPointer`** | `!in_game`（Cocos2d 大厅与首次控制方式弹窗）、游戏内按下 `Alt` 切触控，或游戏内 Cocos2d 模态弹窗激活（`cocos_overlay_active`） | 可见解锁光标 + 左键点击/拖拽发送 `SOURCE_TOUCHSCREEN (0x1002)`（`TOOL_TYPE_FINGER`, `buttonState=0`），同时保持 `hasHardwareKeyboard() == true` 使 `WASD`/热键始终生效 |
+| 状态 | 触发条件（默认 `Auto` 模式） | 光标与 AGDK 协议字段 | 交互行为与设计依据 |
+| ---- | ---------------------------- | -------------------- | ------------------ |
+| **State A：`Captured3DLook`** | `in_game && cursor_lock_requested && !cocos_overlay_active && !alt_simulate_touch_active && !text_editing_active` | Win32 RawInput + `ClipCursor` + `ShowCursor(FALSE)`；`SOURCE_MOUSE_RELATIVE (0x20004)`、`toolType = 3` | 360° 原始相对 FPS 视角、完整 LMB/RMB/MMB 与快捷栏滚轮，保持 `InputMode::Mouse` |
+| **State B：`FreeDesktopMouse`** | `in_game && (!cursor_lock_requested \|\| cocos_overlay_active) && !alt_simulate_touch_active`（含 `Esc` 暂停、暂停+Cocos 叠加、背包/箱子/合成、设置、聊天、Mod 设置及游戏内 Cocos 模态弹窗） | 可见解锁光标；**无条件**发送 `SOURCE_MOUSE (0x2002)`、`toolType = 3`、`ACTION_HOVER_MOVE (7)`（绝不用 `buttonState==0` 的 `ACTION_MOVE`）、`ACTION_SCROLL (8)` 与完整 LMB/RMB/MMB | 原生桌面 Bedrock 体验（悬停高亮、物品 Tooltip、右键分半、中键、Shift+Click、滚轮），同时由 `MouseMapper::tick` 经 `CocosUIManager::hitTest` 原生转译 Cocos 点击/拖拽/滚轮且绝不穿透；`cocos_overlay_active` **仅解除 3D 光标锁定**（`Captured3DLook -> FreeDesktopMouse`），绝不降级为触屏模拟 |
+| **State C：`FreeTouchPointer`** | `!in_game`（Cocos2d 大厅与首次控制方式弹窗）、游戏内手动 `Alt` 切触控，或 `F8 -> Force Touch` | 可见解锁光标；`SOURCE_TOUCHSCREEN (0x1002)`、`toolType = 1`、`buttonState = 0`（左键点击/拖拽），同时保持 `hasHardwareKeyboard() == true` 使 `WASD`/热键始终生效 | 保持 `!in_game` 大厅在触屏协议下运行，使点击大厅「开始游戏」绝不触发 `0x14d748d4` 粘滞锁存，保障进世界首帧 `WASD`/`Esc` 立即可用；`Alt` 仍提供面向纯触控模组手势的即时热切换 |
 
-- **宿主权威 `Alt` 切换与防重锁**：游戏内按非重复裸 `Alt` 时，由 `Win32InputQueue` 在 UI 线程即刻调用 `SetDesiredCapture(false)` 与 `ForceReleaseOnUiThread()`，并由 `InputContextController` 原子翻转 `alt_simulate_touch_active_` 且吞掉发往 Guest 的裸 `Alt` 键事件，彻底消除 Guest 异或锁存反转与紧随点击误重锁问题；`win32_window.hpp` 继续拦截 `SC_KEYMENU` 阻止 Windows 菜单栏夺焦，同时放行 `Alt+F4`/`Alt+Tab`/`Alt+Space`。
-- **游戏内 Cocos2d 弹窗自动识别**：Python 轻量桥接监听 `GUI.ui_mgr.ingame_ui_stack` 与 `DeviceInputManager.switch_game_mouse_mode`，通过 `MainActivity.setRuntimeMsg` / `SetCocosUIHasFocus` 通知 `FakeJvm::SetCocosIngameOverlayActive(bool)`；有模态指引或模组弹窗打开时在 `Auto` 模式下强制进入 `FreeTouchPointer`，覆盖 `Captured3DLook` 与 `FreeDesktopMouse`。
-- **`F8` 三态手动覆写与极简标题**：按 `F8` 循环切换 `Auto` → `Force Touch` → `Force Mouse` → `Auto`（模式变更输出结构化日志）；窗口标题保持极简，加载中显示 `NEMC-Dev-Runner | <W>x<H> | Loading...`，稳态显示 `NEMC-Dev-Runner | <FPS> FPS | <W>x<H>`。
+- **宿主权威 `Alt` 切换与 `Esc` 无条件复位**：游戏内按非重复裸 `Alt` 时，由 `Win32InputQueue` 在 UI 线程先冲洗按住按键再调用 `SetDesiredCapture(false)` / `ForceReleaseOnUiThread()`，`InputContextController` 原子翻转 `alt_simulate_touch_active_` 并吞掉发往 Guest 的裸 `Alt` 键事件；按下 `Esc` 时**无条件**清零 `alt_simulate_touch_active_`（不受 `cocos_overlay_active_` 阻断），确保暂停与混合界面稳定回到 `FreeDesktopMouse`；`win32_window.hpp` 拦截 `SC_KEYMENU` 阻止 Windows 菜单栏夺焦，同时放行 `Alt+F4`/`Alt+Tab`/`Alt+Space`。
+- **窄化的游戏内 Cocos2d 模态解构钩子（`src/runtime/scripts/runtime_hooks.hpp`）**：仅钩挂 `UIManager` 的 `ingame_ui_stack` 模态可见性以在 `hud_screen` 上覆盖模态 Cocos 弹窗时解除 3D 捕获（`Captured3DLook -> FreeDesktopMouse`）；已移除将 `DeviceInputManager.switch_game_mouse_mode(True)` 误映射为 `cocos_overlay(True)` 的缺陷钩子以及无效的 `MUI.SetCocosUIHasFocus(False)` 空操作调用。
+- **协议纯净度与跨状态粘连冲洗（`main_activity_bridge.cpp`、`jni_input_events.cpp`、`win32_input_queue.hpp`、`win32_window.hpp`）**：
+  - `!touch_mode` 下无条件输出 `SOURCE_MOUSE (0x2002)` 或 `SOURCE_MOUSE_RELATIVE (0x20004)` 且 `toolType = 3`，消除静默回退到 `SOURCE_TOUCHSCREEN` 导致 Bedrock 切入 `InputMode::Touch` 的隐患；
+  - 发生 `Mouse <-> Touch` 或 `Captured <-> Free` 切换时，Win32 UI 线程（`FlushHeldButtons`）与 L3 `MainActivityBridge` 协同完成按键/触点冲洗：离开鼠标态按住按键时补发原鼠标源 `ACTION_UP (1)` 且 `buttonState = 0` 清空引擎 `[0x147ae080 + 0x20]`，离开触控态按住手指时补发 `SOURCE_TOUCHSCREEN` `ACTION_CANCEL (3)`。
+- **网易 `0x14d748d4` 粘滞边界说明（零补丁取舍）**：在游戏内混合界面点击 Bedrock 区域（如暂停界面「继续游戏」、背包、设置）均满足 `hitTest == 0`，`0x14d748d4` 保持 `0`；仅当点击某个直接关闭自身并跳过暂停菜单退回 3D `hud_screen` 的 Cocos 模态「关闭」按钮时，`0x14d748d4` 会保持 `1` 直到玩家在 3D 画面上左键点击一次重捕获（`hitTest == 0` 立即自然清零）。运行时不注入虚假鼠标点击或二进制内存补丁，以最小侵入保证引擎行为纯粹可预期。
+- **`F8` 三态手动覆写与极简标题**：按 `F8` 循环切换 `Auto` → `Force Touch` → `Force Mouse` → `Auto`（模式变更输出结构化日志，徽章分别为 `[Lobby Touch]` / `[Touch | Alt回鼠标]` / `[KB+Mouse | Alt切触控]` / `[Force Touch | F8]` / `[Force Mouse | F8]`）；窗口标题保持极简，加载中显示 `NEMC-Dev-Runner | <W>x<H> | Loading...`，稳态显示 `NEMC-Dev-Runner | <FPS> FPS | <W>x<H>`。
 
 ### 3.7 按需 Win32 中文输入法（IME）、双路文本框与剪贴板桥接
 
@@ -249,6 +256,6 @@ public:
 
 | 验证项 | 验证方式 | 通过标准 |
 | ------ | -------- | -------- |
-| **单元测试 (`test_m10_live.cpp`)** | 校验 `NativeKbMouseTranslator` 在锁定态（`is_relative=true`）生成 `source=0x20004`、`x=dx`、`y=dy`、`actionButton!=0`；非锁定态生成 `source=0x2002`；`F8` 热切换至 `TouchEmulation` 生成 `source=0x1002` 且禁用指针捕获。 | CTest 100% PASS |
+| **单元测试 (`test_m10_live.cpp`、`test_ux_input_cli.cpp`)** | 校验 `Captured3DLook`（`0x20004`、`toolType=3`）、`FreeDesktopMouse`（`0x2002`、`toolType=3`、`ACTION_HOVER_MOVE=7`、`ACTION_SCROLL=8`、LMB/RMB/MMB 与混合 Cocos+Pause 保持鼠标态）、`FreeTouchPointer`（大厅 `!in_game` / `Alt` / `F8` -> `0x1002`、`toolType=1`）、`Esc` 无条件清 `Alt`，以及 `Mouse <-> Touch` 与 `Captured <-> Free` 跨协议按键/触点冲洗。 | CTest 100% PASS |
 | **反锁死安全测试** | 模拟 `lockCursor()` -> `WM_KILLFOCUS` / `VK_ESCAPE` / `WM_CLOSE` 序列，验证 `IsPointerCaptured()` 立即归 `false` 且 `ShowCursor` 状态无计数漂移。 | CTest 100% PASS |
 | **真包实机交互验收** | 启动本地开发版 `dev_launcher.apk` 进入 3D 世界，确认进入世界自动隐藏并锁定光标、360° 自由旋转镜头无边界卡顿、左键破坏/右键放置/滚轮切栏正常、按 `Esc` 立即释放并显示桌面光标、切出窗口 (`Alt+Tab`) 光标不丢失。 | 手动与自动化闭环通过 |

@@ -40,7 +40,7 @@ void TestThreeStateInputAndAltTransitions() {
     EXPECT(!ctrl.ShouldCapturePointer());
     EXPECT(ctrl.PointerDispatchMode() == nemc::InputMode::TouchEmulation);
     EXPECT(ctrl.HardwareKeyboardMode() == nemc::InputMode::NativeKbMouse);
-    EXPECT(ctrl.TitleModeBadge() == "[CocosUI Touch]");
+    EXPECT(ctrl.TitleModeBadge() == "[Lobby Touch]");
 
     // 2. In-game 3D look (lockCursor == true): State A Captured3DLook.
     ctrl.SyncRuntimeContext(true, true, 10'000'000LL, "hud_screen");
@@ -71,7 +71,7 @@ void TestThreeStateInputAndAltTransitions() {
     EXPECT(!ctrl.ShouldCapturePointer());
     EXPECT(ctrl.PointerDispatchMode() == nemc::InputMode::TouchEmulation);
     EXPECT(ctrl.HardwareKeyboardMode() == nemc::InputMode::NativeKbMouse);
-    EXPECT(ctrl.TitleModeBadge() == "[Touch | Alt回视角]");
+    EXPECT(ctrl.TitleModeBadge() == "[Touch | Alt回鼠标]");
 
     // Spurious Guest lockCursor() while staying on hud_screen must NOT cancel Host Alt touch.
     ctrl.SyncRuntimeContext(true, false, 65'000'000LL, "hud_screen");
@@ -117,13 +117,13 @@ void TestThreeStateInputAndAltTransitions() {
     ctrl.SyncRuntimeContext(true, false, 320'000'000LL, "hud_screen");
     EXPECT(!ctrl.alt_simulate_touch_active() && ctrl.CurrentState() == InputContextState::FreeDesktopMouse);
 
-    // 7. Cocos2d in-game modal (e.g. novice guide) forces FreeTouchPointer over both 3D look and Esc mouse.
+    // 7. Cocos2d in-game modal unlocks 3D capture to FreeDesktopMouse while preserving NativeKbMouse protocol.
     ctrl.SyncRuntimeContext(true, true, 400'000'000LL, "hud_screen", /*cocos_overlay_active=*/true);
-    EXPECT(ctrl.CurrentState() == InputContextState::FreeTouchPointer);
+    EXPECT(ctrl.CurrentState() == InputContextState::FreeDesktopMouse);
     EXPECT(!ctrl.ShouldCapturePointer());
-    EXPECT(ctrl.PointerDispatchMode() == nemc::InputMode::TouchEmulation);
+    EXPECT(ctrl.PointerDispatchMode() == nemc::InputMode::NativeKbMouse);
     ctrl.SyncRuntimeContext(true, false, 420'000'000LL, "pause_screen", /*cocos_overlay_active=*/true);
-    EXPECT(ctrl.CurrentState() == InputContextState::FreeTouchPointer);
+    EXPECT(ctrl.CurrentState() == InputContextState::FreeDesktopMouse);
     ctrl.SyncRuntimeContext(true, true, 440'000'000LL, "hud_screen", /*cocos_overlay_active=*/false);
     EXPECT(ctrl.CurrentState() == InputContextState::Captured3DLook);
 
@@ -141,7 +141,7 @@ void TestThreeStateInputAndAltTransitions() {
 
     EXPECT(ctrl.CycleOverrideMode() == InputOverrideMode::Auto);
     EXPECT(ctrl.CurrentState() == InputContextState::FreeTouchPointer);
-    EXPECT(ctrl.TitleModeBadge() == "[CocosUI Touch]");
+    EXPECT(ctrl.TitleModeBadge() == "[Lobby Touch]");
 }
 
 void TestFreeTouchPointerDispatchesTouchWhileKeepingKeyboardLive() {

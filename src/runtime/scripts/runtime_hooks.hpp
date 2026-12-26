@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Private L4 helper staging the cross-mode Cocos2d overlay and optional watermark Python hook.
+// Private L4 helper staging the Cocos2d modal cursor-unlock and optional watermark Python hook.
 // Dispatched via MainActivity.nativeJsCall after Engine Ready and refreshed upon entering a world.
 #pragma once
 
@@ -15,7 +15,7 @@ inline std::filesystem::path StageRuntimeHookScript(const RuntimePaths& paths,
                                                     bool hide_dev_watermark) {
     return WriteStagedScript(paths, "nemc_runtime_hooks.py", [&](std::ostream& ofs) {
         ofs << R"py(import sys
-_nemc_ov = {'last': None, 'mouse': False, 'rfn': None, 'scanned': False}
+_nemc_ov = {'last': None, 'rfn': None, 'scanned': False}
 _nemc_toast_cls = None
 for _tm in ('gui_2d.ui.common.CommonToast', 'gui_2d.ui.common.toast.CommonToast'):
     try:
@@ -53,11 +53,6 @@ def _nemc_notify_overlay(active):
     v = bool(active)
     if _nemc_ov['last'] is v: return
     _nemc_ov['last'] = v
-    if not v:
-        try:
-            import MUI
-            if hasattr(MUI, 'SetCocosUIHasFocus'): MUI.SetCocosUIHasFocus(False)
-        except Exception: pass
     if not _nemc_ov['scanned']:
         _nemc_ov['scanned'] = True
         for _m in list(sys.modules.values()):
@@ -75,31 +70,8 @@ def _nemc_sync_overlay(um):
     try:
         _stk = getattr(um, 'ingame_ui_stack', None)
         _has_modal = any(_nemc_is_modal_ingame_gui(_x) for _x in (_stk or ()))
-        if not _has_modal:
-            _nemc_ov['mouse'] = False
         _nemc_notify_overlay(_has_modal)
     except Exception: pass
-try:
-    from gui_2d.manager.DeviceInputManager import DeviceInputManager as _DIM
-    if not getattr(_DIM, '_nemc_ov_hooked', False) and hasattr(_DIM, 'switch_game_mouse_mode'):
-        _orig_sw = _DIM.switch_game_mouse_mode
-        def _w_sw(self, flag, *a, **kw):
-            _nemc_ov['mouse'] = bool(flag)
-            if flag:
-                _nemc_notify_overlay(True)
-            else:
-                _um = None
-                for _gn in ('gui_2d.GUI', 'GUI'):
-                    _gm = sys.modules.get(_gn)
-                    if _gm is not None and getattr(_gm, 'ui_mgr', None) is not None:
-                        _um = _gm.ui_mgr
-                        break
-                if _um is not None: _nemc_sync_overlay(_um)
-                else: _nemc_notify_overlay(False)
-            return _orig_sw(self, flag, *a, **kw)
-        _DIM.switch_game_mouse_mode = _w_sw
-        _DIM._nemc_ov_hooked = True
-except Exception: pass
 try:
     from gui_2d.manager.UIManager import UIManager as _UM
     if not getattr(_UM, '_nemc_ov_hooked', False):

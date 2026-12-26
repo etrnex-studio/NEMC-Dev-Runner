@@ -8,6 +8,8 @@
 #include "nemc/common/launch_mode.hpp"
 #include "nemc/common/runtime_paths.hpp"
 #include "nemc/jit/cpu_backend.hpp"
+#include "nemc/jni/fake_jvm.hpp"
+#include "nemc/jni/main_activity_bridge.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
 #include "nemc/runtime/cli_options.hpp"
 #include "nemc/runtime/engine.hpp"
@@ -19,9 +21,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -37,124 +42,215 @@ std::string ReadFileText(const std::filesystem::path& p) {
 }
 
 void TestDirectDefaultAndSmartCliModes() {
-    // 1. Bare APK defaults to Direct (official OS passthrough), vanilla update UI & watermark intact.
-    auto bare = ParseCliArgs({"nemc-dev-runner", "dev.apk"});
-    EXPECT(bare.ok() && bare.value().command == CliCommand::Run);
-    EXPECT(bare.value().options.launch_mode == LaunchMode::Direct);
-    EXPECT(!bare.value().options.hide_launcher_update_ui);
-    EXPECT(!bare.value().options.hide_dev_watermark);
+    auto ok = [](const std::vector<std::string_view>& a) {
+        auto r = ParseCliArgs(a);
+        EXPECT(r.ok());
+        return r.value();
+    };
+    const auto bare = ok({"nemc-dev-runner", "dev.apk"});
+    EXPECT(bare.command == CliCommand::Run && bare.options.launch_mode == LaunchMode::Direct);
+    EXPECT(!bare.options.hide_launcher_update_ui && !bare.options.hide_dev_watermark);
 
-    // 2. Explicit --mode direct; legacy aliases rejected cleanly.
-    auto direct_expl = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--mode", "direct"});
-    EXPECT(direct_expl.ok() && direct_expl.value().options.launch_mode == LaunchMode::Direct);
-    EXPECT(!direct_expl.value().options.hide_launcher_update_ui);
+    const auto direct_expl = ok({"nemc-dev-runner", "dev.apk", "--mode", "direct"});
+    EXPECT(direct_expl.options.launch_mode == LaunchMode::Direct && !direct_expl.options.hide_launcher_update_ui);
     EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--mode", "official"}).ok());
 
-    // 3. --world / --new-world auto-select SkipLobby when mode unset.
-    auto w = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--world", "sandbox"});
-    EXPECT(w.ok() && w.value().options.launch_mode == LaunchMode::SkipLobby);
-    EXPECT(w.value().options.hide_launcher_update_ui);
-    EXPECT(w.value().options.world_id == "sandbox");
+    const auto w = ok({"nemc-dev-runner", "dev.apk", "--world", "sandbox"});
+    EXPECT(w.options.launch_mode == LaunchMode::SkipLobby && w.options.hide_launcher_update_ui &&
+           w.options.world_id == "sandbox");
+    EXPECT(ok({"nemc-dev-runner", "dev.apk", "--world"}).options.launch_mode == LaunchMode::SkipLobby);
+    const auto nw = ok({"nemc-dev-runner", "dev.apk", "--new-world", "slot_a"});
+    EXPECT(nw.options.launch_mode == LaunchMode::SkipLobby && nw.options.world_id.empty());
 
-    auto wb = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--world"});
-    EXPECT(wb.ok() && wb.value().options.launch_mode == LaunchMode::SkipLobby);
+    const auto dw = ok({"nemc-dev-runner", "dev.apk", "--mode", "direct", "--world", "s"});
+    EXPECT(dw.options.launch_mode == LaunchMode::Direct && !dw.options.hide_launcher_update_ui);
 
-    auto nw = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--new-world", "slot_a"});
-    EXPECT(nw.ok() && nw.value().options.launch_mode == LaunchMode::SkipLobby);
-    EXPECT(nw.value().options.world_id.empty());
-
-    // 4. Explicit --mode direct is NOT overridden by --world.
-    auto direct_world = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--mode", "direct", "--world", "s"});
-    EXPECT(direct_world.ok() && direct_world.value().options.launch_mode == LaunchMode::Direct);
-    EXPECT(!direct_world.value().options.hide_launcher_update_ui);
-
-    // 5. --skip-lobby selects lightweight SkipLobby (offline_cocos_gui=false); --ingame-ui opts in.
-    auto sl = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--skip-lobby"});
-    EXPECT(sl.ok() && sl.value().options.launch_mode == LaunchMode::SkipLobby);
-    EXPECT(sl.value().options.hide_launcher_update_ui);
-    EXPECT(!sl.value().options.offline_cocos_gui);
-    EXPECT(!nemc::runtime::ShouldBootstrapOfflineCocosGui(LaunchMode::SkipLobby, sl.value().options.offline_cocos_gui));
-
-    auto sl_ui = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--skip-lobby", "--ingame-ui"});
-    EXPECT(sl_ui.ok() && sl_ui.value().options.offline_cocos_gui);
-    EXPECT(nemc::runtime::ShouldBootstrapOfflineCocosGui(LaunchMode::SkipLobby, sl_ui.value().options.offline_cocos_gui));
+    const auto sl = ok({"nemc-dev-runner", "dev.apk", "--skip-lobby"});
+    EXPECT(sl.options.launch_mode == LaunchMode::SkipLobby && sl.options.hide_launcher_update_ui &&
+           !sl.options.offline_cocos_gui &&
+           !nemc::runtime::ShouldBootstrapOfflineCocosGui(LaunchMode::SkipLobby, sl.options.offline_cocos_gui));
+    const auto sl_ui = ok({"nemc-dev-runner", "dev.apk", "--skip-lobby", "--ingame-ui"});
+    EXPECT(sl_ui.options.offline_cocos_gui &&
+           nemc::runtime::ShouldBootstrapOfflineCocosGui(LaunchMode::SkipLobby, sl_ui.options.offline_cocos_gui));
     EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--skip-lobby", "--no-ingame-ui"}).ok());
+    const auto sl_show = ok({"nemc-dev-runner", "dev.apk", "--skip-lobby", "--show-update-ui"});
+    EXPECT(sl_show.options.launch_mode == LaunchMode::SkipLobby && !sl_show.options.hide_launcher_update_ui);
 
-    auto sl_show = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--skip-lobby", "--show-update-ui"});
-    EXPECT(sl_show.ok() && sl_show.value().options.launch_mode == LaunchMode::SkipLobby);
-    EXPECT(!sl_show.value().options.hide_launcher_update_ui);
-
-    // 6. --no-watermark opts into watermark suppression across any launch mode.
-    auto nw_direct = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--no-watermark"});
-    EXPECT(nw_direct.ok() && nw_direct.value().options.launch_mode == LaunchMode::Direct);
-    EXPECT(nw_direct.value().options.hide_dev_watermark);
-
-    auto nw_proxy = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--proxy", "--no-watermark"});
-    EXPECT(nw_proxy.ok() && nw_proxy.value().options.launch_mode == LaunchMode::Proxy);
-    EXPECT(nw_proxy.value().options.hide_dev_watermark);
-    EXPECT(!nw_proxy.value().options.hide_launcher_update_ui);
+    const auto nw_d = ok({"nemc-dev-runner", "dev.apk", "--no-watermark"});
+    EXPECT(nw_d.options.launch_mode == LaunchMode::Direct && nw_d.options.hide_dev_watermark);
+    const auto nw_p = ok({"nemc-dev-runner", "dev.apk", "--proxy", "--no-watermark"});
+    EXPECT(nw_p.options.launch_mode == LaunchMode::Proxy && nw_p.options.hide_dev_watermark &&
+           !nw_p.options.hide_launcher_update_ui);
 }
 
 void TestMinimalistWindowTitleFormatting() {
     using nemc::runtime::FormatInitialWindowTitle;
     using nemc::runtime::FormatLiveWindowTitle;
-
-    EXPECT(FormatInitialWindowTitle(1280, 720) == "NEMC-Dev-Runner | 1280x720 | Loading...");
-    EXPECT(FormatLiveWindowTitle(0.0, 1280, 720, false) == "NEMC-Dev-Runner | 1280x720 | Loading...");
-    EXPECT(FormatLiveWindowTitle(301.6, 1280, 720, true) == "NEMC-Dev-Runner | 302 FPS | 1280x720");
-    EXPECT(FormatLiveWindowTitle(119.4, 1920, 1080, true) == "NEMC-Dev-Runner | 119 FPS | 1920x1080");
+    EXPECT(FormatInitialWindowTitle(1280, 720) == "NEMC-Dev-Runner | 1280x720 | Loading..." &&
+           FormatLiveWindowTitle(0.0, 1280, 720, false) == "NEMC-Dev-Runner | 1280x720 | Loading..." &&
+           FormatLiveWindowTitle(301.6, 1280, 720, true) == "NEMC-Dev-Runner | 302 FPS | 1280x720" &&
+           FormatLiveWindowTitle(119.4, 1920, 1080, true) == "NEMC-Dev-Runner | 119 FPS | 1920x1080");
     const std::string steady = FormatLiveWindowTitle(60.0, 1280, 720, true);
-    EXPECT(steady.find("p95") == std::string::npos);
-    EXPECT(steady.find("InGame") == std::string::npos);
-    EXPECT(steady.find("WGL") == std::string::npos);
+    EXPECT(steady.find("p95") == std::string::npos && steady.find("InGame") == std::string::npos &&
+           steady.find("WGL") == std::string::npos);
 }
 
 void TestHostAuthoritativeAltAndEditKeySwallow() {
     using namespace nemc::runtime;
+    using S = InputContextState;
 
     InputContextController ctrl(nemc::InputMode::NativeKbMouse);
+    // Lobby (!in_game) stays FreeTouchPointer so clicking Lobby Play never sets 0x14d748d4 latch.
+    ctrl.SyncRuntimeContext(false, false, 500'000LL);
+    EXPECT(ctrl.CurrentState() == S::FreeTouchPointer && !ctrl.ShouldCapturePointer() &&
+           ctrl.PointerDispatchMode() == nemc::InputMode::TouchEmulation &&
+           ctrl.HardwareKeyboardMode() == nemc::InputMode::NativeKbMouse &&
+           ctrl.TitleModeBadge() == "[Lobby Touch]");
+
     ctrl.SyncRuntimeContext(true, true, 1'000'000LL, "hud_screen", false);
+    EXPECT(ctrl.CurrentState() == S::Captured3DLook && ctrl.ShouldCapturePointer() &&
+           ctrl.TitleModeBadge() == "[KB+Mouse | Alt切触控]");
+
+    // Cocos modal over hud_screen or ESC Pause hybrid overlay stays FreeDesktopMouse (NEVER FreeTouchPointer).
+    ctrl.SyncRuntimeContext(true, true, 1'200'000LL, "hud_screen", true);
+    EXPECT(ctrl.CurrentState() == S::FreeDesktopMouse && !ctrl.ShouldCapturePointer() &&
+           ctrl.PointerDispatchMode() == nemc::InputMode::NativeKbMouse);
+    ctrl.SyncRuntimeContext(true, false, 1'400'000LL, "pause_screen", true);
+    EXPECT(ctrl.CurrentState() == S::FreeDesktopMouse && ctrl.PointerDispatchMode() == nemc::InputMode::NativeKbMouse);
+    ctrl.SyncRuntimeContext(true, true, 1'600'000LL, "hud_screen", false);
+    EXPECT(ctrl.CurrentState() == S::Captured3DLook);
 
     nemc::DesktopInputEvent alt_down{.kind = nemc::DesktopInputKind::KeyDown, .key_code = kAndroidKeyCodeAltLeft};
     nemc::DesktopInputEvent alt_up{.kind = nemc::DesktopInputKind::KeyUp, .key_code = kAndroidKeyCodeAltLeft};
+    nemc::DesktopInputEvent esc_down{.kind = nemc::DesktopInputKind::KeyDown, .key_code = kAndroidKeyCodeEscape};
     nemc::DesktopInputEvent key_w{.kind = nemc::DesktopInputKind::KeyDown, .key_code = 51};
+    EXPECT(ctrl.ShouldSwallowGuestKeyEvent(alt_down) && ctrl.ShouldSwallowGuestKeyEvent(alt_up) &&
+           !ctrl.ShouldSwallowGuestKeyEvent(key_w));
 
-    // Bare Alt is swallowed in Auto in-game mode so Guest's internal XOR latch never drifts.
-    EXPECT(ctrl.ShouldSwallowGuestKeyEvent(alt_down));
-    EXPECT(ctrl.ShouldSwallowGuestKeyEvent(alt_up));
-    EXPECT(!ctrl.ShouldSwallowGuestKeyEvent(key_w));
-
-    // Immediate toggle without Guest unlockCursor().
+    // Alt toggle -> FreeTouchPointer; Esc unconditionally clears Alt even when cocos_overlay_active==true.
     ctrl.ObserveInputEvent(alt_down, 2'000'000LL);
-    EXPECT(ctrl.alt_simulate_touch_active());
-    EXPECT(!ctrl.ShouldCapturePointer());
-    EXPECT(ctrl.PointerDispatchMode() == nemc::InputMode::TouchEmulation);
+    EXPECT(ctrl.alt_simulate_touch_active() && !ctrl.ShouldCapturePointer() &&
+           ctrl.PointerDispatchMode() == nemc::InputMode::TouchEmulation &&
+           ctrl.TitleModeBadge() == "[Touch | Alt回鼠标]");
+    ctrl.SyncRuntimeContext(true, false, 2'200'000LL, "pause_screen", true);
+    ctrl.ObserveInputEvent(esc_down, 2'400'000LL);
+    EXPECT(!ctrl.alt_simulate_touch_active() && ctrl.CurrentState() == S::FreeDesktopMouse);
 
-    // Non-HUD menu exit + lockCursor() resets Alt cleanly back to 3D look.
+    // WindowFocus lost and non-HUD -> HUD lockCursor() both clear Alt cleanly.
+    ctrl.ObserveInputEvent(alt_down, 2'600'000LL);
+    EXPECT(ctrl.alt_simulate_touch_active());
+    ctrl.ObserveInputEvent({.kind = nemc::DesktopInputKind::WindowFocus, .focused = false}, 2'800'000LL);
+    EXPECT(!ctrl.alt_simulate_touch_active());
     ctrl.SyncRuntimeContext(true, false, 3'000'000LL, "inventory_screen", false);
-    EXPECT(!ctrl.alt_simulate_touch_active());
     ctrl.ObserveInputEvent(alt_down, 4'000'000LL);
-    EXPECT(ctrl.alt_simulate_touch_active());
     ctrl.SyncRuntimeContext(true, true, 5'000'000LL, "hud_screen", false);
-    EXPECT(!ctrl.alt_simulate_touch_active());
-    EXPECT(ctrl.CurrentState() == InputContextState::Captured3DLook);
+    EXPECT(!ctrl.alt_simulate_touch_active() && ctrl.CurrentState() == S::Captured3DLook);
 
-    // Out-of-game or F8 override does not swallow Alt.
+    // F8 override + EditKeyMask.
     ctrl.SyncRuntimeContext(false, false, 6'000'000LL);
     EXPECT(!ctrl.ShouldSwallowGuestKeyEvent(alt_down));
     ctrl.SyncRuntimeContext(true, true, 7'000'000LL, "hud_screen");
-    EXPECT(ctrl.CycleOverrideMode() == InputOverrideMode::ForceTouch);
-    EXPECT(!ctrl.ShouldSwallowGuestKeyEvent(alt_down));
-
-    // Edit key mask tracks consumed KeyDown/KeyUp pairs cleanly.
+    EXPECT(ctrl.CycleOverrideMode() == InputOverrideMode::ForceTouch && !ctrl.ShouldSwallowGuestKeyEvent(alt_down));
+    EXPECT(ctrl.CycleOverrideMode() == InputOverrideMode::ForceMouse && ctrl.CurrentState() == S::Captured3DLook);
     EditKeyMask mask{};
     EXPECT(!ConsumeEditKey(mask, 51));
     MarkEditKey(mask, 51);
-    EXPECT(ConsumeEditKey(mask, 51));
-    EXPECT(!ConsumeEditKey(mask, 51));
-    EXPECT(IsPrintableEditKey(51, 0));
-    EXPECT(!IsPrintableEditKey(51, nemc::kAndroidMetaAltOn));
-    EXPECT(!IsPrintableEditKey(kAndroidKeyCodeEscape, 0));
+    EXPECT(ConsumeEditKey(mask, 51) && !ConsumeEditKey(mask, 51) && IsPrintableEditKey(51, 0) &&
+           !IsPrintableEditKey(51, nemc::kAndroidMetaAltOn) && !IsPrintableEditKey(kAndroidKeyCodeEscape, 0));
+}
+
+void TestHybridMouseProtocolAndFlush() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::jni::FakeJvm jvm(arena, thunks);
+    EXPECT(jvm.Initialize(nemc::jni::FakeJvmConfig{.input_mode = nemc::InputMode::NativeKbMouse}).ok() && thunks.Seal().ok());
+
+    auto scratch = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    EXPECT(scratch.ok());
+    const nemc::GuestAddr env = jvm.jni_env_ptr();
+    auto call_jni = [&](std::size_t slot, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3 = 0) {
+        nemc::GuestAddr vt = 0, fn = 0;
+        std::uint32_t insn = 0;
+        EXPECT(arena.ReadBytes(env, &vt, 8) && arena.ReadBytes(vt + slot * 8ULL, &fn, 8) && arena.ReadBytes(fn, &insn, 4));
+        nemc::thunk::GuestCpuState st{};
+        st.x[0] = env; st.x[1] = a1; st.x[2] = a2; st.x[3] = a3;
+        EXPECT(thunks.Dispatch(DecodeStubThunkId(insn), st));
+        return st;
+    };
+    const std::uint64_t me_cls = jvm.FindOrCreateClass("android/view/MotionEvent");
+    auto me_mid = [&](const char* nm, const char* sig) {
+        EXPECT(arena.WriteBytes(scratch.value(), nm, std::strlen(nm) + 1) &&
+               arena.WriteBytes(scratch.value() + 64, sig, std::strlen(sig) + 1));
+        return call_jni(33, me_cls, scratch.value(), scratch.value() + 64).x[0];
+    };
+    const auto mid_src = me_mid("getSource", "()I"), mid_tool = me_mid("getToolType", "(I)I");
+    const auto mid_act = me_mid("getAction", "()I"), mid_btn = me_mid("getButtonState", "()I");
+    const auto mid_axis = me_mid("getAxisValue", "(I)F");
+
+    nemc::jni::MainActivityBridge bridge(jvm);
+    nemc::jni::GameActivitySession sess{};
+    sess.activity_obj = jvm.CreateMainActivity();
+    sess.native_handle = 0xCAFEULL;
+    sess.on_touch_event_native = 0xBEEFULL;
+    auto check = [&](const nemc::DesktopInputEvent& ev, std::uint32_t src, std::int32_t act,
+                     std::uint64_t tool, std::uint64_t btn, std::uint64_t act_btn, float* vscroll = nullptr) {
+        auto c = bridge.PrepareInputDispatch(sess, ev);
+        const auto uact = static_cast<std::uint64_t>(act);
+        EXPECT(c.fn_ptr == sess.on_touch_event_native && c.x_args[7] == src && c.stack_args[0] == uact &&
+               c.stack_args[5] == act_btn && c.stack_args[6] == btn);
+        EXPECT(call_jni(49, c.temp_jni_ref, mid_src).x[0] == src &&
+               call_jni(49, c.temp_jni_ref, mid_tool, 0).x[0] == tool &&
+               call_jni(49, c.temp_jni_ref, mid_act).x[0] == uact &&
+               call_jni(49, c.temp_jni_ref, mid_btn).x[0] == btn);
+        if (vscroll) *vscroll = call_jni(55, c.temp_jni_ref, mid_axis, 9ULL).GetS(0);
+        jvm.DeleteLocalRef(c.temp_jni_ref);
+    };
+
+    // 1. FreeDesktopMouse: hover -> ACTION_HOVER_MOVE(7), wheel -> ACTION_SCROLL(8), MMB/RMB & zero-btn purity -> 0x2002.
+    check({.kind = nemc::DesktopInputKind::PointerMove, .x = 400.0f, .y = 300.0f},
+          nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionHoverMove, 3ULL, 0ULL, 0ULL);
+    float vs = 0.0f;
+    check({.kind = nemc::DesktopInputKind::PointerWheel, .x = 400.0f, .y = 300.0f, .wheel_y = -1.0f},
+          nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionScroll, 3ULL, 0ULL, 0ULL, &vs);
+    EXPECT(std::fabs(vs + 1.0f) < 0.01f);
+    check({.kind = nemc::DesktopInputKind::PointerDown, .x = 10.0f, .y = 20.0f},
+          nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionDown, 3ULL, 0ULL, 0ULL);
+    check({.kind = nemc::DesktopInputKind::PointerDown, .button_mask = nemc::kPointerButtonMiddle,
+           .action_button = nemc::kPointerButtonMiddle},
+          nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionDown, 3ULL, nemc::kPointerButtonMiddle, nemc::kPointerButtonMiddle);
+    check({.kind = nemc::DesktopInputKind::PointerUp, .button_mask = 0, .action_button = nemc::kPointerButtonMiddle},
+          nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionUp, 3ULL, 0ULL, nemc::kPointerButtonMiddle);
+
+    // 2. Captured -> Free flush while LMB held emits SOURCE_MOUSE_RELATIVE ACTION_UP with buttonState=0.
+    check({.kind = nemc::DesktopInputKind::PointerDown, .button_mask = nemc::kPointerButtonPrimary,
+           .action_button = nemc::kPointerButtonPrimary, .is_relative = true},
+          nemc::kAndroidSourceMouseRelative, nemc::kAndroidMotionActionDown, 3ULL, nemc::kPointerButtonPrimary, nemc::kPointerButtonPrimary);
+    check({.kind = nemc::DesktopInputKind::PointerMove, .x = 50.0f, .y = 60.0f,
+           .button_mask = nemc::kPointerButtonPrimary, .is_relative = false},
+          nemc::kAndroidSourceMouseRelative, nemc::kAndroidMotionActionUp, 3ULL, 0ULL, nemc::kPointerButtonPrimary);
+
+    // 3. Mouse -> Touch flush while RMB held emits SOURCE_MOUSE ACTION_UP buttonState=0 even on PointerDown.
+    check({.kind = nemc::DesktopInputKind::PointerDown, .x = 80.0f, .y = 90.0f,
+           .button_mask = nemc::kPointerButtonSecondary, .action_button = nemc::kPointerButtonSecondary},
+          nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionDown, 3ULL, nemc::kPointerButtonSecondary, nemc::kPointerButtonSecondary);
+    bridge.SetInputMode(nemc::InputMode::TouchEmulation);
+    check({.kind = nemc::DesktopInputKind::PointerDown, .x = 85.0f, .y = 95.0f,
+           .button_mask = nemc::kPointerButtonPrimary, .action_button = nemc::kPointerButtonPrimary},
+          nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionUp, 3ULL, 0ULL, nemc::kPointerButtonSecondary);
+
+    // 4. Touch -> Mouse flush while finger down emits SOURCE_TOUCHSCREEN ACTION_CANCEL(3) even on PointerDown, then resumes hover.
+    check({.kind = nemc::DesktopInputKind::PointerDown, .x = 120.0f, .y = 140.0f,
+           .button_mask = nemc::kPointerButtonPrimary, .action_button = nemc::kPointerButtonPrimary},
+          nemc::kAndroidSourceTouchscreen, nemc::kAndroidMotionActionDown, 1ULL, 0ULL, 0ULL);
+    bridge.SetInputMode(nemc::InputMode::NativeKbMouse);
+    sess.touch_down_active = false;
+    check({.kind = nemc::DesktopInputKind::PointerDown, .x = 130.0f, .y = 150.0f,
+           .button_mask = nemc::kPointerButtonPrimary, .action_button = nemc::kPointerButtonPrimary},
+          nemc::kAndroidSourceTouchscreen, nemc::kAndroidMotionActionCancel, 1ULL, 0ULL, 0ULL);
+    check({.kind = nemc::DesktopInputKind::PointerMove, .x = 135.0f, .y = 155.0f},
+          nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionHoverMove, 3ULL, 0ULL, 0ULL);
 }
 
 void TestOfflineBattleUiAndRuntimeHookScripts() {
@@ -167,95 +263,71 @@ void TestOfflineBattleUiAndRuntimeHookScripts() {
     std::filesystem::remove_all(tmp_dir, ec);
 
     const auto paths = nemc::RuntimePaths::FromUserdataRoot(tmp_dir / "profile", tmp_dir);
+    auto has = [](const std::string& s, std::string_view k) { return s.find(k) != std::string::npos; };
 
     // 1. Offline skip-lobby enter-world script sets battle state, single-game info, and UID fallback.
-    const auto enter_py = nemc::runtime::StageEnterWorldScript(
-        "DevMap", nemc::WorldType::Flat, paths, true, true, "DevMap");
-    const std::string esrc = ReadFileText(enter_py);
-    EXPECT(esrc.find("get_login_uid") != std::string::npos);
-    EXPECT(esrc.find("USER_INFO_WATER_MARK") != std::string::npos);
-    EXPECT(esrc.find("_nemc_hide_wm = False") != std::string::npos);
-    EXPECT(esrc.find("_nemc_q2_slim_offline_net") != std::string::npos);
-    const auto pos_st = esrc.find("'server-time'");
-    const auto pos_lo = esrc.find("'127.0.0.1'");
-    EXPECT(esrc.find("'drpf'") != std::string::npos && pos_st != std::string::npos && pos_lo != std::string::npos && pos_st < pos_lo);
-    EXPECT(esrc.find("'setting.json'") != std::string::npos);
-    EXPECT(esrc.find("_nemc_notify_safaia_play_world") != std::string::npos);
-    EXPECT(esrc.find("on_play_world") != std::string::npos);
-    EXPECT(esrc.find("is_in_single_game = True") != std::string::npos);
-    EXPECT(esrc.find("switch_to_battle()") != std::string::npos);
-    EXPECT(esrc.find("set_ui_visible(False)") != std::string::npos);
+    const std::string esrc = ReadFileText(nemc::runtime::StageEnterWorldScript(
+        "DevMap", nemc::WorldType::Flat, paths, true, true, "DevMap"));
+    EXPECT(has(esrc, "get_login_uid") && has(esrc, "USER_INFO_WATER_MARK") &&
+           has(esrc, "_nemc_hide_wm = False") && has(esrc, "_nemc_q2_slim_offline_net"));
+    const auto pos_st = esrc.find("'server-time'"), pos_lo = esrc.find("'127.0.0.1'");
+    EXPECT(has(esrc, "'drpf'") && pos_st != std::string::npos && pos_lo != std::string::npos && pos_st < pos_lo);
+    EXPECT(has(esrc, "'setting.json'") && has(esrc, "_nemc_notify_safaia_play_world") &&
+           has(esrc, "on_play_world") && has(esrc, "is_in_single_game = True") &&
+           has(esrc, "switch_to_battle()") && has(esrc, "set_ui_visible(False)"));
 
-    const auto enter_nowm = nemc::runtime::StageEnterWorldScript(
-        "DevMap", nemc::WorldType::Flat, paths, true, true, "DevMap", {}, {}, /*hide_dev_watermark=*/true);
-    const std::string enw = ReadFileText(enter_nowm);
-    EXPECT(enw.find("_nemc_hide_wm = True") != std::string::npos && enw.find("hide_gui(_uic.USER_INFO_WATER_MARK)") != std::string::npos);
+    const std::string enw = ReadFileText(nemc::runtime::StageEnterWorldScript(
+        "DevMap", nemc::WorldType::Flat, paths, true, true, "DevMap", {}, {}, /*hide_dev_watermark=*/true));
+    EXPECT(has(enw, "_nemc_hide_wm = True") && has(enw, "hide_gui(_uic.USER_INFO_WATER_MARK)"));
 
-    // 2. Default runtime hook script filters passive toasts, checks visible/is_valid, hooks hide_gui,
-    //    clears _nemc_ov['mouse'] on empty modal stack, and never sets SetCocosUIHasFocus(True).
-    const auto hook_default = nemc::runtime::StageRuntimeHookScript(paths, /*hide_dev_watermark=*/false);
-    const std::string hdef = ReadFileText(hook_default);
-    EXPECT(hdef.find("DeviceInputManager") != std::string::npos && hdef.find("switch_game_mouse_mode") != std::string::npos);
-    EXPECT(hdef.find("ingame_ui_stack") != std::string::npos && hdef.find("cocos_overlay") != std::string::npos);
-    EXPECT(hdef.find("CommonToast") != std::string::npos && hdef.find("'Toast'") != std::string::npos);
-    EXPECT(hdef.find("'WaterMark'") != std::string::npos && hdef.find("'CommonUserInfo'") != std::string::npos);
-    EXPECT(hdef.find("SWALLOW") == std::string::npos);
-    EXPECT(hdef.find("is_valid") != std::string::npos && hdef.find("isVisible") != std::string::npos);
-    EXPECT(hdef.find("'hide_gui'") != std::string::npos && hdef.find("'close_all_ingame_ui_stack'") != std::string::npos);
-    EXPECT(hdef.find("'set_ui_visible'") != std::string::npos && hdef.find("destroy_gui") == std::string::npos);
-    EXPECT(hdef.find("_nemc_ov['mouse'] = False") != std::string::npos);
-    EXPECT(hdef.find("SetCocosUIHasFocus(False)") != std::string::npos && hdef.find("SetCocosUIHasFocus(True)") == std::string::npos);
-    EXPECT(hdef.find("mWaterMark") == std::string::npos && hdef.find("waterMarkNode") == std::string::npos);
+    // 2. Default runtime hook filters passive toasts, omits broken switch_game_mouse_mode & dead SetCocosUIHasFocus.
+    const std::string hdef = ReadFileText(nemc::runtime::StageRuntimeHookScript(paths, false));
+    EXPECT(!has(hdef, "DeviceInputManager") && !has(hdef, "switch_game_mouse_mode") &&
+           !has(hdef, "SetCocosUIHasFocus") && !has(hdef, "SWALLOW") && !has(hdef, "destroy_gui"));
+    EXPECT(has(hdef, "ingame_ui_stack") && has(hdef, "cocos_overlay") && has(hdef, "CommonToast") &&
+           has(hdef, "'Toast'") && has(hdef, "'WaterMark'") && has(hdef, "'CommonUserInfo'") &&
+           has(hdef, "is_valid") && has(hdef, "isVisible") && has(hdef, "'hide_gui'") &&
+           has(hdef, "'close_all_ingame_ui_stack'") && has(hdef, "'set_ui_visible'") &&
+           !has(hdef, "mWaterMark") && !has(hdef, "waterMarkNode"));
 
     // 3. Opt-in --no-watermark script adds zero-binary-patch ClientApp watermark suppression.
-    const auto hook_nowm = nemc::runtime::StageRuntimeHookScript(paths, /*hide_dev_watermark=*/true);
-    const std::string hnw = ReadFileText(hook_nowm);
-    EXPECT(hnw.find("mWaterMark = False") != std::string::npos && hnw.find("waterMarkNode") != std::string::npos);
-    EXPECT(hnw.find("SetScreenVisible(False)") != std::string::npos && hnw.find("UiInitFinished") != std::string::npos);
+    const std::string hnw = ReadFileText(nemc::runtime::StageRuntimeHookScript(paths, true));
+    EXPECT(has(hnw, "mWaterMark = False") && has(hnw, "waterMarkNode") &&
+           has(hnw, "SetScreenVisible(False)") && has(hnw, "UiInitFinished"));
 
     // 4. Plain-.py loader script staging: stateless loader, nested subpkg, InitServer-only, offline/proxy settings.
     EXPECT(nemc::runtime::StagePlainPyLoaderScript(paths, false, "", 0).empty());
-    const auto plain_proxy = nemc::runtime::StagePlainPyLoaderScript(paths, true, "", 0, /*offline_mod_settings=*/false);
-    const std::string psrc = ReadFileText(plain_proxy);
-    EXPECT(psrc.find("class _DevPlainPyModuleLoader") != std::string::npos && psrc.find("class _DevPlainPyImporter") != std::string::npos);
-    EXPECT(psrc.find("sys.path_hooks.insert(0, _DevPlainPyImporter)") != std::string::npos && psrc.find("_candidate_dirs") != std::string::npos);
-    EXPECT(psrc.find("sys.module_paths[self._fp] = self._fp") != std::string::npos && psrc.find("_mi(self._norm)") != std::string::npos);
-    EXPECT(psrc.find("LoadMoblieAddonPy(mod_main_path_list, 'InitServer')") != std::string::npos);
-    EXPECT(psrc.find("'InitClient'") == std::string::npos);
-    EXPECT(psrc.find("from mod.client.plugin.generalSetting import generalSettingsClientSystem") != std::string::npos);
-    EXPECT(psrc.find("_getItemId") != std::string::npos && psrc.find("DetectMcpName") != std::string::npos);
-    EXPECT(psrc.find("GetIIDByMcp") != std::string::npos && psrc.find("_hasCocos = False") == std::string::npos);
-    EXPECT(psrc.find("sys._nemc_plain_py_patched = True") != std::string::npos);
-    EXPECT(psrc.find("sys._nemc_plain_py_patch_ver = 4") != std::string::npos);
-    EXPECT(psrc.find("MCSSafaia") == std::string::npos);
+    const std::string psrc = ReadFileText(nemc::runtime::StagePlainPyLoaderScript(paths, true, "", 0, false));
+    EXPECT(has(psrc, "class _DevPlainPyModuleLoader") && has(psrc, "class _DevPlainPyImporter") &&
+           has(psrc, "sys.path_hooks.insert(0, _DevPlainPyImporter)") && has(psrc, "_candidate_dirs") &&
+           has(psrc, "sys.module_paths[self._fp] = self._fp") && has(psrc, "_mi(self._norm)") &&
+           has(psrc, "LoadMoblieAddonPy(mod_main_path_list, 'InitServer')") && !has(psrc, "'InitClient'") &&
+           has(psrc, "from mod.client.plugin.generalSetting import generalSettingsClientSystem") &&
+           has(psrc, "_getItemId") && has(psrc, "DetectMcpName") && has(psrc, "GetIIDByMcp") &&
+           !has(psrc, "_hasCocos = False") && has(psrc, "sys._nemc_plain_py_patched = True") &&
+           has(psrc, "sys._nemc_plain_py_patch_ver = 4") && !has(psrc, "MCSSafaia"));
 
-    const auto plain_offline = nemc::runtime::StagePlainPyLoaderScript(paths, true, "127.0.0.1", 26600, /*offline_mod_settings=*/true);
-    const std::string osrc = ReadFileText(plain_offline);
-    EXPECT(osrc.find("self._hasCocos = False") != std::string::npos && osrc.find("self._RegisterProxy()") != std::string::npos);
-    EXPECT(osrc.find("'UiInitFinished', self, self._RegisterUI") != std::string::npos);
-    EXPECT(osrc.find("SettingInst") != std::string::npos && osrc.find("_notifyUIRefresh") != std::string::npos);
-    EXPECT(osrc.find("B_COCOS_ENABLED = False") == std::string::npos);
-    EXPECT(osrc.find("PauseScreenMgr") != std::string::npos && osrc.find("_createPauseScreenNode") != std::string::npos);
-    EXPECT(osrc.find("mComponentBtnPath") != std::string::npos && osrc.find("mComponentBtnPaddingPath") != std::string::npos);
-    EXPECT(osrc.find("_ctrl.SetVisible(False)") != std::string::npos && psrc.find("PauseScreenMgr") == std::string::npos);
-    EXPECT(osrc.find("from safaia.editor_safaia_client.mcs_safaia import MCSSafaia") != std::string::npos);
-    EXPECT(osrc.find("import MCSSafaia") != std::string::npos && osrc.find("'127.0.0.1', 26600") != std::string::npos);
-    EXPECT(osrc.find("_inst.ip = _sf_ip") != std::string::npos && osrc.find("_inst.port = _sf_port") != std::string::npos);
-    EXPECT(osrc.find("_inst.server_accept_flag = True") != std::string::npos);
-    // Default lightweight StageEnterWorldScript omits gui_2d bootstrap; offline Mod Settings still runs standalone.
-    const auto enter_light = nemc::runtime::StageEnterWorldScript("DevMap", nemc::WorldType::Flat, paths);
-    const std::string lsrc = ReadFileText(enter_light);
-    EXPECT(lsrc.find("_nemc_q2_bootstrap") == std::string::npos && lsrc.find("_uim.init()") == std::string::npos);
-    const auto mod_settings_only = nemc::runtime::StagePlainPyLoaderScript(paths, false, "", 0, /*offline_mod_settings=*/true);
-    const std::string msrc = ReadFileText(mod_settings_only);
-    EXPECT(msrc.find("self._hasCocos = False") != std::string::npos && msrc.find("PauseScreenMgr") != std::string::npos);
-    EXPECT(msrc.find("_DevPlainPyImporter") == std::string::npos);
+    const std::string osrc = ReadFileText(nemc::runtime::StagePlainPyLoaderScript(paths, true, "127.0.0.1", 26600, true));
+    EXPECT(has(osrc, "self._hasCocos = False") && has(osrc, "self._RegisterProxy()") &&
+           has(osrc, "'UiInitFinished', self, self._RegisterUI") && has(osrc, "SettingInst") &&
+           has(osrc, "_notifyUIRefresh") && !has(osrc, "B_COCOS_ENABLED = False") &&
+           has(osrc, "PauseScreenMgr") && has(osrc, "_createPauseScreenNode") &&
+           has(osrc, "mComponentBtnPath") && has(osrc, "mComponentBtnPaddingPath") &&
+           has(osrc, "_ctrl.SetVisible(False)") && !has(psrc, "PauseScreenMgr") &&
+           has(osrc, "from safaia.editor_safaia_client.mcs_safaia import MCSSafaia") &&
+           has(osrc, "import MCSSafaia") && has(osrc, "'127.0.0.1', 26600") &&
+           has(osrc, "_inst.ip = _sf_ip") && has(osrc, "_inst.port = _sf_port") &&
+           has(osrc, "_inst.server_accept_flag = True"));
+    const std::string lsrc = ReadFileText(nemc::runtime::StageEnterWorldScript("DevMap", nemc::WorldType::Flat, paths));
+    EXPECT(!has(lsrc, "_nemc_q2_bootstrap") && !has(lsrc, "_uim.init()"));
+    const std::string msrc = ReadFileText(nemc::runtime::StagePlainPyLoaderScript(paths, false, "", 0, true));
+    EXPECT(has(msrc, "self._hasCocos = False") && has(msrc, "PauseScreenMgr") && !has(msrc, "_DevPlainPyImporter"));
 
-    // M3 AssetStore default 256 MiB boot LRU + TrimAfterHud() -> 16 MiB.
+    // M3 AssetStore default 256 MiB boot LRU + TrimAfterHud() -> kPostHudCacheMaxBytes.
     nemc::byob::ApkAssetStore asset_store;
     EXPECT(asset_store.cache_max_bytes() == 256ULL * 1024 * 1024);
     asset_store.TrimAfterHud();
-    EXPECT(asset_store.cache_max_bytes() == 16ULL * 1024 * 1024);
+    EXPECT(asset_store.cache_max_bytes() == nemc::byob::ApkAssetStore::kPostHudCacheMaxBytes);
 }
 
 void TestPlainPyAndSafaiaCliFlags() {
@@ -265,37 +337,34 @@ void TestPlainPyAndSafaiaCliFlags() {
     EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--plain-redirect"}).ok());
 
     auto s_bare = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--skip-lobby", "--safaia"});
-    EXPECT(s_bare.ok() && s_bare.value().options.launch_mode == LaunchMode::SkipLobby);
-    EXPECT(s_bare.value().options.enable_safaia_loopback && s_bare.value().options.safaia_target.empty());
+    EXPECT(s_bare.ok() && s_bare.value().options.launch_mode == LaunchMode::SkipLobby &&
+           s_bare.value().options.enable_safaia_loopback && s_bare.value().options.safaia_target.empty());
 
     auto s_lo = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--world", "dev_flat", "--safaia", "127.0.0.1:26600"});
-    EXPECT(s_lo.ok() && s_lo.value().options.launch_mode == LaunchMode::SkipLobby);
-    EXPECT(s_lo.value().options.enable_safaia_loopback);
-    EXPECT(s_lo.value().options.safaia_host == "127.0.0.1" && s_lo.value().options.safaia_port == 26600U);
-    EXPECT(s_lo.value().options.safaia_target == "127.0.0.1:26600");
+    EXPECT(s_lo.ok() && s_lo.value().options.launch_mode == LaunchMode::SkipLobby &&
+           s_lo.value().options.enable_safaia_loopback && s_lo.value().options.safaia_host == "127.0.0.1" &&
+           s_lo.value().options.safaia_port == 26600U && s_lo.value().options.safaia_target == "127.0.0.1:26600");
 
     auto s_v6 = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", "[::1]:26601"});
     EXPECT(s_v6.ok() && s_v6.value().options.safaia_host == "::1" && s_v6.value().options.safaia_port == 26601U);
 
     // Fail-Closed validation: LAN blocked by default, allowed with --allow-lan; public/malformed blocked.
-    EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", "192.168.1.20:26600"}).ok());
+    for (const char* bad : {"192.168.1.20:26600", "8.8.8.8:26600", "127.254.0.1:26600",
+                            "api.netease.com:26600", "127.0.0.1", "http://127.0.0.1:26600"}) {
+        EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", bad}).ok());
+    }
     auto s_lan = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", "192.168.1.20:26600", "--allow-lan"});
     EXPECT(s_lan.ok() && s_lan.value().options.safaia_allow_lan && s_lan.value().options.safaia_port == 26600U);
-    EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", "8.8.8.8:26600"}).ok());
-    EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", "127.254.0.1:26600"}).ok());
-    EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", "api.netease.com:26600"}).ok());
-    EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", "127.0.0.1"}).ok());
-    EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", "http://127.0.0.1:26600"}).ok());
 }
 
 void TestDynamicCoreScalingAndFastLibm() {
-    EXPECT(nemc::ClampGuestCpuCoresForHost(0U) == 6U && nemc::ClampGuestCpuCoresForHost(2U) == 6U);
-    EXPECT(nemc::ClampGuestCpuCoresForHost(6U) == 6U && nemc::ClampGuestCpuCoresForHost(7U) == 7U);
-    EXPECT(nemc::ClampGuestCpuCoresForHost(8U) == 8U && nemc::ClampGuestCpuCoresForHost(10U) == 8U &&
+    EXPECT(nemc::ClampGuestCpuCoresForHost(0U) == 6U && nemc::ClampGuestCpuCoresForHost(2U) == 6U &&
+           nemc::ClampGuestCpuCoresForHost(6U) == 6U && nemc::ClampGuestCpuCoresForHost(7U) == 7U &&
+           nemc::ClampGuestCpuCoresForHost(8U) == 8U && nemc::ClampGuestCpuCoresForHost(10U) == 8U &&
            nemc::ClampGuestCpuCoresForHost(12U) == 8U && nemc::ClampGuestCpuCoresForHost(64U) == 8U);
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(4U, 8U) == 6U);
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(6U, 12U) == 8U);
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(8U, 16U) == 8U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(4U, 8U) == 6U &&
+           nemc::SelectGuestCpuCoresForTopology(6U, 12U) == 8U &&
+           nemc::SelectGuestCpuCoresForTopology(8U, 16U) == 8U);
     const std::uint32_t detected = nemc::DetectOptimalGuestCoreCount();
     EXPECT(detected >= nemc::kMinDynamicGuestCores && detected <= nemc::kMaxDynamicGuestCores);
 
@@ -306,17 +375,7 @@ void TestDynamicCoreScalingAndFastLibm() {
     nemc::thunk::RegisterBionicShims(thunks);
     EXPECT(thunks.Seal().ok());
 
-    auto check_fast_d1 = [&](const char* sym, double x, double expected) {
-        const auto id = thunks.FindThunkId(sym);
-        EXPECT(id != 0);
-        const auto* slot = thunks.LookupFastSlot(id);
-        EXPECT(slot != nullptr && slot->fn != nullptr && slot->uses_fp && slot->arg_count == 0);
-        nemc::thunk::GuestCpuState st{};
-        st.SetD(0, x);
-        slot->fn(slot->user, st);
-        EXPECT(std::fabs(st.GetD(0) - expected) < 1e-12);
-    };
-    auto check_fast_d2 = [&](const char* sym, double x, double y, double expected) {
+    auto check_fast = [&](const char* sym, double x, double y, double expected) {
         const auto id = thunks.FindThunkId(sym);
         EXPECT(id != 0);
         const auto* slot = thunks.LookupFastSlot(id);
@@ -326,13 +385,13 @@ void TestDynamicCoreScalingAndFastLibm() {
         slot->fn(slot->user, st);
         EXPECT(std::fabs(st.GetD(0) - expected) < 1e-12);
     };
-    check_fast_d1("sin", 1.25, std::sin(1.25));
-    check_fast_d1("cos", 1.25, std::cos(1.25));
-    check_fast_d1("exp", 0.5, std::exp(0.5));
-    check_fast_d1("log", 2.5, std::log(2.5));
-    check_fast_d2("atan2", 1.5, -2.0, std::atan2(1.5, -2.0));
-    check_fast_d2("pow", 2.5, 3.0, std::pow(2.5, 3.0));
-    check_fast_d2("fmod", 1000.75, 16.0, std::fmod(1000.75, 16.0));
+    check_fast("sin", 1.25, 0.0, std::sin(1.25));
+    check_fast("cos", 1.25, 0.0, std::cos(1.25));
+    check_fast("exp", 0.5, 0.0, std::exp(0.5));
+    check_fast("log", 2.5, 0.0, std::log(2.5));
+    check_fast("atan2", 1.5, -2.0, std::atan2(1.5, -2.0));
+    check_fast("pow", 2.5, 3.0, std::pow(2.5, 3.0));
+    check_fast("fmod", 1000.75, 16.0, std::fmod(1000.75, 16.0));
     EXPECT(thunks.FindStubAddr("fmod") != thunks.FindHltStubAddr("fmod"));
     EXPECT(thunks.FindStubAddr("fmodf") != thunks.FindHltStubAddr("fmodf"));
 
@@ -343,16 +402,10 @@ void TestDynamicCoreScalingAndFastLibm() {
     auto code = arena.AllocateRegion(0x4000, nemc::kPageSize16K, nemc::mem::Prot::RW);
     EXPECT(tls.ok() && stack.ok() && code.ok());
     const std::uint32_t caller_d[] = {
-        0x9E670000U, // FMOV D0, X0
-        0x9E670021U, // FMOV D1, X1
-        0xA9BF7BFDU, // STP X29, X30, [SP, #-16]!
-        0xD63F0040U, // BLR X2
-        0xA8C17BFDU, // LDP X29, X30, [SP], #16
-        0x9E660000U, // FMOV X0, D0
-        0xD65F03C0U, // RET
+        0x9E670000U, 0x9E670021U, 0xA9BF7BFDU, 0xD63F0040U, 0xA8C17BFDU, 0x9E660000U, 0xD65F03C0U,
     };
-    EXPECT(arena.WriteBytes(code.value(), caller_d, sizeof(caller_d)));
-    EXPECT(arena.Protect(code.value(), 0x4000, nemc::mem::Prot::RX).ok());
+    EXPECT(arena.WriteBytes(code.value(), caller_d, sizeof(caller_d)) &&
+           arena.Protect(code.value(), 0x4000, nemc::mem::Prot::RX).ok());
     auto cpu = nemc::jit::CreateCpuBackend({});
     EXPECT(cpu->Initialize(arena, thunks, {}).ok());
     const nemc::GuestAddr sp = nemc::AlignDown(stack.value() + 0x10000 - 64, 16);
@@ -366,18 +419,14 @@ void TestDynamicCoreScalingAndFastLibm() {
         std::memcpy(&out, &r.value(), 8);
         return out;
     };
-    auto eq_bits = [](double a, double b) {
+    for (const auto& [x, y] : std::initializer_list<std::pair<double, double>>{
+             {1000.75, 16.0}, {-10.5, 3.0}, {10.5, -3.0}, {-2.0, 1.0}, {0.25, 1.0}}) {
+        const double got = call_fmod(x, y), exp = std::fmod(x, y);
         std::uint64_t ba = 0, bb = 0;
-        std::memcpy(&ba, &a, 8); std::memcpy(&bb, &b, 8);
-        return ba == bb;
-    };
-    EXPECT(eq_bits(call_fmod(1000.75, 16.0), std::fmod(1000.75, 16.0)));
-    EXPECT(eq_bits(call_fmod(-10.5, 3.0), std::fmod(-10.5, 3.0)));
-    EXPECT(eq_bits(call_fmod(10.5, -3.0), std::fmod(10.5, -3.0)));
-    EXPECT(eq_bits(call_fmod(-2.0, 1.0), std::fmod(-2.0, 1.0))); // preserves -0.0 via slow fallback
-    EXPECT(eq_bits(call_fmod(0.25, 1.0), std::fmod(0.25, 1.0)));
-    EXPECT(std::isnan(call_fmod(5.0, 0.0)));
-    EXPECT(std::isnan(call_fmod(std::numeric_limits<double>::quiet_NaN(), 1.0)));
+        std::memcpy(&ba, &got, 8); std::memcpy(&bb, &exp, 8);
+        EXPECT(ba == bb);
+    }
+    EXPECT(std::isnan(call_fmod(5.0, 0.0)) && std::isnan(call_fmod(std::numeric_limits<double>::quiet_NaN(), 1.0)));
 #endif
 }
 
@@ -387,6 +436,7 @@ void RunUxInputCliTests() {
     TestDirectDefaultAndSmartCliModes();
     TestMinimalistWindowTitleFormatting();
     TestHostAuthoritativeAltAndEditKeySwallow();
+    TestHybridMouseProtocolAndFlush();
     TestOfflineBattleUiAndRuntimeHookScripts();
     TestPlainPyAndSafaiaCliFlags();
     TestDynamicCoreScalingAndFastLibm();

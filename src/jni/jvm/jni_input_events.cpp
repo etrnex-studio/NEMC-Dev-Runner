@@ -19,7 +19,10 @@ constexpr std::uint64_t kSourceKeyboard = kAndroidSourceKeyboard;
 std::int32_t MapMotionAction(const DesktopInputEvent& ev, bool touch_emulation) noexcept {
     switch (ev.kind) {
         case DesktopInputKind::PointerDown:  return kAndroidMotionActionDown;
-        case DesktopInputKind::PointerUp:    return kAndroidMotionActionUp;
+        case DesktopInputKind::PointerUp:
+            return (touch_emulation && ev.pointer_id < 0)
+                       ? kAndroidMotionActionCancel
+                       : kAndroidMotionActionUp;
         case DesktopInputKind::PointerWheel: return kAndroidMotionActionScroll;
         case DesktopInputKind::PointerMove:
         default:
@@ -94,16 +97,9 @@ std::uint64_t FakeJvm::CreateMotionEvent(const DesktopInputEvent& ev,
     const std::uint64_t id = impl_->CreateObjectLocked("android/view/MotionEvent", {}, JniRefKind::Local);
     auto& f = impl_->objects[id].fields;
     const std::int32_t action = MapMotionAction(ev, touch_emulation);
-    const bool is_mouse = !touch_emulation &&
-                          (ev.is_relative ||
-                           (ev.kind == DesktopInputKind::PointerWheel) ||
-                           (ev.kind == DesktopInputKind::PointerUp) ||
-                           (ev.button_mask != 0) ||
-                           (ev.action_button != 0) ||
-                           (action == kAndroidMotionActionHoverMove));
     const std::uint64_t source = touch_emulation
         ? kSourceTouchscreen
-        : (ev.is_relative ? kSourceMouseRelative : (is_mouse ? kSourceMouse : kSourceTouchscreen));
+        : (ev.is_relative ? kSourceMouseRelative : kSourceMouse);
     const std::uint32_t btn_state = touch_emulation ? 0U : ev.button_mask;
     const std::uint32_t act_btn = touch_emulation
         ? 0U
@@ -115,7 +111,7 @@ std::uint64_t FakeJvm::CreateMotionEvent(const DesktopInputEvent& ev,
     f["action"] = static_cast<std::uint64_t>(static_cast<std::int64_t>(action));
     f["pointerId"] = touch_emulation ? 0ULL : static_cast<std::uint64_t>(static_cast<std::int64_t>(ev.pointer_id));
     f["source"] = source;
-    f["toolType"] = touch_emulation ? 1ULL : (is_mouse ? 3ULL : 1ULL);
+    f["toolType"] = touch_emulation ? 1ULL : 3ULL;
     f["buttonState"] = btn_state;
     f["actionButton"] = act_btn;
     f["metaState"] = ev.meta_state;

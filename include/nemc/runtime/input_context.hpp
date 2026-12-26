@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// L4 3-state desktop input context controller (Captured3DLook / FreeDesktopMouse / FreeTouchPointer).
-// Coordinates Host-authoritative Alt simulate-touch, Cocos2d modal detection, and F8 override.
+// L4 3-state desktop input controller decoupling Cursor Capture from Pointer Protocol.
+// Coordinates Host-authoritative Alt touch toggle, Cocos2d unlock guard, and F8 override.
 #pragma once
 
 #include "nemc/common/input_event.hpp"
@@ -18,14 +18,14 @@ inline constexpr std::int32_t kAndroidKeyCodeAltRight = 58;
 inline constexpr std::int32_t kAndroidKeyCodeEscape = 111;
 
 enum class InputOverrideMode : std::uint8_t {
-    Auto = 0,       // Context-aware 3-state + Host-authoritative Alt toggle & Cocos modal auto-touch
+    Auto = 0,       // Context-aware 3-state: Lobby touch, in-game desktop mouse, Alt touch toggle
     ForceTouch = 1, // Always FreeTouchPointer (touchscreen emulation)
     ForceMouse = 2, // Always mouse (Captured3DLook when locked, else FreeDesktopMouse)
 };
 
 enum class InputContextState : std::uint8_t {
     Captured3DLook = 0,   // RawInput + ClipCursor + ShowCursor(FALSE) + SOURCE_MOUSE_RELATIVE
-    FreeDesktopMouse = 1, // Visible unlocked cursor + SOURCE_MOUSE (hover/RMB/wheel)
+    FreeDesktopMouse = 1, // Visible unlocked cursor + SOURCE_MOUSE (hover/RMB/wheel + Cocos hitTest)
     FreeTouchPointer = 2, // Visible unlocked cursor + SOURCE_TOUCHSCREEN (LMB/drag) + live keyboard
 };
 
@@ -134,14 +134,14 @@ public:
             return;
         }
         if (ev.kind != DesktopInputKind::KeyDown || ev.repeat_count > 0) return;
-        if (!in_game_ || override_mode_ != InputOverrideMode::Auto) return;
 
         if (ev.key_code == kAndroidKeyCodeEscape) {
-            if (!cocos_overlay_active_) {
-                alt_simulate_touch_active_ = false;
-            }
+            // Unconditionally exit Alt touch mode on Esc so Pause / hybrid UIs return to desktop mouse.
+            alt_simulate_touch_active_ = false;
             return;
         }
+        if (!in_game_ || override_mode_ != InputOverrideMode::Auto) return;
+
         if (IsAltKeyCode(ev.key_code)) {
             alt_simulate_touch_active_ = !alt_simulate_touch_active_;
         }
@@ -162,10 +162,12 @@ public:
                        ? InputContextState::Captured3DLook
                        : InputContextState::FreeDesktopMouse;
         }
-        if (!in_game_ || cocos_overlay_active_ || alt_simulate_touch_active_) {
+        if (!in_game_ || alt_simulate_touch_active_) {
             return InputContextState::FreeTouchPointer;
         }
-        return cursor_lock_requested_
+        // cocos_overlay_active_ only unlocks 3D capture (Captured3DLook -> FreeDesktopMouse),
+        // never downgrading in-game hybrid UIs to FreeTouchPointer.
+        return (cursor_lock_requested_ && !cocos_overlay_active_)
                    ? InputContextState::Captured3DLook
                    : InputContextState::FreeDesktopMouse;
     }
@@ -190,8 +192,8 @@ public:
     [[nodiscard]] std::string_view TitleModeBadge() const noexcept {
         if (override_mode_ == InputOverrideMode::ForceTouch) return "[Force Touch | F8]";
         if (override_mode_ == InputOverrideMode::ForceMouse) return "[Force Mouse | F8]";
-        if (!in_game_ || cocos_overlay_active_) return "[CocosUI Touch]";
-        if (alt_simulate_touch_active_) return "[Touch | Alt回视角]";
+        if (!in_game_) return "[Lobby Touch]";
+        if (alt_simulate_touch_active_) return "[Touch | Alt回鼠标]";
         return "[KB+Mouse | Alt切触控]";
     }
 

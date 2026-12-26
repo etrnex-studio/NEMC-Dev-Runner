@@ -132,7 +132,7 @@ struct Win32SurfaceWindow {
 
     void SetPointerCapture(bool captured) noexcept {
         pointer_capture.SetDesiredCapture(captured);
-        if (IsUiThread()) pointer_capture.SyncOnUiThread(hwnd);
+        if (IsUiThread()) SyncPointerCaptureOnUiThread();
     }
 
     [[nodiscard]] bool IsPointerCaptured() const noexcept {
@@ -182,7 +182,9 @@ struct Win32SurfaceWindow {
         if (self) {
             if (msg == WM_SYSCOMMAND && (wp & 0xFFF0U) == SC_KEYMENU) {
                 if (lp == static_cast<LPARAM>(VK_SPACE)) {
+                    const bool was_captured = self->pointer_capture.IsCaptured();
                     self->pointer_capture.ForceReleaseOnUiThread();
+                    if (was_captured) self->input_queue.FlushHeldButtons(h, true);
                 } else {
                     return 0;
                 }
@@ -205,10 +207,18 @@ struct Win32SurfaceWindow {
                     self->width.store(w, std::memory_order_relaxed);
                     self->height.store(hgt, std::memory_order_relaxed);
                 }
+                const bool was_captured = self->pointer_capture.IsCaptured();
                 self->pointer_capture.ReclipIfCapturedOnUiThread(h);
+                if (was_captured && !self->pointer_capture.IsCaptured()) {
+                    self->input_queue.FlushHeldButtons(h, true);
+                }
             }
             if (msg == WM_MOVE) {
+                const bool was_captured = self->pointer_capture.IsCaptured();
                 self->pointer_capture.ReclipIfCapturedOnUiThread(h);
+                if (was_captured && !self->pointer_capture.IsCaptured()) {
+                    self->input_queue.FlushHeldButtons(h, true);
+                }
             }
             if (msg == WM_DPICHANGED && lp != 0) {
                 const auto* rc = reinterpret_cast<const RECT*>(lp);
@@ -272,7 +282,7 @@ struct Win32SurfaceWindow {
     bool PumpMessages() noexcept {
         if (!hwnd) return false;
         if (!IsUiThread()) return open.load(std::memory_order_acquire);
-        pointer_capture.SyncOnUiThread(hwnd);
+        SyncPointerCaptureOnUiThread();
         SyncTextInputOnUiThread();
         if (title_dirty_.load(std::memory_order_acquire) &&
             title_dirty_.exchange(false, std::memory_order_acq_rel)) {
@@ -304,6 +314,14 @@ struct Win32SurfaceWindow {
     }
 
 private:
+    void SyncPointerCaptureOnUiThread() noexcept {
+        const bool was_captured = pointer_capture.IsCaptured();
+        pointer_capture.SyncOnUiThread(hwnd);
+        if (was_captured != pointer_capture.IsCaptured()) {
+            input_queue.FlushHeldButtons(hwnd, was_captured);
+        }
+    }
+
     void SyncTextInputOnUiThread() noexcept {
         if (!hwnd || !text_input_dirty_.exchange(false, std::memory_order_acq_rel)) return;
         const bool active = desired_text_input_.load(std::memory_order_acquire);
