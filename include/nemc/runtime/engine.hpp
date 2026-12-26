@@ -41,6 +41,7 @@ struct EngineOptions {
     std::string profile_name;
     bool ephemeral_profile = false;
     bool enable_jit_disk_cache = true;
+    bool prewarm_shaders = false;
     bool ui_font_mipmaps = true;
     int lobby_fps_cap = 120;
     std::string world_id;

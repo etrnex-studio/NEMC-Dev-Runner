@@ -5,6 +5,7 @@
 #ifdef _WIN32
 
 #include "nemc/thunk/graphics_backend.hpp"
+#include "thunk/graphics/cache/win32_shader_precompiler.hpp"
 #include "thunk/graphics/frame_interval_tracker.hpp"
 #include "thunk/graphics/win32/gl/win32_gles_bridge.hpp"
 #include "thunk/graphics/win32/win32_egl_loader.hpp"
@@ -37,6 +38,8 @@ public:
     bool IsCaptureEnabled() const noexcept override;
     void RequestSingleFrameCapture() noexcept override;
     void SetShaderCacheDir(const std::filesystem::path& dir) override;
+    void SetPrewarmShadersBlocking(bool blocking) noexcept override;
+    void TriggerBackgroundShaderPrewarm() override;
     void SetPointerCapture(bool captured) noexcept override;
     bool IsPointerCaptured() const noexcept override;
     void SetTextInputActive(bool active) noexcept override;
@@ -304,6 +307,8 @@ private:
     Win32SurfaceWindow win_;
     Win32GpuContext gpu_;
     Win32GlesBridge bridge_;
+    Win32ShaderPrecompiler shader_precompiler_;
+    std::atomic<bool> prewarm_shaders_blocking_{false};
     Win32FrameCapture frame_capture_;
     FrameIntervalTracker frame_timing_;
 };

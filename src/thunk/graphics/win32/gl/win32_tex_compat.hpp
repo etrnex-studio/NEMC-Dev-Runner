@@ -57,6 +57,7 @@ inline std::uint32_t NormalizeWglStorageFmt(const Win32GlesBridge& b, std::uint3
 
 inline bool IsSrgbInternalFmt(std::int32_t ifmt) noexcept {
     return ifmt == 0x8C40 || ifmt == 0x8C41 || ifmt == 0x8C42 || ifmt == 0x8C43 ||
+           ifmt == static_cast<std::int32_t>(astc::kGlCompressedSrgbAlphaBptcUnorm) ||
            ifmt == static_cast<std::int32_t>(kGlCompressedSrgb8Etc2) ||
            ifmt == static_cast<std::int32_t>(kGlCompressedSrgb8A1Etc2) ||
            ifmt == static_cast<std::int32_t>(kGlCompressedSrgb8A8Etc2) ||
@@ -107,7 +108,33 @@ inline void BridgeCompressedTexImage2D(Win32GlesBridge& b, std::uint32_t target,
     if (!b.IsLiveOnCurrentThreadFast()) return;
     if (level == 0) b.state_cache.SetBoundTextureSrgb(target, IsSrgbInternalFmt(static_cast<std::int32_t>(ifmt)));
     if (b.translate_glsl_es && !b.wgl_supports_astc && !has_pbo && astc::IsAstcCompressedFormat(ifmt)) {
-        if (auto rgba = astc::DecodeAstcToRgba8Cached(ifmt, w, h, data, image_size); rgba && b.fwd.glTexImage2D) {
+        const std::uint32_t guest_tex = b.state_cache.BoundTexGuestId(target);
+        const bool can_bptc = b.wgl_supports_bptc && (b.fwd.ext.glCompressedTexImage2D != nullptr);
+        // 3-state per-texture format lock (0=Unknown, 1=Rgba8, 2=Bc7) prevents mixed-format mips/cubemaps.
+        const std::uint32_t mode = (guest_tex != 0) ? b.astc_tex_mode.Find(guest_tex) : 0U;
+        const bool allow_new_bc7 = (mode == 0U && can_bptc && level == 0);
+        const bool locked_bc7 = (mode == 2U && can_bptc);
+        if (allow_new_bc7 || locked_bc7) {
+            if (auto p = astc::ResolveAstcUploadPayload(ifmt, w, h, data, image_size, true, locked_bc7); p.valid()) {
+                if (p.is_bc7) {
+                    if (guest_tex != 0) b.astc_tex_mode.Set(guest_tex, 2U);
+                    b.fwd.ext.glCompressedTexImage2D(target, level, p.host_gl_fmt, w, h, 0,
+                                                     static_cast<std::int32_t>(p.size()), p.data());
+                    b.BumpForwarded();
+                    return;
+                }
+                if (b.fwd.glTexImage2D && !locked_bc7) {
+                    if (guest_tex != 0) b.astc_tex_mode.Set(guest_tex, 1U);
+                    ScopedLinearUnpack guard(b);
+                    b.fwd.glTexImage2D(target, level, static_cast<std::int32_t>(p.host_gl_fmt), w, h, 0,
+                                       0x1908U, 0x1401U, p.data());
+                    b.BumpForwarded();
+                    return;
+                }
+            }
+        } else if (auto rgba = astc::DecodeAstcToRgba8Cached(ifmt, w, h, data, image_size, can_bptc);
+                   rgba && b.fwd.glTexImage2D) {
+            if (guest_tex != 0) b.astc_tex_mode.Set(guest_tex, 1U);
             ScopedLinearUnpack guard(b);
             b.fwd.glTexImage2D(target, level, astc::IsAstcSrgbFormat(ifmt) ? 0x8C43 : 0x8058, w, h, 0,
                                0x1908U, 0x1401U, rgba->data());
@@ -139,7 +166,24 @@ inline void BridgeCompressedTexSubImage2D(Win32GlesBridge& b, std::uint32_t targ
                                           const void* data, bool has_pbo = false) {
     if (!b.IsLiveOnCurrentThreadFast()) return;
     if (b.translate_glsl_es && !b.wgl_supports_astc && !has_pbo && astc::IsAstcCompressedFormat(fmt)) {
-        if (auto rgba = astc::DecodeAstcToRgba8Cached(fmt, w, h, data, image_size); rgba && b.fwd.glTexSubImage2D) {
+        const std::uint32_t guest_tex = b.state_cache.BoundTexGuestId(target);
+        const std::uint32_t mode = (guest_tex != 0) ? b.astc_tex_mode.Find(guest_tex) : 0U;
+        if (mode == 2U) {
+            // Never call glTexSubImage2D on a BC7-allocated texture (GL_INVALID_OPERATION).
+            if (b.wgl_supports_bptc && ((xoff & 3) == 0) && ((yoff & 3) == 0) &&
+                b.fwd.ext.glCompressedTexSubImage2D) {
+                if (auto p = astc::ResolveAstcUploadPayload(fmt, w, h, data, image_size, true, true);
+                    p.valid() && p.is_bc7) {
+                    b.fwd.ext.glCompressedTexSubImage2D(target, level, xoff, yoff, w, h, p.host_gl_fmt,
+                                                        static_cast<std::int32_t>(p.size()), p.data());
+                    b.BumpForwarded();
+                }
+            }
+            return;
+        }
+        if (auto rgba = astc::DecodeAstcToRgba8Cached(fmt, w, h, data, image_size, b.wgl_supports_bptc);
+            rgba && b.fwd.glTexSubImage2D) {
+            if (guest_tex != 0 && mode == 0U) b.astc_tex_mode.Set(guest_tex, 1U);
             ScopedLinearUnpack guard(b);
             b.fwd.glTexSubImage2D(target, level, xoff, yoff, w, h, 0x1908U, 0x1401U, rgba->data());
             b.BumpForwarded();

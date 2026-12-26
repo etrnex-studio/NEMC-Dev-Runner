@@ -30,6 +30,8 @@ public:
     [[nodiscard]] virtual bool IsCaptureEnabled() const noexcept { return false; }
     virtual void RequestSingleFrameCapture() noexcept {}
     virtual void SetShaderCacheDir(const std::filesystem::path&) {}
+    virtual void SetPrewarmShadersBlocking(bool) noexcept {}
+    virtual void TriggerBackgroundShaderPrewarm() {}
     virtual void SetPointerCapture(bool) noexcept {}
     [[nodiscard]] virtual bool IsPointerCaptured() const noexcept { return false; }
     virtual void SetTextInputActive(bool) noexcept {}
@@ -292,7 +294,69 @@ public:
     std::uint32_t height = 720,
     std::string_view title = "NEMC-Dev-Runner");
 
-// Releases all cached software-decoded ASTC RGBA8 textures from host RAM (e.g., on HUD reach).
+// Releases all cached software-decoded ASTC RGBA8 textures from host RAM (retains compact BC7 LRU).
 void ClearAstcRgbaLruCache() noexcept;
+
+// Public cache & BC7 diagnostics/verification entrypoints (cross-platform, L2:thunk).
+struct Bc7EncodeMetrics {
+    std::size_t bc7_bytes = 0;
+    double psnr_rgb_db = 0.0;
+    double psnr_rgba_db = 0.0;
+    std::uint32_t max_abs_err = 0;
+};
+
+[[nodiscard]] bool EncodeAndVerifyRgba8ToBc7(std::int32_t width,
+                                             std::int32_t height,
+                                             const std::uint8_t* rgba8,
+                                             std::vector<std::uint8_t>& out_bc7,
+                                             Bc7EncodeMetrics* out_metrics = nullptr);
+
+[[nodiscard]] bool AstcDiskCacheV2StoreAsyncAndFlush(const std::filesystem::path& cache_dir,
+                                                     std::uint64_t h1,
+                                                     std::uint64_t h2,
+                                                     std::uint32_t astc_ifmt,
+                                                     std::int32_t width,
+                                                     std::int32_t height,
+                                                     std::int32_t image_size,
+                                                     const std::vector<std::uint8_t>& rgba8);
+
+[[nodiscard]] bool AstcDiskCacheV2LoadMapped(const std::filesystem::path& cache_dir,
+                                             std::uint64_t h1,
+                                             std::uint64_t h2,
+                                             std::uint32_t astc_ifmt,
+                                             std::int32_t width,
+                                             std::int32_t height,
+                                             std::int32_t image_size,
+                                             std::vector<std::uint8_t>& out_bc7,
+                                             std::uint32_t& out_host_gl_fmt,
+                                             bool& out_used_mmap);
+
+[[nodiscard]] bool ShaderBinaryCacheAsyncStoreAndFlush(const std::filesystem::path& cache_dir,
+                                                       std::string_view key,
+                                                       std::uint32_t binary_format,
+                                                       const std::vector<std::uint8_t>& payload,
+                                                       std::size_t duplicate_enqueues = 1);
+
+[[nodiscard]] bool ShaderBinaryCacheBulkStoreBackpressure(const std::filesystem::path& cache_dir,
+                                                          std::size_t entry_count,
+                                                          std::size_t& out_verified_on_disk);
+
+[[nodiscard]] bool ShaderBinaryCachePreloadAndLoad(const std::filesystem::path& cache_dir,
+                                                   std::string_view key,
+                                                   std::uint32_t& out_format,
+                                                   std::vector<std::uint8_t>& out_payload,
+                                                   std::size_t& out_ram_count);
+
+struct ShaderRecipeRecord {
+    std::vector<std::pair<std::uint32_t, std::string>> stages;
+    std::vector<std::pair<std::uint32_t, std::string>> attribs;
+};
+
+[[nodiscard]] bool ShaderRecipeCacheSave(const std::filesystem::path& file_path,
+                                         const std::vector<ShaderRecipeRecord>& recipes);
+[[nodiscard]] bool ShaderRecipeCacheLoad(const std::filesystem::path& file_path,
+                                         std::vector<ShaderRecipeRecord>& out_recipes);
+
+[[nodiscard]] bool VerifyDeferredShaderStatusAndAstcTexLock();
 
 } // namespace nemc::thunk

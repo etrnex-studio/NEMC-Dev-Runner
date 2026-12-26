@@ -140,6 +140,7 @@ namespace detail {
         else if (arg == "--profile") { auto v = need_val(); if (!v) return Result<ParsedCliCommand>::Err(v.error()); opts.profile_name = std::string(v.value()); }
         else if (arg == "--ephemeral") opts.ephemeral_profile = true;
         else if (arg == "--no-jit-cache") opts.enable_jit_disk_cache = false;
+        else if (arg == "--prewarm-shaders") opts.prewarm_shaders = true;
         else if (arg == "--no-font-mipmaps") opts.ui_font_mipmaps = false;
         else if (arg == "--ingame-ui") opts.offline_cocos_gui = true;
         else if (arg == "--no-watermark") opts.hide_dev_watermark = true;

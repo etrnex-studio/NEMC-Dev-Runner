@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Bounded row-parallel ASTC worker pool (max 4), 32 MiB RAM LRU, and async persistent disk cache.
+// Bounded row-parallel ASTC worker pool (max 4), 64 MiB RGBA8/BC7 RAM LRU, and async disk cache.
 // All worker threads join deterministically on Shutdown() / destruction (zero detached threads).
 #pragma once
 
@@ -76,9 +76,15 @@ inline AstcCacheKey MakeAstcCacheKey(std::uint32_t ifmt, std::int32_t w, std::in
     return AstcCacheKey{h1, h2, ifmt, w, h, image_size};
 }
 
+struct AstcCachedEntry {
+    std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+    std::uint32_t host_gl_fmt = 0x8058U;
+    bool is_bc7 = false;
+};
+
 class AstcRgbaLruCache {
 public:
-    static constexpr std::size_t kDefaultMaxBytes = 32ULL * 1024 * 1024;
+    static constexpr std::size_t kDefaultMaxBytes = 64ULL * 1024 * 1024;
     static constexpr std::size_t kMaxSingleEntryBytes = 16ULL * 1024 * 1024;
 
     void Clear() noexcept {
@@ -86,6 +92,20 @@ public:
         map_.clear();
         lru_.clear();
         current_bytes_ = 0;
+    }
+
+    // Evicts only uncompressed RGBA8 entries so compact 4:1 BC7 entries stay resident across HUD.
+    void ClearRgbaOnly() noexcept {
+        std::lock_guard lk(mu_);
+        for (auto it = lru_.begin(); it != lru_.end(); ) {
+            if (!it->entry.is_bc7) {
+                current_bytes_ -= it->bytes;
+                map_.erase(it->key);
+                it = lru_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     [[nodiscard]] std::size_t CurrentBytes() const noexcept {
@@ -96,19 +116,31 @@ public:
     [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> Get(const AstcCacheKey& key) noexcept {
         std::lock_guard lk(mu_);
         auto it = map_.find(key);
-        if (it == map_.end()) return nullptr;
+        if (it == map_.end() || it->second->entry.is_bc7) return nullptr;
         lru_.splice(lru_.begin(), lru_, it->second);
-        return it->second->payload;
+        return it->second->entry.bytes;
     }
 
-    void Put(const AstcCacheKey& key, std::shared_ptr<const std::vector<std::uint8_t>> payload) {
+    [[nodiscard]] bool GetAny(const AstcCacheKey& key, AstcCachedEntry& out) noexcept {
+        std::lock_guard lk(mu_);
+        auto it = map_.find(key);
+        if (it == map_.end()) return false;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        out = it->second->entry;
+        return true;
+    }
+
+    void Put(const AstcCacheKey& key, std::shared_ptr<const std::vector<std::uint8_t>> payload,
+             std::uint32_t host_gl_fmt = 0x8058U, bool is_bc7 = false) {
         if (!payload || payload->empty() || payload->size() > kMaxSingleEntryBytes) return;
         const std::size_t sz = payload->size();
         std::lock_guard lk(mu_);
         if (max_bytes_ < sz) return;
         if (auto it = map_.find(key); it != map_.end()) {
+            // Do not downgrade an existing compact BC7 entry back to RGBA8.
+            if (it->second->entry.is_bc7 && !is_bc7) return;
             current_bytes_ -= it->second->bytes;
-            it->second->payload = std::move(payload);
+            it->second->entry = AstcCachedEntry{std::move(payload), host_gl_fmt, is_bc7};
             it->second->bytes = sz;
             current_bytes_ += sz;
             lru_.splice(lru_.begin(), lru_, it->second);
@@ -116,7 +148,7 @@ public:
             return;
         }
         EvictLocked(sz);
-        lru_.push_front(Node{key, sz, std::move(payload)});
+        lru_.push_front(Node{key, sz, AstcCachedEntry{std::move(payload), host_gl_fmt, is_bc7}});
         map_.emplace(key, lru_.begin());
         current_bytes_ += sz;
     }
@@ -125,7 +157,7 @@ private:
     struct Node {
         AstcCacheKey key;
         std::size_t bytes = 0;
-        std::shared_ptr<const std::vector<std::uint8_t>> payload;
+        AstcCachedEntry entry;
     };
 
     void EvictLocked(std::size_t incoming) noexcept {
@@ -259,6 +291,7 @@ private:
 };
 
 struct AstcDecodeRuntime {
+    // cache declared before disk_cache so reverse destruction joins disk_cache before cache dies.
     AstcRgbaLruCache cache;
     AstcDiskCache disk_cache;
     AstcRowWorkerPool pool;
@@ -266,6 +299,7 @@ struct AstcDecodeRuntime {
     ~AstcDecodeRuntime() {
         disk_cache.Shutdown();
         pool.Shutdown();
+        cache.Clear();
     }
 };
 
@@ -279,7 +313,8 @@ inline void SetAstcDiskCacheDir(const std::filesystem::path& dir) {
 }
 
 inline void ClearAstcRgbaLruCache() noexcept {
-    GlobalAstcRuntime().cache.Clear();
+    // Retain 64 MiB BC7 entries across HUD while releasing bulky RGBA8 entries.
+    GlobalAstcRuntime().cache.ClearRgbaOnly();
 }
 
 inline void ShutdownAstcDecodeRuntime() noexcept {

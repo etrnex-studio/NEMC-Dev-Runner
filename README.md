@@ -93,6 +93,7 @@ nemc-dev-runner [run] <dev.apk> [参数...]
 | `--no-audio` | 关闭 | 静音模式，跳过音频解码以减少测试开销 |
 | `--no-font-mipmaps` | 关闭 | 关闭低分辨率动态 UI 字体图集的自动 Mipmap 优化 |
 | `--no-jit-cache` | 关闭 | 禁用默认开启的 JIT 磁盘持久化缓存 |
+| `--prewarm-shaders` | 关闭 | 启动时阻塞预编译已记录的着色器配方缓存（默认在后台静默预编译，不阻塞进档） |
 | `--show-update-ui` | 关闭（`skip-lobby`） | 在离线 `skip-lobby` 模式下保留启动器更新/重试提示弹窗（默认静默跳过） |
 
 ### 3. 窗口、输入与多开存储

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Implements flat RegisterFast GLES3 shader, program, uniform, buffer, texture & FBO thunks.
+#include "thunk/graphics/cache/graphics_cache_verify.hpp"
 #include "thunk/graphics/thunks/gles_thunk_state.hpp"
 
 #include <algorithm>
@@ -273,3 +274,66 @@ void RegisterGlesShaderThunks(const std::shared_ptr<GraphicsThunkState>& gs) {
 }
 
 } // namespace nemc::thunk::graphics::detail
+
+namespace nemc::thunk {
+
+bool EncodeAndVerifyRgba8ToBc7(std::int32_t width, std::int32_t height,
+                               const std::uint8_t* rgba8, std::vector<std::uint8_t>& out_bc7,
+                               Bc7EncodeMetrics* out_metrics) {
+    return graphics::detail::VerifyEncodeRgba8ToBc7(width, height, rgba8, out_bc7, out_metrics);
+}
+
+bool AstcDiskCacheV2StoreAsyncAndFlush(const std::filesystem::path& cache_dir,
+                                      std::uint64_t h1, std::uint64_t h2,
+                                      std::uint32_t astc_ifmt, std::int32_t width,
+                                      std::int32_t height, std::int32_t image_size,
+                                      const std::vector<std::uint8_t>& rgba8) {
+    return graphics::detail::VerifyAstcDiskCacheV2Store(cache_dir, h1, h2, astc_ifmt, width, height, image_size, rgba8);
+}
+
+bool AstcDiskCacheV2LoadMapped(const std::filesystem::path& cache_dir,
+                               std::uint64_t h1, std::uint64_t h2,
+                               std::uint32_t astc_ifmt, std::int32_t width,
+                               std::int32_t height, std::int32_t image_size,
+                               std::vector<std::uint8_t>& out_bc7,
+                               std::uint32_t& out_host_gl_fmt,
+                               bool& out_used_mmap) {
+    return graphics::detail::VerifyAstcDiskCacheV2Load(cache_dir, h1, h2, astc_ifmt, width, height, image_size,
+                                                       out_bc7, out_host_gl_fmt, out_used_mmap);
+}
+
+bool ShaderBinaryCacheAsyncStoreAndFlush(const std::filesystem::path& cache_dir,
+                                         std::string_view key, std::uint32_t binary_format,
+                                         const std::vector<std::uint8_t>& payload,
+                                         std::size_t duplicate_enqueues) {
+    return graphics::detail::VerifyShaderBinaryCacheStore(cache_dir, key, binary_format, payload, duplicate_enqueues);
+}
+
+bool ShaderBinaryCacheBulkStoreBackpressure(const std::filesystem::path& cache_dir,
+                                            std::size_t entry_count,
+                                            std::size_t& out_verified_on_disk) {
+    return graphics::detail::VerifyShaderBinaryCacheBulkBackpressure(cache_dir, entry_count, out_verified_on_disk);
+}
+
+bool ShaderBinaryCachePreloadAndLoad(const std::filesystem::path& cache_dir,
+                                     std::string_view key, std::uint32_t& out_format,
+                                     std::vector<std::uint8_t>& out_payload,
+                                     std::size_t& out_ram_count) {
+    return graphics::detail::VerifyShaderBinaryCachePreload(cache_dir, key, out_format, out_payload, out_ram_count);
+}
+
+bool ShaderRecipeCacheSave(const std::filesystem::path& file_path,
+                           const std::vector<ShaderRecipeRecord>& recipes) {
+    return graphics::detail::VerifyShaderRecipeSave(file_path, recipes);
+}
+
+bool ShaderRecipeCacheLoad(const std::filesystem::path& file_path,
+                           std::vector<ShaderRecipeRecord>& out_recipes) {
+    return graphics::detail::VerifyShaderRecipeLoad(file_path, out_recipes);
+}
+
+bool VerifyDeferredShaderStatusAndAstcTexLock() {
+    return graphics::detail::VerifyDeferredShaderStatusAndAstcTexLock();
+}
+
+} // namespace nemc::thunk

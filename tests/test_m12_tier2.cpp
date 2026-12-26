@@ -7,6 +7,7 @@
 #include "nemc/jit/cpu_backend.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
 #include "nemc/thunk/bionic_shim.hpp"
+#include "nemc/thunk/graphics_backend.hpp"
 #include "nemc/thunk/thunk_table.hpp"
 
 #include <array>
@@ -320,11 +321,126 @@ void TestSnprintfLargeCapAndEdgeBounds() {
     EXPECT(arena.ReadBytes(dst_va, out, 12) && std::strcmp(out, "chunk_42_ok") == 0);
 }
 
+void TestBc7EncoderAndAstcDiskCacheV2() {
+    // 1. Smooth dark UI gradient (16x16): verify high PSNR (>=45 dB) & zero RGB565 banding.
+    std::vector<std::uint8_t> grad(16U * 16U * 4U);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const std::size_t off = static_cast<std::size_t>(y * 16 + x) * 4U;
+            const int t = x * 2 + y * 2;
+            grad[off + 0] = static_cast<std::uint8_t>(20 + t);
+            grad[off + 1] = static_cast<std::uint8_t>(22 + t);
+            grad[off + 2] = static_cast<std::uint8_t>(28 + t);
+            grad[off + 3] = static_cast<std::uint8_t>(180 + t);
+        }
+    }
+    std::vector<std::uint8_t> bc7;
+    nemc::thunk::Bc7EncodeMetrics m{};
+    EXPECT(nemc::thunk::EncodeAndVerifyRgba8ToBc7(16, 16, grad.data(), bc7, &m));
+    EXPECT(m.bc7_bytes == 256U && m.psnr_rgb_db >= 45.0 && m.psnr_rgba_db >= 45.0 && m.max_abs_err <= 3U);
+
+    // 2. High-contrast opaque sharp edge (8x8, exercises Mode 1 + Mode 6) & odd mip edge sizes.
+    std::vector<std::uint8_t> sharp(8U * 8U * 4U, 255U);
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            const std::size_t off = static_cast<std::size_t>(y * 8 + x) * 4U;
+            const bool hi = (x + y) >= 7;
+            sharp[off + 0] = hi ? 240U : 15U; sharp[off + 1] = hi ? 200U : 30U; sharp[off + 2] = hi ? 40U : 220U;
+        }
+    }
+    EXPECT(nemc::thunk::EncodeAndVerifyRgba8ToBc7(8, 8, sharp.data(), bc7, &m) && m.psnr_rgb_db >= 42.0);
+    for (const auto [ew, eh] : std::array<std::pair<int, int>, 3>{{{1, 1}, {3, 5}, {13, 7}}}) {
+        std::vector<std::uint8_t> edge(static_cast<std::size_t>(ew * eh) * 4U);
+        for (int y = 0; y < eh; ++y) {
+            for (int x = 0; x < ew; ++x) {
+                const std::size_t off = static_cast<std::size_t>(y * ew + x) * 4U;
+                const int t = x * 5 + y * 7;
+                edge[off] = static_cast<std::uint8_t>(40 + t); edge[off + 1] = static_cast<std::uint8_t>(60 + t);
+                edge[off + 2] = static_cast<std::uint8_t>(80 + t); edge[off + 3] = static_cast<std::uint8_t>(200 + t / 4);
+            }
+        }
+        const std::size_t exp_bytes = static_cast<std::size_t>(((ew + 3) / 4) * ((eh + 3) / 4) * 16);
+        EXPECT(nemc::thunk::EncodeAndVerifyRgba8ToBc7(ew, eh, edge.data(), bc7, &m) && m.bc7_bytes == exp_bytes && m.psnr_rgba_db >= 42.0);
+    }
+
+    // 3. AstcDiskCache v2 async BC7 transcode + zero-copy MapViewOfFile round-trip (UNORM + sRGB + corruption).
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nemc_m12_astc_bc7_v2_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    struct Cleanup { std::filesystem::path d; ~Cleanup() { std::error_code e; std::filesystem::remove_all(d, e); } } cl{tmp_dir};
+
+    EXPECT(nemc::thunk::AstcDiskCacheV2StoreAsyncAndFlush(tmp_dir, 0x1122ULL, 0x3344ULL, 0x93B4U, 16, 16, 144, grad));
+    EXPECT(nemc::thunk::AstcDiskCacheV2StoreAsyncAndFlush(tmp_dir, 0x5566ULL, 0x7788ULL, 0x93D4U, 16, 16, 144, grad));
+    std::vector<std::uint8_t> loaded_unorm, loaded_srgb;
+    std::uint32_t gl_unorm = 0, gl_srgb = 0;
+    bool mmap_unorm = false, mmap_srgb = false;
+    EXPECT(nemc::thunk::AstcDiskCacheV2LoadMapped(tmp_dir, 0x1122ULL, 0x3344ULL, 0x93B4U, 16, 16, 144, loaded_unorm, gl_unorm, mmap_unorm));
+    EXPECT(nemc::thunk::AstcDiskCacheV2LoadMapped(tmp_dir, 0x5566ULL, 0x7788ULL, 0x93D4U, 16, 16, 144, loaded_srgb, gl_srgb, mmap_srgb));
+    EXPECT(gl_unorm == 0x8E8CU && gl_srgb == 0x8E8DU && loaded_unorm.size() == 256U && loaded_unorm == loaded_srgb);
+#ifdef _WIN32
+    EXPECT(mmap_unorm && mmap_srgb);
+#endif
+    // Flip a payload byte on disk and confirm hash validation rejects corruption cleanly.
+    for (const auto& ent : std::filesystem::directory_iterator(tmp_dir, ec)) {
+        if (ent.path().extension() == ".astcbc7") {
+            std::fstream fs(ent.path(), std::ios::binary | std::ios::in | std::ios::out);
+            fs.seekg(60);
+            char b = 0; fs.read(&b, 1); fs.seekp(60); b ^= 0x55; fs.write(&b, 1);
+            break;
+        }
+    }
+    EXPECT(!nemc::thunk::AstcDiskCacheV2LoadMapped(tmp_dir, 0x1122ULL, 0x3344ULL, 0x93B4U, 16, 16, 144, loaded_unorm, gl_unorm, mmap_unorm) ||
+           !nemc::thunk::AstcDiskCacheV2LoadMapped(tmp_dir, 0x5566ULL, 0x7788ULL, 0x93D4U, 16, 16, 144, loaded_srgb, gl_srgb, mmap_srgb));
+}
+
+void TestAsyncShaderBinaryCacheAndRecipePersistence() {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nemc_m12_shader_v2_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    struct Cleanup { std::filesystem::path d; ~Cleanup() { std::error_code e; std::filesystem::remove_all(d, e); } } cl{tmp_dir};
+
+    // 1. Async ShaderBinaryCache::Store dedup + flush + RAM preload + >64 bulk backpressure (#5).
+    const std::string key = "0123456789abcdef0123456789abcdef";
+    const std::vector<std::uint8_t> blob = {0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44};
+    EXPECT(nemc::thunk::ShaderBinaryCacheAsyncStoreAndFlush(tmp_dir, key, 0x92A0U, blob, 4U));
+    std::uint32_t fmt = 0; std::vector<std::uint8_t> loaded; std::size_t ram_n = 0;
+    EXPECT(nemc::thunk::ShaderBinaryCachePreloadAndLoad(tmp_dir, key, fmt, loaded, ram_n));
+    EXPECT(fmt == 0x92A0U && loaded == blob && ram_n >= 1U);
+    std::size_t bulk_verified = 0;
+    EXPECT(nemc::thunk::ShaderBinaryCacheBulkStoreBackpressure(tmp_dir / "bulk80", 80U, bulk_verified));
+    EXPECT(bulk_verified == 80U);
+
+    // 2. shader_recipes.bin dedup, stage sharing, round-trip & corruption/truncation resilience.
+    const auto rpath = tmp_dir / "shader_recipes.bin";
+    const std::string vs = "attribute vec4 aPos; void main(){ gl_Position = aPos; }";
+    const nemc::thunk::ShaderRecipeRecord r1{{{0x8B31U, vs}, {0x8B30U, "void main(){ gl_FragColor=vec4(1.0); }"}}, {{0U, "aPos"}}};
+    const nemc::thunk::ShaderRecipeRecord r2{{{0x8B31U, vs}, {0x8B30U, "void main(){ gl_FragColor=vec4(0.5); }"}}, {{0U, "aPos"}}};
+    EXPECT(nemc::thunk::ShaderRecipeCacheSave(rpath, {r1, r1, r2}));
+    std::vector<nemc::thunk::ShaderRecipeRecord> out_recs;
+    EXPECT(nemc::thunk::ShaderRecipeCacheLoad(rpath, out_recs) && out_recs.size() == 2U);
+    EXPECT(out_recs[0].stages.size() == 2U && out_recs[0].attribs.size() == 1U && out_recs[0].attribs[0].second == "aPos");
+    {
+        std::fstream fs(rpath, std::ios::binary | std::ios::in | std::ios::out);
+        fs.seekg(30); char c = 0; fs.read(&c, 1); fs.seekp(30); c ^= 0x7F; fs.write(&c, 1);
+    }
+    EXPECT(!nemc::thunk::ShaderRecipeCacheLoad(rpath, out_recs));
+    std::filesystem::resize_file(rpath, 16, ec);
+    EXPECT(!nemc::thunk::ShaderRecipeCacheLoad(rpath, out_recs));
+
+    // 3. Headless IGraphicsBackend default no-ops + #3/#4 shader status & ASTC 3-state lock.
+    auto headless = nemc::thunk::CreateHeadlessGraphicsBackend(320, 240);
+    headless->SetPrewarmShadersBlocking(true);
+    headless->TriggerBackgroundShaderPrewarm();
+    EXPECT(nemc::thunk::VerifyDeferredShaderStatusAndAstcTexLock());
+}
+
 } // namespace
 
 void RunM12Tier2Tests() {
     TestSilentAudioVirtualOverride();
     TestSnprintfLargeCapAndEdgeBounds();
+    TestBc7EncoderAndAstcDiskCacheV2();
+    TestAsyncShaderBinaryCacheAndRecipePersistence();
 #ifdef NEMC_HAS_DYNARMIC
     TestSharedCodeCacheMultiThreadAndPersistence();
     TestHybridDirectIrAndLockFreeShardedCas();

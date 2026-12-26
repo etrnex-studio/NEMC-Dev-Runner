@@ -35,8 +35,9 @@ public:
     Win32ShaderCompileCounters shader_counters;
     UiFontMipmapTracker ui_font_mip;
     mutable std::mutex mu;
-    bool active = false, translate_glsl_es = false, wgl_supports_etc2 = false;
+    bool active = false, translate_glsl_es = false, wgl_supports_etc2 = false, wgl_supports_bptc = false;
     bool wgl_supports_astc = false, wgl_astc_probed = false, needs_default_vao = false;
+    DenseHandleTable astc_tex_mode; // 0=Unknown, 1=Rgba8, 2=Bc7 (locked on first upload)
     std::uint32_t default_vao = 0;
     std::atomic<DWORD> active_win_tid{0};
     std::uint64_t active_guest_ctx = 0;
@@ -81,6 +82,7 @@ public:
             buf_streamer.ProbeCaps(fwd, translate_glsl_es);
             state_cache.Reset();
             ui_font_mip.ResetContext();
+            astc_tex_mode = {};
             if (fwd.glActiveTexture) { fwd.glActiveTexture(0x84C0U); (void)state_cache.ShouldSetActiveTexture(0x84C0U); }
             loc_cache.Clear();
             viewport_dirty.store(false, std::memory_order_relaxed);
@@ -92,6 +94,7 @@ public:
             buf_streamer.Reset(fwd, cur_live);
             state_cache.Reset();
             ui_font_mip.ResetContext();
+            astc_tex_mode = {};
             loc_cache.Clear();
             { std::lock_guard dlk(deferred_mu_); deferred_deletes_.clear(); has_deferred_deletes_.store(false, std::memory_order_release); }
             active_win_tid.store(0, std::memory_order_release);
@@ -386,7 +389,7 @@ private:
         if (const std::uint32_t h = programs_.Take(g); h != 0 && fwd.glDeleteProgram) { fwd.glDeleteProgram(h); BumpForwarded(); }
     }
     void DeleteObjectsLive(GlObjectKind k, std::int32_t n, const std::uint32_t* guest_ids) {
-        if (k == GlObjectKind::Texture) ui_font_mip.OnDeleteTextures(n, guest_ids);
+        if (k == GlObjectKind::Texture) { ui_font_mip.OnDeleteTextures(n, guest_ids); for (std::int32_t i = 0; i < n; ++i) astc_tex_mode.Erase(guest_ids[i]); }
         state_cache.InvalidateObjects(k, n, guest_ids);
         auto& tbl = obj_tables_[static_cast<std::size_t>(k)];
         std::uint32_t stack_ids[16]{};

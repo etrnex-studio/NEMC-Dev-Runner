@@ -106,6 +106,8 @@ Result<DryLoadSummary> RuntimeEngine::PrepareAndLoad(const EngineOptions& opts) 
         ? thunk::CreateDesktopGraphicsBackend(win_w, win_h, FormatInitialWindowTitle(win_w, win_h))
         : thunk::CreateHeadlessGraphicsBackend(win_w, win_h);
     graphics_->SetShaderCacheDir(runtime_paths_.shader_cache_dir);
+    graphics_->SetPrewarmShadersBlocking(opts.prewarm_shaders);
+    graphics_->TriggerBackgroundShaderPrewarm();
     graphics_->SetUiFontMipmapsEnabled(opts.ui_font_mipmaps);
     if (auto sh = arena_.AllocateRegion(kPageSize16K, kPageSize16K, mem::Prot::RW); sh) {
         gl_shadow_va_ = sh.value();

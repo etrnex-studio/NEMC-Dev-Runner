@@ -222,7 +222,7 @@ inline void DecodeAstcBlockRows(const std::uint8_t* src, int bw, int bh,
 
 inline std::shared_ptr<const std::vector<std::uint8_t>> DecodeAstcToRgba8Cached(
     std::uint32_t ifmt, std::int32_t w, std::int32_t h,
-    const void* data, std::int32_t image_size) {
+    const void* data, std::int32_t image_size, bool prefer_bc7_async = false) {
     int bw = 0, bh = 0;
     if (!data || w <= 0 || h <= 0 || image_size <= 0 || !GetAstcBlockDims(ifmt, bw, bh)) return nullptr;
     const std::size_t sw = static_cast<std::size_t>(w);
@@ -234,9 +234,18 @@ inline std::shared_ptr<const std::vector<std::uint8_t>> DecodeAstcToRgba8Cached(
     const auto* src = static_cast<const std::uint8_t*>(data);
     auto& rt = GlobalAstcRuntime();
     const AstcCacheKey key = MakeAstcCacheKey(ifmt, w, h, src, image_size);
+    const std::uint32_t rgba_gl_fmt = IsAstcSrgbFormat(ifmt) ? 0x8C43U : 0x8058U;
+    const std::uint32_t bc7_gl_fmt = IsAstcSrgbFormat(ifmt) ? kGlCompressedSrgbAlphaBptcUnorm : kGlCompressedRgbaBptcUnorm;
+
     if (auto hit = rt.cache.Get(key)) return hit;
     if (auto disk_hit = rt.disk_cache.Load(key.hash1, key.hash2, ifmt, w, h, image_size)) {
-        rt.cache.Put(key, disk_hit);
+        rt.cache.Put(key, disk_hit, rgba_gl_fmt, false);
+        if (prefer_bc7_async) {
+            rt.disk_cache.StoreBc7Async(key.hash1, key.hash2, ifmt, w, h, image_size, disk_hit, bc7_gl_fmt,
+                [&rt, key](std::vector<std::uint8_t>&& bc7, std::uint32_t gl_fmt) {
+                    rt.cache.Put(key, std::make_shared<std::vector<std::uint8_t>>(std::move(bc7)), gl_fmt, true);
+                });
+        }
         return disk_hit;
     }
 
@@ -249,9 +258,92 @@ inline std::shared_ptr<const std::vector<std::uint8_t>> DecodeAstcToRgba8Cached(
         DecodeAstcBlockRows(src, bw, bh, sw, sh, bx_cnt, 0, by_cnt, buf->data());
     }
     std::shared_ptr<const std::vector<std::uint8_t>> shared_buf = std::move(buf);
-    rt.disk_cache.Store(key.hash1, key.hash2, ifmt, w, h, image_size, shared_buf);
-    rt.cache.Put(key, shared_buf);
+    if (prefer_bc7_async) {
+        rt.disk_cache.StoreBc7Async(key.hash1, key.hash2, ifmt, w, h, image_size, shared_buf, bc7_gl_fmt,
+            [&rt, key](std::vector<std::uint8_t>&& bc7, std::uint32_t gl_fmt) {
+                rt.cache.Put(key, std::make_shared<std::vector<std::uint8_t>>(std::move(bc7)), gl_fmt, true);
+            });
+    } else {
+        rt.disk_cache.Store(key.hash1, key.hash2, ifmt, w, h, image_size, shared_buf);
+    }
+    rt.cache.Put(key, shared_buf, rgba_gl_fmt, false);
     return shared_buf;
+}
+
+struct AstcUploadPayload {
+    MappedBc7View mapped_bc7;
+    std::shared_ptr<const std::vector<std::uint8_t>> owned_bytes;
+    std::uint32_t host_gl_fmt = 0x8058U;
+    bool is_bc7 = false;
+
+    [[nodiscard]] const std::uint8_t* data() const noexcept {
+        return mapped_bc7.valid() ? mapped_bc7.data() : (owned_bytes ? owned_bytes->data() : nullptr);
+    }
+    [[nodiscard]] std::size_t size() const noexcept {
+        return mapped_bc7.valid() ? mapped_bc7.size() : (owned_bytes ? owned_bytes->size() : 0ULL);
+    }
+    [[nodiscard]] bool valid() const noexcept { return data() != nullptr && size() > 0; }
+};
+
+// Resolves ASTC upload payload: tries 64 MiB BC7 LRU -> zero-copy MapViewOfFile v2 BC7 -> RGBA8 decode + async BC7.
+// If force_bc7 is true (e.g. smaller mip levels of an already-BC7 texture), encodes BC7 inline to preserve completeness.
+inline AstcUploadPayload ResolveAstcUploadPayload(std::uint32_t ifmt, std::int32_t w, std::int32_t h,
+                                                  const void* data, std::int32_t image_size,
+                                                  bool bptc_supported, bool force_bc7 = false) {
+    AstcUploadPayload out;
+    int bw = 0, bh = 0;
+    if (!data || w <= 0 || h <= 0 || image_size <= 0 || !GetAstcBlockDims(ifmt, bw, bh)) return out;
+    const std::size_t sw = static_cast<std::size_t>(w);
+    const std::size_t sh = static_cast<std::size_t>(h);
+    const std::size_t bx_cnt = (sw + static_cast<std::size_t>(bw) - 1ULL) / static_cast<std::size_t>(bw);
+    const std::size_t by_cnt = (sh + static_cast<std::size_t>(bh) - 1ULL) / static_cast<std::size_t>(bh);
+    if (static_cast<std::size_t>(image_size) < bx_cnt * by_cnt * 16ULL) return out;
+
+    const auto* src = static_cast<const std::uint8_t*>(data);
+    const std::uint32_t bc7_gl_fmt = IsAstcSrgbFormat(ifmt) ? kGlCompressedSrgbAlphaBptcUnorm : kGlCompressedRgbaBptcUnorm;
+    const std::uint32_t rgba_gl_fmt = IsAstcSrgbFormat(ifmt) ? 0x8C43U : 0x8058U;
+    auto& rt = GlobalAstcRuntime();
+    const AstcCacheKey key = MakeAstcCacheKey(ifmt, w, h, src, image_size);
+
+    if (bptc_supported) {
+        AstcCachedEntry cached;
+        if (rt.cache.GetAny(key, cached) && cached.is_bc7 && cached.bytes) {
+            out.owned_bytes = std::move(cached.bytes);
+            out.host_gl_fmt = cached.host_gl_fmt;
+            out.is_bc7 = true;
+            return out;
+        }
+        if (auto mapped = rt.disk_cache.LoadBc7Mapped(key.hash1, key.hash2, ifmt, w, h, image_size, bc7_gl_fmt);
+            mapped.valid()) {
+            // Retain in 64 MiB BC7 RAM LRU while using zero-copy mapped pointer for this immediate GL upload.
+            if (mapped.size() <= AstcRgbaLruCache::kMaxSingleEntryBytes) {
+                auto copy = std::make_shared<std::vector<std::uint8_t>>(mapped.data(), mapped.data() + mapped.size());
+                rt.cache.Put(key, std::move(copy), mapped.host_gl_fmt(), true);
+            }
+            out.host_gl_fmt = mapped.host_gl_fmt();
+            out.mapped_bc7 = std::move(mapped);
+            out.is_bc7 = true;
+            return out;
+        }
+    }
+
+    auto rgba = DecodeAstcToRgba8Cached(ifmt, w, h, data, image_size, bptc_supported);
+    if (!rgba) return out;
+    if (bptc_supported && force_bc7) {
+        auto bc7 = std::make_shared<std::vector<std::uint8_t>>();
+        EncodeRgba8ToBc7(rgba->data(), w, h, *bc7);
+        if (!bc7->empty()) {
+            rt.cache.Put(key, bc7, bc7_gl_fmt, true);
+            out.owned_bytes = std::move(bc7);
+            out.host_gl_fmt = bc7_gl_fmt;
+            out.is_bc7 = true;
+            return out;
+        }
+    }
+    out.owned_bytes = std::move(rgba);
+    out.host_gl_fmt = rgba_gl_fmt;
+    out.is_bc7 = false;
+    return out;
 }
 
 inline bool DecodeAstcVolumeToRgba8(std::uint32_t fmt, std::int32_t w, std::int32_t h, std::int32_t d,

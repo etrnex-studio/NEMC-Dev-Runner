@@ -24,11 +24,13 @@ Win32DesktopGraphicsBackend::Win32DesktopGraphicsBackend(std::uint32_t width,
 
 Win32DesktopGraphicsBackend::~Win32DesktopGraphicsBackend() {
     win_.SetPointerCapture(false);
+    shader_precompiler_.StopAndJoin();
     {
         std::lock_guard lk(bridge_.mu);
         bridge_.BindGlShadowStateLocked(nullptr);
         bridge_.active_win_tid.store(0, std::memory_order_release);
         bridge_.active = false;
+        bridge_.shader_cache.Shutdown();
     }
     headless_->BindGlShadowState(nullptr);
     graphics::astc::ShutdownAstcDecodeRuntime();
@@ -65,8 +67,17 @@ bool Win32DesktopGraphicsBackend::IsCaptureEnabled() const noexcept { return fra
 void Win32DesktopGraphicsBackend::RequestSingleFrameCapture() noexcept { frame_capture_.RequestSingleShot(); }
 
 void Win32DesktopGraphicsBackend::SetShaderCacheDir(const std::filesystem::path& dir) {
+    shader_precompiler_.StopAndJoin();
     std::lock_guard lk(bridge_.mu);
     bridge_.shader_cache.SetCacheDir(dir);
+}
+void Win32DesktopGraphicsBackend::SetPrewarmShadersBlocking(bool blocking) noexcept {
+    prewarm_shaders_blocking_.store(blocking, std::memory_order_release);
+}
+void Win32DesktopGraphicsBackend::TriggerBackgroundShaderPrewarm() {
+    std::lock_guard lk(bridge_.mu);
+    BridgeTriggerShaderPrewarmLocked(bridge_, gpu_, win_.hdc, shader_precompiler_,
+                                     prewarm_shaders_blocking_.load(std::memory_order_acquire));
 }
 
 void Win32DesktopGraphicsBackend::SetPointerCapture(bool captured) noexcept { win_.SetPointerCapture(captured); }
@@ -190,6 +201,9 @@ bool Win32DesktopGraphicsBackend::EglMakeCurrent(std::uint64_t d, std::uint64_t 
     if (!headless_->EglMakeCurrent(d, ds, rs, c)) return false;
     std::lock_guard lk(bridge_.mu);
     BridgeBindLiveOnCurrentThreadLocked(bridge_, gpu_, win_.hdc, c);
+    if (c != 0 && bridge_.active && !shader_precompiler_.HasStarted()) {
+        BridgeTriggerShaderPrewarmLocked(bridge_, gpu_, win_.hdc, shader_precompiler_, false);
+    }
     return true;
 }
 bool Win32DesktopGraphicsBackend::EglReleaseThread() noexcept {

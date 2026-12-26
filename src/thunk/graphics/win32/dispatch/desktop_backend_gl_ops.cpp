@@ -207,8 +207,12 @@ void Win32DesktopGraphicsBackend::GlTexImage2D(std::uint32_t t, std::int32_t l, 
                                                std::int32_t h, std::int32_t b, std::uint32_t f, std::uint32_t ty,
                                                const void* px) {
     LiveTex([&] {
-        if (l == 0) bridge_.state_cache.SetBoundTextureSrgb(t, IsSrgbInternalFmt(ifmt));
-        bridge_.ui_font_mip.OnTexImage2D(t, bridge_.state_cache.BoundTexGuestId(t), l, ifmt, w, h);
+        const std::uint32_t gtex = bridge_.state_cache.BoundTexGuestId(t);
+        if (l == 0) {
+            bridge_.state_cache.SetBoundTextureSrgb(t, IsSrgbInternalFmt(ifmt));
+            if (gtex != 0) bridge_.astc_tex_mode.Set(gtex, 1U);
+        }
+        bridge_.ui_font_mip.OnTexImage2D(t, gtex, l, ifmt, w, h);
         bridge_.FwdLiveUnchecked(bridge_.fwd.glTexImage2D, t, l,
                                  NormalizeWglInternalFmt(bridge_.translate_glsl_es, ifmt, ty), w, h, b,
                                  NormalizeWglTexFormat(bridge_.translate_glsl_es, f),
@@ -244,8 +248,10 @@ void Win32DesktopGraphicsBackend::GlCompressedTexSubImage2D(std::uint32_t t, std
 void Win32DesktopGraphicsBackend::GlTexStorage2D(std::uint32_t t, std::int32_t lv, std::uint32_t ifmt,
                                                  std::int32_t w, std::int32_t h) {
     LiveTex([&] {
+        const std::uint32_t gtex = bridge_.state_cache.BoundTexGuestId(t);
         bridge_.state_cache.SetBoundTextureSrgb(t, IsSrgbInternalFmt(static_cast<std::int32_t>(ifmt)));
-        const std::int32_t eff_lv = bridge_.ui_font_mip.OnTexStorage2D(t, bridge_.state_cache.BoundTexGuestId(t), lv, ifmt, w, h);
+        if (gtex != 0) bridge_.astc_tex_mode.Set(gtex, 1U);
+        const std::int32_t eff_lv = bridge_.ui_font_mip.OnTexStorage2D(t, gtex, lv, ifmt, w, h);
         bridge_.FwdLiveUnchecked(bridge_.fwd.ext.glTexStorage2D, t, eff_lv, NormalizeWglStorageFmt(bridge_, ifmt), w, h);
     }, [&] { headless_->GlTexStorage2D(t, lv, ifmt, w, h); });
 }

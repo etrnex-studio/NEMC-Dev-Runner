@@ -114,6 +114,7 @@ void TestProxyModeShorthandsAndToggles() {
     EXPECT(direct_def.ok());
     EXPECT(direct_def.value().options.launch_mode == nemc::LaunchMode::Direct);
     EXPECT(!direct_def.value().options.hide_launcher_update_ui);
+    EXPECT(!direct_def.value().options.prewarm_shaders);
     EXPECT(direct_def.value().options.ca_cert_path.empty());
 
     // Explicit --skip-lobby selects SkipLobby (lightweight default: offline_cocos_gui == false).
@@ -138,7 +139,7 @@ void TestProxyModeShorthandsAndToggles() {
     auto tog = ParseCliArgs({
         "nemc-dev-runner", "a.apk", "--skip-lobby",
         "--plain-py", "--no-watermark", "--ingame-ui", "--no-audio",
-        "--no-font-mipmaps", "--no-jit-cache", "--show-update-ui"
+        "--no-font-mipmaps", "--no-jit-cache", "--prewarm-shaders", "--show-update-ui"
     });
     EXPECT(tog.ok());
     EXPECT(tog.value().options.plain_py_loader);
@@ -147,7 +148,9 @@ void TestProxyModeShorthandsAndToggles() {
     EXPECT(tog.value().options.silent_audio);
     EXPECT(!tog.value().options.ui_font_mipmaps);
     EXPECT(!tog.value().options.enable_jit_disk_cache);
+    EXPECT(tog.value().options.prewarm_shaders);
     EXPECT(!tog.value().options.hide_launcher_update_ui);
+    EXPECT(!ParseCliArgs({"nemc-dev-runner", "load", "a.apk", "--prewarm-shaders"}).ok());
 }
 
 void TestFailFastAndLegacyFlagRejection() {

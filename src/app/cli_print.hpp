@@ -47,6 +47,7 @@ inline void PrintUsage() {
         << "    --no-audio                                    Silent audio mode (skip decoding audio assets)\n"
         << "    --no-font-mipmaps                             Disable dynamic UI font atlas mipmaps\n"
         << "    --no-jit-cache                                Disable persistent JIT disk cache\n"
+        << "    --prewarm-shaders                             Pre-compile cached shader recipes before gameplay (blocking)\n"
         << "    --show-update-ui                              Keep launcher update/retry dialog in skip-lobby mode\n"
         << "  Window & Storage:\n"
         << "    --window | --headless                         Interactive window (default) vs headless CI (3f/8000ms)\n"

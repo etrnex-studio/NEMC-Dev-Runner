@@ -6,6 +6,7 @@
 
 #include "nemc/common/log.hpp"
 #include "nemc/thunk/glsl_translator.hpp"
+#include "thunk/graphics/cache/win32_shader_precompiler.hpp"
 #include "thunk/graphics/win32/gl/win32_gles_bridge.hpp"
 #include "thunk/graphics/win32/win32_egl_loader.hpp"
 #include "thunk/graphics/win32/win32_secondary_wgl.hpp"
@@ -47,6 +48,51 @@ inline void BridgeReleaseLiveOnCurrentThreadLocked(Win32GlesBridge& b, Win32GpuC
     b.SetContextBoundLocked(false, b.active_guest_ctx);
 }
 
+inline bool ProbeWglBptcSupport(const Win32GlesForwarder& fwd, bool translate_glsl_es) noexcept {
+    if (!translate_glsl_es || !fwd.loaded || !fwd.glGetIntegerv) return false;
+    std::int32_t maj = 0, min = 0;
+    fwd.glGetIntegerv(0x821BU, &maj);
+    fwd.glGetIntegerv(0x821CU, &min);
+    if (maj > 4 || (maj == 4 && min >= 2)) return true;
+    if (!fwd.glGetStringi) return false;
+    std::int32_t ext_n = 0;
+    fwd.glGetIntegerv(0x821DU /*GL_NUM_EXTENSIONS*/, &ext_n);
+    for (std::int32_t i = 0; i < ext_n; ++i) {
+        const auto* s = reinterpret_cast<const char*>(fwd.glGetStringi(0x1F03U, static_cast<std::uint32_t>(i)));
+        if (!s) continue;
+        const std::string_view ext(s);
+        if (ext == "GL_ARB_texture_compression_bptc" || ext == "GL_EXT_texture_compression_bptc") return true;
+    }
+    return false;
+}
+
+inline void BridgeTriggerShaderPrewarmLocked(Win32GlesBridge& b, Win32GpuContext& gpu, HDC hdc,
+                                             Win32ShaderPrecompiler& precompiler, bool blocking) {
+    if (precompiler.HasStarted() || (!gpu.using_wgl && !gpu.using_angle)) return;
+    auto recipes = b.shader_cache.SnapshotRecipes();
+    if (recipes.empty()) return;
+    if (blocking) b.shader_cache.PreloadBinariesSync();
+    const bool primary_idle = !b.active;
+    if (!b.shader_cache.IsDriverProbed()) {
+        if (!primary_idle) return;
+        if (gpu.using_wgl && hdc && gpu.wgl_ctx && gpu.wgl.wglMakeCurrent &&
+            gpu.wgl.wglMakeCurrent(hdc, gpu.wgl_ctx) != FALSE) {
+            SecondaryWglRegistry::Instance().CacheCreateAttribsLocked(gpu);
+            if (!b.fwd.loaded) b.fwd.LoadFromWgl(gpu.wgl.gl_mod, gpu.wgl.wglGetProcAddress);
+            b.shader_cache.ProbeDriver(b.fwd, b.translate_glsl_es);
+            (void)gpu.wgl.wglMakeCurrent(nullptr, nullptr);
+        } else if (gpu.using_angle && gpu.angle_display && gpu.angle_ctx && gpu.angle.eglMakeCurrent &&
+                   gpu.angle.eglMakeCurrent(gpu.angle_display, gpu.angle_surface, gpu.angle_surface, gpu.angle_ctx) != 0) {
+            b.shader_cache.ProbeDriver(b.fwd, b.translate_glsl_es);
+            (void)gpu.angle.eglMakeCurrent(gpu.angle_display, nullptr, nullptr, nullptr);
+        }
+    }
+    if (!b.shader_cache.IsDriverProbed() || !b.shader_cache.IsProgramBinarySupported()) return;
+    precompiler.LaunchLocked(gpu, hdc, primary_idle, b.translate_glsl_es,
+                             b.shader_cache.DriverFingerprint(), b.shader_cache.DiskCache(),
+                             std::move(recipes), blocking);
+}
+
 inline void BridgeBindLiveOnCurrentThreadLocked(Win32GlesBridge& b, Win32GpuContext& gpu,
                                                 HDC hdc, std::uint64_t guest_ctx) noexcept {
     if (guest_ctx == 0) { BridgeReleaseLiveOnCurrentThreadLocked(b, gpu); return; }
@@ -72,7 +118,15 @@ inline void BridgeBindLiveOnCurrentThreadLocked(Win32GlesBridge& b, Win32GpuCont
             if (gpu.wgl.wglSwapIntervalEXT) (void)gpu.wgl.wglSwapIntervalEXT(0);
         }
     }
-    if (bound) b.SetContextBoundLocked(true, guest_ctx);
+    if (bound) {
+        b.SetContextBoundLocked(true, guest_ctx);
+        if (!b.wgl_supports_bptc && b.translate_glsl_es && !b.wgl_supports_astc) {
+            b.wgl_supports_bptc = ProbeWglBptcSupport(b.fwd, b.translate_glsl_es);
+            if (b.wgl_supports_bptc) {
+                log::Info("DesktopGfx", "Enabled hardware BC7 (GL_ARB_texture_compression_bptc) ASTC transcode path");
+            }
+        }
+    }
     else if (gpu.using_angle || gpu.using_wgl) log::Debug("DesktopGfx", "EglMakeCurrent failed to bind live context on calling thread");
 }
 
