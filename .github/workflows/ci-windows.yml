@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Windows CI & Portable Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-windows-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-and-package:
+    name: Build, Test & Package (Windows x64)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run repository governance gate (strict 0 FAIL / 0 WARN)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $gateOut = python tools/check_repo_gates.py --verbose 2>&1
+          $gateCode = $LASTEXITCODE
+          $gateOut | ForEach-Object { Write-Host $_ }
+          if ($gateCode -ne 0) {
+            $tail = (($gateOut | ForEach-Object { "$_" } | Select-Object -Last 15) -join "`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host "::error title=Governance gate failed (exit $gateCode)::$tail"
+            throw "Repository governance gate failed (exit code $gateCode)."
+          }
+          if (($gateOut | Out-String) -match '\[WARN\]') {
+            Write-Host "::error title=Governance gate warning::Repository governance gate emitted warnings (0 WARN required)."
+            throw "Repository governance gate emitted warnings (0 WARN required)."
+          }
+
+      - name: Configure, build & test (win-msvc-release)
+        run: |
+          function Invoke-CiCmd([string]$Label, [scriptblock]$Cmd) {
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            $out = & $Cmd 2>&1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) {
+              $lines = @($out | ForEach-Object { "$_" } | Where-Object { $_.Trim().Length -gt 0 })
+              $hi = @($lines | Where-Object { $_ -match '\[FAIL\]|Assertion failed|error [A-Z0-9]+:|fatal error|LNK[0-9]+|FAILED' } | Select-Object -Last 10)
+              $tail = @($lines | Select-Object -Last 15)
+              $picked = if ($hi.Count -gt 0) { @($hi + @('---') + ($tail | Select-Object -Last 8)) } else { $tail }
+              $msg = ($picked -join "`n")
+              if ($msg.Length -gt 2400) { $msg = $msg.Substring($msg.Length - 2400) }
+              $esc = $msg.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host "::error title=$Label failed (exit $code)::$esc"
+              throw "$Label failed (exit code $code)."
+            }
+          }
+          Invoke-CiCmd "CMake configure (win-msvc-release)" { cmake --preset win-msvc-release }
+          Invoke-CiCmd "CMake build (win-msvc-release)" { cmake --build --preset win-msvc-release --parallel }
+          Invoke-CiCmd "CTest (win-msvc-release)" { ctest --preset win-msvc-release --output-on-failure }
+
+      - name: Configure, build & test (win-msvc-dynarmic, static CRT)
+        run: |
+          function Invoke-CiCmd([string]$Label, [scriptblock]$Cmd) {
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            $out = & $Cmd 2>&1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) {
+              $lines = @($out | ForEach-Object { "$_" } | Where-Object { $_.Trim().Length -gt 0 })
+              $hi = @($lines | Where-Object { $_ -match '\[FAIL\]|Assertion failed|error [A-Z0-9]+:|fatal error|LNK[0-9]+|FAILED' } | Select-Object -Last 10)
+              $tail = @($lines | Select-Object -Last 15)
+              $picked = if ($hi.Count -gt 0) { @($hi + @('---') + ($tail | Select-Object -Last 8)) } else { $tail }
+              $msg = ($picked -join "`n")
+              if ($msg.Length -gt 2400) { $msg = $msg.Substring($msg.Length - 2400) }
+              $esc = $msg.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host "::error title=$Label failed (exit $code)::$esc"
+              throw "$Label failed (exit code $code)."
+            }
+          }
+          Invoke-CiCmd "CMake configure (win-msvc-dynarmic)" {
+            cmake --preset win-msvc-dynarmic `
+              -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
+              '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>'
+          }
+          Invoke-CiCmd "CMake build (win-msvc-dynarmic)" { cmake --build --preset win-msvc-dynarmic --parallel }
+          Invoke-CiCmd "CTest (win-msvc-dynarmic)" { ctest --preset win-msvc-dynarmic --output-on-failure }
+
+      - name: Package ultra-lightweight portable archive
+        run: |
+          $distRoot = Join-Path $env:RUNNER_TEMP "nemc-dist"
+          $stageDir = Join-Path $distRoot "staging"
+          $zipPath  = Join-Path $distRoot "nemc-dev-runner-windows-x64.zip"
+          if (Test-Path $distRoot) { Remove-Item -Recurse -Force $distRoot }
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+
+          $exeSrc = "build/win-msvc-dynarmic/Release/nemc-dev-runner.exe"
+          if (-not (Test-Path $exeSrc)) {
+            throw "Expected release binary not found: $exeSrc"
+          }
+
+          Copy-Item $exeSrc -Destination $stageDir
+          Copy-Item "README.md" -Destination $stageDir
+          Copy-Item "LICENSE" -Destination $stageDir
+          if (Test-Path "NOTICE") {
+            Copy-Item "NOTICE" -Destination $stageDir
+          }
+
+          $allowedNames = @("nemc-dev-runner.exe", "README.md", "LICENSE", "NOTICE")
+          $stagedItems = Get-ChildItem -Path $stageDir -Recurse -Force
+          foreach ($item in $stagedItems) {
+            if ($item.PSIsContainer -or ($allowedNames -notcontains $item.Name)) {
+              throw "Unexpected file in release staging directory: $($item.FullName)"
+            }
+          }
+
+          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+          if (-not $sevenZip -and (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
+            $sevenZip = Get-Item "C:\Program Files\7-Zip\7z.exe"
+          }
+          if ($sevenZip) {
+            $sevenZipExe = if ($sevenZip.Source) { $sevenZip.Source } else { $sevenZip.FullName }
+            Push-Location $stageDir
+            try {
+              & $sevenZipExe a -tzip -mx=9 $zipPath * | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "7z compression failed." }
+            } finally {
+              Pop-Location
+            }
+            $compressor = "7z (-tzip -mx=9)"
+          } else {
+            Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+            $compressor = "Compress-Archive (Optimal)"
+          }
+
+          $exeBytes = (Get-Item (Join-Path $stageDir "nemc-dev-runner.exe")).Length
+          $zipBytes = (Get-Item $zipPath).Length
+          $exeMiB   = [math]::Round($exeBytes / 1MB, 2)
+          $zipMiB   = [math]::Round($zipBytes / 1MB, 2)
+          $ratioPct = [math]::Round(($zipBytes * 100.0) / $exeBytes, 1)
+          $sha256   = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha256  nemc-dev-runner-windows-x64.zip" | Set-Content -Path (Join-Path $distRoot "SHA256SUMS.txt") -Encoding ascii
+
+          Write-Host "Portable EXE: $exeBytes bytes ($exeMiB MiB)"
+          Write-Host "Portable ZIP: $zipBytes bytes ($zipMiB MiB, $ratioPct% of EXE) via $compressor"
+          Write-Host "SHA-256:      $sha256"
+
+          @(
+            "### Windows x64 Portable Release Package"
+            ""
+            "| Metric | Value |"
+            "| ------ | ----- |"
+            "| Uncompressed ``nemc-dev-runner.exe`` | $exeMiB MiB ($exeBytes bytes) |"
+            "| Compressed ``nemc-dev-runner-windows-x64.zip`` | $zipMiB MiB ($zipBytes bytes, $ratioPct%) |"
+            "| Compressor | $compressor |"
+            "| Staged Files | $(($stagedItems | Sort-Object Name | ForEach-Object { '`' + $_.Name + '`' }) -join ', ') |"
+            "| ZIP SHA-256 | ``$sha256`` |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload portable workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nemc-dev-runner-windows-x64
+          path: |
+            ${{ runner.temp }}/nemc-dist/nemc-dev-runner-windows-x64.zip
+            ${{ runner.temp }}/nemc-dist/SHA256SUMS.txt
+          retention-days: 30
+          if-no-files-found: error
+
+  build-and-test-asan:
+    name: Build & Test (Windows x64 MSVC ASan)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure, build & test with MSVC AddressSanitizer
+        run: |
+          function Invoke-CiCmd([string]$Label, [scriptblock]$Cmd) {
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            $out = & $Cmd 2>&1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) {
+              $lines = @($out | ForEach-Object { "$_" } | Where-Object { $_.Trim().Length -gt 0 })
+              $hi = @($lines | Where-Object { $_ -match '\[FAIL\]|Assertion failed|error [A-Z0-9]+:|fatal error|LNK[0-9]+|AddressSanitizer|READ of size|WRITE of size|freed by thread|previously allocated by thread|^\s*#[0-9]+ |FAILED' } | Select-Object -First 22)
+              $tail = @($lines | Select-Object -Last 15)
+              $picked = if ($hi.Count -gt 0) { @($hi + @('---') + ($tail | Select-Object -Last 8)) } else { $tail }
+              $msg = ($picked -join "`n")
+              if ($msg.Length -gt 3400) { $msg = $msg.Substring($msg.Length - 3400) }
+              $esc = $msg.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host "::error title=$Label failed (exit $code)::$esc"
+              throw "$Label failed (exit code $code)."
+            }
+          }
+
+          Invoke-CiCmd "CMake configure (MSVC ASan)" {
+            cmake -S . -B build/win-msvc-asan -G "Visual Studio 17 2022" -A x64 `
+              -DNEMC_BUILD_TESTS=ON `
+              -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL `
+              '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /Zi /DNDEBUG /fsanitize=address' `
+              '-DCMAKE_C_FLAGS_RELEASE=/O2 /Ob2 /Zi /DNDEBUG /fsanitize=address' `
+              '-DCMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /DEBUG'
+          }
+
+          Invoke-CiCmd "CMake build (MSVC ASan)" {
+            cmake --build build/win-msvc-asan --config Release --target nemc_runtime nemc_tests --parallel
+          }
+
+          $ccFile = Get-ChildItem -Path build/win-msvc-asan/CMakeFiles -Recurse -Filter "CMakeCXXCompiler.cmake" | Select-Object -First 1
+          $asanDir = $null
+          if ($ccFile) {
+            $m = Select-String -Path $ccFile.FullName -Pattern 'set\(CMAKE_CXX_COMPILER "([^"]+)"\)' | Select-Object -First 1
+            if ($m) { $asanDir = Split-Path -Parent $m.Matches[0].Groups[1].Value }
+          }
+          if (-not $asanDir -or -not (Test-Path (Join-Path $asanDir "clang_rt.asan_dynamic-x86_64.dll"))) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            $dll = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "clang_rt.asan_dynamic-x86_64.dll" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+            if ($dll) { $asanDir = $dll.DirectoryName }
+          }
+          if (-not $asanDir -or -not (Test-Path (Join-Path $asanDir "clang_rt.asan_dynamic-x86_64.dll"))) {
+            Write-Host "::error title=MSVC ASan runtime missing::Could not locate clang_rt.asan_dynamic-x86_64.dll"
+            throw "Could not locate clang_rt.asan_dynamic-x86_64.dll for MSVC ASan test run."
+          }
+
+          Write-Host "Using MSVC ASan runtime from: $asanDir"
+          $env:PATH = "$asanDir;$env:PATH"
+          $env:ASAN_OPTIONS = "halt_on_error=1:detect_stack_use_after_return=0"
+          Invoke-CiCmd "CTest (MSVC ASan)" { ctest --test-dir build/win-msvc-asan -C Release --output-on-failure }
+
+  publish-release:
+    name: Publish Tag Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-and-package, build-and-test-asan]
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Download portable artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nemc-dev-runner-windows-x64
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $zipFile = Join-Path $env:RUNNER_TEMP "release-assets/nemc-dev-runner-windows-x64.zip"
+          $sumFile = Join-Path $env:RUNNER_TEMP "release-assets/SHA256SUMS.txt"
+          gh release view $env:TAG_NAME --repo $env:GH_REPO *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $out = gh release upload $env:TAG_NAME $zipFile $sumFile --repo $env:GH_REPO --clobber 2>&1
+            $code = $LASTEXITCODE
+          } else {
+            $out = gh release create $env:TAG_NAME $zipFile $sumFile --repo $env:GH_REPO --title $env:TAG_NAME --generate-notes 2>&1
+            $code = $LASTEXITCODE
+          }
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $msg = (($out | ForEach-Object { "$_" } | Select-Object -Last 15) -join "`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host "::error title=GitHub Release failed (exit $code)::$msg"
+            throw "Failed to publish GitHub Release for $env:TAG_NAME (exit code $code)."
+          }

@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: Apache-2.0
+// Implements Guest heap entry points and bounds-checked memory/mmap Bionic shims.
+#include "thunk/bionic/bionic_internal.hpp"
+#include "thunk/bionic/io/bionic_pipe.hpp"
+#include "thunk/bionic/mem/bionic_heap.hpp"
+#include "thunk/bionic/mem/bionic_large_alloc.hpp"
+#include "thunk/bionic/mem/bionic_shared_map.hpp"
+#include "thunk/bionic/mem/bionic_tcache.hpp"
+#include "nemc/common/log.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace nemc::thunk::bionic {
+
+namespace {
+
+mem::Prot PosixProtToArenaProt(std::uint64_t prot) noexcept {
+    mem::Prot out = mem::Prot::None;
+    if (prot & 0x1ULL) out = out | mem::Prot::Read;
+    if ((prot & 0x2ULL) && (prot & 0x4ULL)) {
+        log::Warn("BionicMem", "W^X downgrade: mmap/mprotect requested RWX, clamping to RW");
+        out = out | mem::Prot::Write;
+    } else if (prot & 0x4ULL) {
+        out = out | mem::Prot::Exec;
+    } else if (prot & 0x2ULL) {
+        out = out | mem::Prot::Write;
+    }
+    return out;
+}
+
+} // namespace
+
+GuestAddr BionicContext::GuestMalloc(std::size_t size, std::size_t align, GuestAddr tpidr_el0) {
+    if (size > detail::kMaxSingleAlloc || !detail::IsPowerOfTwo(align)) return 0;
+    const std::size_t eff_align = std::max<std::size_t>(16, align);
+    if (eff_align > kPageSize64K) return 0;
+    std::size_t req_size = std::max<std::size_t>(16, AlignUp(size, 16));
+    if (eff_align == 16U && req_size > detail::kTcacheMaxSize && req_size <= detail::kTlsMedMaxSize) {
+        req_size = static_cast<std::size_t>(AlignUp(req_size, 256));
+    }
+
+    if (req_size >= detail::kLargeAllocThreshold) {
+        return detail::AllocateLargeBlock(*this, req_size, eff_align);
+    }
+    if (eff_align == 16U && req_size <= detail::kTlsMedMaxSize) {
+        if (tpidr_el0 != 0) {
+            if (const GuestAddr gfast = detail::GuestTlsTryPop(*this, tpidr_el0, req_size); gfast != 0) return gfast;
+        } else if (req_size <= detail::kTcacheMaxSize) {
+            if (const GuestAddr fast = detail::LocalHeapMagazine().TryPop(*this, req_size); fast != 0) return fast;
+        }
+    }
+
+    const std::uint32_t sid = detail::CurrentThreadShardId();
+    auto& shard = heap.shards[sid];
+    std::uint32_t slab_hint = 0;
+    {
+        std::lock_guard<std::mutex> lock(shard.mu);
+        if (const GuestAddr reused = detail::AllocateFromFreeListLocked(arena, shard, sid, req_size, eff_align);
+            reused != 0) {
+            if (eff_align == 16U && req_size <= detail::kTlsMedMaxSize) {
+                if (tpidr_el0 != 0) detail::GuestTlsRefillFromShardLocked(*this, shard, sid, req_size, tpidr_el0);
+                else if (req_size <= 256U) detail::LocalHeapMagazine().RefillExactFromShardLocked(*this, shard, sid, req_size);
+            }
+            return reused;
+        }
+        slab_hint = shard.slab_count;
+    }
+    const GuestAddr fresh = detail::AllocateFromNewSlab(arena, shard, sid, slab_hint, req_size, eff_align);
+    if (fresh != 0 && tpidr_el0 != 0 && eff_align == 16U && req_size <= detail::kTlsMedMaxSize) {
+        std::lock_guard<std::mutex> lock(shard.mu);
+        detail::GuestTlsRefillFromShardLocked(*this, shard, sid, req_size, tpidr_el0);
+    }
+    return fresh;
+}
+
+GuestAddr BionicContext::GuestCalloc(std::size_t count, std::size_t elem_size, GuestAddr tpidr_el0) {
+    if (count == 0 || elem_size == 0) return GuestMalloc(16, 16, tpidr_el0);
+    if (count > (detail::kMaxSingleAlloc / elem_size)) return 0;
+    const std::size_t total = count * elem_size;
+    const GuestAddr p = GuestMalloc(total, 16, tpidr_el0);
+    if (p != 0) std::memset(reinterpret_cast<void*>(p), 0, total);
+    return p;
+}
+
+std::size_t BionicContext::GuestUsableSize(GuestAddr ptr) {
+    GuestAddr cur_va = 0;
+    std::uint32_t sid = 0;
+    if (!detail::ResolveOwnerShard(arena, ptr, cur_va, sid)) return 0;
+    return static_cast<std::size_t>(reinterpret_cast<const GuestHeapBlock*>(cur_va)->size);
+}
+
+GuestAddr BionicContext::GuestRealloc(GuestAddr ptr, std::size_t new_size, GuestAddr tpidr_el0) {
+    if (ptr == 0) return GuestMalloc(new_size, 16, tpidr_el0);
+    if (new_size == 0) { GuestFree(ptr, tpidr_el0); return 0; }
+    if (new_size > detail::kMaxSingleAlloc) return 0;
+    const std::size_t req_size = std::max<std::size_t>(16, AlignUp(new_size, 16));
+
+    GuestAddr cur_va = 0;
+    std::uint32_t sid = 0;
+    if (!detail::ResolveOwnerShard(arena, ptr, cur_va, sid)) return 0;
+
+    auto* fast_hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
+    const std::size_t fast_old = static_cast<std::size_t>(fast_hdr->size);
+    const bool is_large = detail::IsLargeBlock(fast_hdr);
+    if (fast_old >= req_size && (!is_large || (fast_old - req_size) < detail::kLargeAllocThreshold)) {
+        return ptr;
+    }
+
+    std::size_t old_size = fast_old;
+    if (!is_large) {
+        auto& shard = heap.shards[sid];
+        std::lock_guard<std::mutex> lock(shard.mu);
+        auto* hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
+        if (hdr->magic != detail::kHeapMagic ||
+            (hdr->flags & (detail::kFlagFree | detail::kFlagCached)) != 0 ||
+            detail::DecodeShardId(hdr->flags) != sid) {
+            return 0;
+        }
+        old_size = static_cast<std::size_t>(hdr->size);
+        if (old_size >= req_size || detail::TryExpandInPlaceLocked(arena, shard, sid, cur_va, hdr, req_size)) {
+            return ptr;
+        }
+    }
+
+    const GuestAddr fresh = GuestMalloc(new_size, 16, tpidr_el0);
+    if (fresh == 0) return 0;
+    const std::size_t copy_n = std::min(old_size, req_size);
+    if (copy_n > 0 && arena.Contains(ptr, copy_n)) {
+        std::memcpy(reinterpret_cast<void*>(fresh), reinterpret_cast<const void*>(ptr), copy_n);
+    }
+    GuestFree(ptr, tpidr_el0);
+    return fresh;
+}
+
+void BionicContext::GuestFree(GuestAddr ptr, GuestAddr tpidr_el0) {
+    GuestAddr cur_va = 0;
+    std::uint32_t sid = 0;
+    if (!detail::ResolveOwnerShard(arena, ptr, cur_va, sid)) return;
+    auto* hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
+    if (detail::IsLargeBlock(hdr)) {
+        detail::FreeLargeBlock(*this, hdr);
+        return;
+    }
+    if (hdr->size >= 16ULL && hdr->size <= detail::kTlsMedMaxSize) {
+        if (tpidr_el0 != 0) {
+            if (detail::GuestTlsTryPushOrFlush(*this, ptr, hdr, sid, tpidr_el0)) return;
+        } else if (hdr->size <= detail::kTcacheMaxSize && (hdr->size & 15ULL) == 0ULL &&
+                   detail::LocalHeapMagazine().TryPush(*this, ptr, hdr, sid)) {
+            return;
+        }
+    }
+    auto& shard = heap.shards[sid];
+    detail::PendingSlabDecommit pending_decommit{};
+    {
+        std::lock_guard<std::mutex> lock(shard.mu);
+        if (hdr->magic != detail::kHeapMagic ||
+            (hdr->flags & (detail::kFlagFree | detail::kFlagCached)) != 0 ||
+            detail::DecodeShardId(hdr->flags) != sid) {
+            return;
+        }
+        detail::FreeBlockInShardLocked(arena, shard, sid, cur_va, hdr, &pending_decommit);
+    }
+    detail::ExecutePendingSlabDecommit(arena, shard, pending_decommit);
+}
+
+GuestAddr BionicContext::AllocGuestCString(std::string_view text, GuestAddr tpidr_el0) {
+    const GuestAddr p = GuestMalloc(text.size() + 1, 16, tpidr_el0);
+    if (p == 0) return 0;
+    if (!text.empty()) (void)WriteGuestBytes(p, text.data(), text.size());
+    const char nul = '\0';
+    (void)WriteGuestBytes(p + text.size(), &nul, 1);
+    return p;
+}
+
+void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
+    auto& t = ctx->thunks;
+    void* u = ctx.get();
+    auto fast_malloc = [](void* p, GuestCpuState& st) { st.x[0] = static_cast<BionicContext*>(p)->GuestMalloc(static_cast<std::size_t>(st.x[0]), 16, st.tpidr_el0); };
+    auto fast_free = [](void* p, GuestCpuState& st) { static_cast<BionicContext*>(p)->GuestFree(st.x[0], st.tpidr_el0); st.x[0] = 0; };
+    for (const char* s : {"malloc", "_Znwm", "_Znam"}) (void)t.RegisterFast(s, "libc.so", fast_malloc, u, false, 1);
+    for (const char* s : {"free", "_ZdlPv", "_ZdaPv"}) (void)t.RegisterFast(s, "libc.so", fast_free, u, false, 1);
+    for (const char* s : {"_ZdlPvm", "_ZdaPvm"}) (void)t.RegisterFast(s, "libc.so", fast_free, u, false, 2);
+    (void)t.RegisterFast("calloc", "libc.so", [](void* p, GuestCpuState& st) {
+        st.x[0] = static_cast<BionicContext*>(p)->GuestCalloc(static_cast<std::size_t>(st.x[0]), static_cast<std::size_t>(st.x[1]), st.tpidr_el0);
+    }, u, false, 2);
+    (void)t.RegisterFast("realloc", "libc.so", [](void* p, GuestCpuState& st) {
+        st.x[0] = static_cast<BionicContext*>(p)->GuestRealloc(st.x[0], static_cast<std::size_t>(st.x[1]), st.tpidr_el0);
+    }, u, false, 2);
+    for (const char* s : {"memalign", "aligned_alloc"}) {
+        (void)t.RegisterFast(s, "libc.so", [](void* p, GuestCpuState& st) {
+            st.x[0] = static_cast<BionicContext*>(p)->GuestMalloc(static_cast<std::size_t>(st.x[1]), static_cast<std::size_t>(st.x[0]), st.tpidr_el0);
+        }, u, false, 2);
+    }
+    (void)t.RegisterFast("posix_memalign", "libc.so", [](void* p, GuestCpuState& st) {
+        auto* c = static_cast<BionicContext*>(p);
+        const std::size_t align = static_cast<std::size_t>(st.x[1]);
+        if (align < sizeof(void*) || !detail::IsPowerOfTwo(align) || !c->arena.IsWritable(st.x[0], 8)) { st.x[0] = 22; return; }
+        const GuestAddr ptr = c->GuestMalloc(static_cast<std::size_t>(st.x[2]), align, st.tpidr_el0);
+        st.x[0] = (ptr != 0 && c->WriteGuestBytes(st.x[0], &ptr, sizeof(ptr))) ? 0ULL : 12ULL;
+    }, u, false, 3);
+    (void)t.RegisterFast("malloc_usable_size", "libc.so", [](void* p, GuestCpuState& st) {
+        st.x[0] = static_cast<BionicContext*>(p)->GuestUsableSize(st.x[0]);
+    }, u, false, 1);
+    (void)t.Register("mallinfo", "libc.so", [ctx](GuestCpuState& st) {
+        if (st.x[8] != 0 && ctx->arena.IsWritable(st.x[8], 80)) {
+            std::uint64_t total_alloc = ctx->heap.large_allocated.load(std::memory_order_relaxed);
+            std::uint64_t total_in_use = ctx->heap.large_in_use.load(std::memory_order_relaxed);
+            for (const auto& shard : ctx->heap.shards) {
+                total_alloc += shard.total_allocated.load(std::memory_order_relaxed);
+                total_in_use += shard.total_in_use.load(std::memory_order_relaxed);
+            }
+            std::uint64_t info[10]{};
+            info[0] = total_alloc; info[7] = total_in_use; info[8] = total_alloc - std::min(total_alloc, total_in_use);
+            std::memcpy(reinterpret_cast<void*>(st.x[8]), info, sizeof(info));
+        }
+        st.x[0] = st.x[8];
+    }, false, 9);
+
+    auto fast_memcpy = [](void* p, GuestCpuState& st) {
+        auto* c = static_cast<BionicContext*>(p);
+        const std::size_t n = static_cast<std::size_t>(st.x[2]);
+        if (n > 0 && c->arena.IsWritable(st.x[0], n) && c->arena.Contains(st.x[1], n))
+            std::memmove(reinterpret_cast<void*>(st.x[0]), reinterpret_cast<const void*>(st.x[1]), n);
+    };
+    for (const char* s : {"memcpy", "memmove", "__memcpy_chk", "__memmove_chk"}) (void)t.RegisterFast(s, "libc.so", fast_memcpy, u, false, 3);
+    auto fast_memset = [](void* p, GuestCpuState& st) {
+        auto* c = static_cast<BionicContext*>(p);
+        const std::size_t n = static_cast<std::size_t>(st.x[2]);
+        if (n > 0 && c->arena.IsWritable(st.x[0], n))
+            std::memset(reinterpret_cast<void*>(st.x[0]), static_cast<int>(st.x[1] & 0xFFU), n);
+    };
+    for (const char* s : {"memset", "__memset_chk"}) (void)t.RegisterFast(s, "libc.so", fast_memset, u, false, 3);
+    (void)t.RegisterFast("memcmp", "libc.so", [](void* p, GuestCpuState& st) {
+        auto* c = static_cast<BionicContext*>(p);
+        const std::size_t n = static_cast<std::size_t>(st.x[2]);
+        if (n == 0 || !c->arena.Contains(st.x[0], n) || !c->arena.Contains(st.x[1], n)) { st.x[0] = 0; return; }
+        st.x[0] = static_cast<std::uint64_t>(static_cast<std::int64_t>(
+            std::memcmp(reinterpret_cast<const void*>(st.x[0]), reinterpret_cast<const void*>(st.x[1]), n)));
+    }, u, false, 3);
+    (void)t.RegisterFast("memchr", "libc.so", [](void* p, GuestCpuState& st) {
+        auto* c = static_cast<BionicContext*>(p);
+        const std::size_t n = static_cast<std::size_t>(st.x[2]);
+        if (n == 0 || !c->arena.Contains(st.x[0], n)) { st.x[0] = 0; return; }
+        const auto* base = reinterpret_cast<const std::uint8_t*>(st.x[0]);
+        const void* f = std::memchr(base, static_cast<int>(st.x[1] & 0xFFU), n);
+        st.x[0] = f ? (st.x[0] + static_cast<std::uint64_t>(static_cast<const std::uint8_t*>(f) - base)) : 0;
+    }, u, false, 3);
+    (void)t.RegisterFast("memrchr", "libc.so", [](void* p, GuestCpuState& st) {
+        auto* c = static_cast<BionicContext*>(p);
+        const std::size_t n = static_cast<std::size_t>(st.x[2]);
+        const std::uint8_t ch = static_cast<std::uint8_t>(st.x[1] & 0xFFU);
+        if (n == 0 || !c->arena.Contains(st.x[0], n)) { st.x[0] = 0; return; }
+        const auto* ptr = reinterpret_cast<const std::uint8_t*>(st.x[0]);
+        for (std::size_t i = n; i > 0; --i) if (ptr[i - 1] == ch) { st.x[0] = st.x[0] + (i - 1); return; }
+        st.x[0] = 0;
+    }, u, false, 3);
+
+    auto hub = detail::GetOrCreateFdHub(ctx->thunks);
+    auto shared_maps = std::make_shared<detail::SharedMapRegistry>(ctx->arena, hub);
+    {
+        std::weak_ptr<detail::SharedMapRegistry> weak_maps = shared_maps;
+        std::lock_guard lk(ctx->wakers_mu);
+        ctx->extra_wakers.push_back([weak_maps]() {
+            if (auto sp = weak_maps.lock()) sp->FlushAll();
+        });
+    }
+
+    (void)t.Register("mmap", "libc.so", [ctx, hub, shared_maps](GuestCpuState& st) {
+        const GuestAddr hint = st.x[0];
+        const std::uint64_t req_len = st.x[1];
+        const mem::Prot arena_prot = PosixProtToArenaProt(st.x[2]);
+        const std::uint64_t flags = st.x[3];
+        const int fd = static_cast<int>(static_cast<std::int32_t>(st.x[4]));
+        const std::int64_t file_off = static_cast<std::int64_t>(st.x[5]);
+        if (req_len == 0) { ctx->SetGuestErrno(st, 22); st.x[0] = ~0ULL; return; }
+        if ((flags & 0x10ULL) != 0 && hint != 0) {
+            if ((flags & 0x20ULL) != 0 && arena_prot == mem::Prot::None) {
+                if (!ctx->arena.DecommitRegion(hint, AlignUp(req_len, kPageSize4K))) {
+                    ctx->SetGuestErrno(st, 12);
+                    st.x[0] = ~0ULL;
+                    return;
+                }
+                st.x[0] = hint;
+                return;
+            }
+            auto prot_res = ctx->arena.Protect(hint, req_len, arena_prot);
+            if (!prot_res) { ctx->SetGuestErrno(st, 12); st.x[0] = ~0ULL; return; }
+            const std::uint64_t clear_len = AlignUp(req_len, kPageSize4K);
+            if (mem::HasProt(arena_prot, mem::Prot::Write) && ctx->arena.IsWritable(hint, clear_len)) {
+                std::memset(ctx->arena.HostPtr(hint), 0, static_cast<std::size_t>(clear_len));
+            }
+            st.x[0] = hint;
+            return;
+        }
+        const bool is_file_backed = ((flags & 0x20ULL) == 0 && fd >= 0);
+        if (is_file_backed && (flags & 0x1ULL) != 0 && mem::HasProt(arena_prot, mem::Prot::Write) &&
+            hub->fs().IsReadOnlyFd(fd)) {
+            ctx->SetGuestErrno(st, detail::kPosixErofs); st.x[0] = ~0ULL; return;
+        }
+        const std::uint64_t aligned_len = AlignUp(req_len, kPageSize16K);
+        constexpr std::uint64_t k4GiB = 1ULL << 32;
+        std::uint64_t align = kPageSize64K;
+        if (aligned_len >= k4GiB && ctx->arena.reserved_size() >= (k4GiB * 2ULL)) align = k4GiB;
+        const mem::Prot alloc_prot = is_file_backed ? mem::Prot::RW : arena_prot;
+        auto res = ctx->arena.AllocateRegion(aligned_len, align, alloc_prot);
+        if (!res && align > kPageSize64K) res = ctx->arena.AllocateRegion(aligned_len, kPageSize64K, alloc_prot);
+        if (!res) { ctx->SetGuestErrno(st, 12); st.x[0] = ~0ULL; return; }
+        const GuestAddr va = res.value();
+        if (is_file_backed) {
+            if (hub->fs().Has(fd)) {
+                const std::int64_t off = std::max<std::int64_t>(0, file_off);
+                (void)hub->fs().Read(fd, ctx->arena.HostPtr(va), static_cast<std::size_t>(req_len), off);
+                if ((flags & 0x1ULL) != 0 && mem::HasProt(arena_prot, mem::Prot::Write)) {
+                    shared_maps->Track(va, req_len, fd, off);
+                }
+            } else {
+                log::Debug("BionicMem", "File mmap on non-sandbox fd=" + std::to_string(fd) + "; zero-backed");
+            }
+            if (arena_prot != mem::Prot::RW) (void)ctx->arena.Protect(va, aligned_len, arena_prot);
+        }
+        st.x[0] = va;
+    }, false, 6);
+    (void)t.Register("msync", "libc.so", [shared_maps](GuestCpuState& st) {
+        shared_maps->FlushRange(st.x[0], st.x[1], false);
+        st.x[0] = 0;
+    }, false, 3);
+    (void)t.Register("munmap", "libc.so", [ctx, shared_maps](GuestCpuState& st) {
+        const GuestAddr addr = st.x[0];
+        const std::uint64_t len = st.x[1];
+        shared_maps->FlushRange(addr, len, true);
+        if (addr != 0 && len > 0) {
+            (void)ctx->arena.DecommitRegion(addr, AlignUp(len, kPageSize4K));
+        }
+        st.x[0] = 0;
+    }, false, 2);
+    (void)t.Register("mprotect", "libc.so", [ctx](GuestCpuState& st) {
+        st.x[0] = ctx->arena.Protect(st.x[0], st.x[1], PosixProtToArenaProt(st.x[2])) ? 0ULL : static_cast<std::uint64_t>(-1LL);
+    }, false, 3);
+    (void)t.Register("madvise", "libc.so", [ctx](GuestCpuState& st) {
+        const int advice = static_cast<int>(st.x[2]);
+        if ((advice == 4 || advice == 8) && st.x[0] != 0 && st.x[1] >= kPageSize4K) {
+            (void)ctx->arena.DiscardPages(st.x[0], st.x[1]);
+        }
+        st.x[0] = 0;
+    }, false, 3);
+    (void)t.Register("mremap", "libc.so", [ctx](GuestCpuState& st) {
+        if (st.x[2] == 0) { ctx->SetGuestErrno(st, 22); st.x[0] = ~0ULL; return; }
+        const GuestAddr old_va = st.x[0];
+        const std::uint64_t old_len = st.x[1];
+        const std::uint64_t new_len = AlignUp(st.x[2], kPageSize16K);
+        auto res = ctx->arena.AllocateRegion(new_len, kPageSize64K, mem::Prot::RW);
+        if (!res) { st.x[0] = ~0ULL; return; }
+        const std::uint64_t copy_n = std::min(old_len, new_len);
+        if (copy_n > 0 && ctx->arena.Contains(old_va, copy_n)) {
+            std::memcpy(ctx->arena.HostPtr(res.value()), ctx->arena.HostPtr(old_va), static_cast<std::size_t>(copy_n));
+        }
+        if (old_va != 0 && old_len > 0) {
+            (void)ctx->arena.DecommitRegion(old_va, AlignUp(old_len, kPageSize4K));
+        }
+        st.x[0] = res.value();
+    }, false, 5);
+}
+
+} // namespace nemc::thunk::bionic

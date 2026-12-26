@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: Apache-2.0
+// Implements real multi-threaded Guest execution (IGuestThreadSpawner) for DynarmicBackend.
+// Recycles warm Dynarmic::A64::Jit instances across worker threads with cooperative shutdown.
+#include "jit/dynarmic/dynarmic_backend_internal.hpp"
+#include "jit/dynarmic/dynarmic_fastmem_veh.hpp"
+#include "jit/dynarmic/pool/jit_slot_factory.hpp"
+#include "nemc/common/host_thread_qos.hpp"
+#include "nemc/common/log.hpp"
+#include "nemc/thunk/bionic_shim.hpp"
+
+#include <algorithm>
+#include <chrono>
+
+namespace nemc::jit {
+namespace {
+constexpr std::uint64_t kMinWorkerStackBytes = 256ULL * 1024;
+constexpr std::uint64_t kDefaultWorkerStackBytes = 2ULL * 1024 * 1024;
+constexpr std::uint64_t kMaxWorkerStackBytes = 4ULL * 1024 * 1024;
+constexpr std::size_t kMaxSharedIdleWorkerUnits = 2U;
+constexpr std::size_t kMaxRecycledWorkerStacks = 4U;
+
+void FinalizeDetachedCleanup(mem::FastmemArena* arena, GuestAddr tls_va, std::thread& worker) noexcept {
+    if (arena && tls_va != 0) (void)arena->DecommitRegion(tls_va, kPageSize16K);
+    if (worker.joinable()) worker.detach();
+}
+} // namespace
+
+#ifdef NEMC_HAS_DYNARMIC
+std::unique_ptr<PooledJitUnit> DynarmicBackend::Impl::CreatePooledUnit(std::size_t processor_id, bool is_worker, bool direct_ir) {
+    auto unit = std::make_unique<PooledJitUnit>();
+    unit->processor_id = processor_id;
+    detail::InitBoundedJitSlot(*this, unit->callbacks, unit->jit, processor_id, unit->tpidr_el0,
+                               unit->tpidrro_el0, kVirtualGuestTid, &unit->thread_stop, 0, is_worker, direct_ir);
+    return unit;
+}
+
+void DynarmicBackend::Impl::EnsureSlot(ThreadExecState& state, std::size_t depth, bool is_worker) {
+    if (state.promote_requested.load(std::memory_order_acquire)) {
+        state.prefer_direct_ir.store(true, std::memory_order_relaxed);
+        if (depth == 0 && !state.depth0_unit) state.promote_requested.store(false, std::memory_order_release);
+    }
+    const bool direct_ir = state.prefer_direct_ir.load(std::memory_order_relaxed);
+    if (depth == 0) {
+        if (!state.depth0_unit) state.depth0_unit = CreatePooledUnit(state.processor_id, is_worker, direct_ir);
+        return;
+    }
+    auto& slot = state.nested_slots[depth];
+    if (!slot.jit) detail::InitBoundedJitSlot(*this, slot.callbacks, slot.jit, state.processor_id, state.tpidr_el0,
+                                              state.tpidrro_el0, state.guest_tid, &state.stop_requested, depth, is_worker, direct_ir);
+}
+#endif
+
+Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnRequest& req) {
+    if (!impl_->arena || !impl_->thunks) return Result<GuestThreadInfo>::Err("DynarmicBackend not initialized");
+#ifndef NEMC_HAS_DYNARMIC
+    (void)req;
+    return Result<GuestThreadInfo>::Err("Live Guest thread execution requires NEMC_ENABLE_DYNARMIC=ON");
+#else
+    if (impl_->global_stop.load(std::memory_order_acquire)) return Result<GuestThreadInfo>::Err("Runtime is shutting down; refusing new Guest thread");
+    if (req.start_routine == 0 || !impl_->arena->Contains(req.start_routine, 4)) return Result<GuestThreadInfo>::Err("pthread_create start_routine outside FastmemArena");
+
+    const std::uint64_t stack_bytes = AlignUp(
+        std::clamp<std::uint64_t>(req.stack_size > 0 ? req.stack_size : kDefaultWorkerStackBytes,
+                                  kMinWorkerStackBytes, kMaxWorkerStackBytes), kPageSize64K);
+
+    std::unique_ptr<PooledJitUnit> borrowed_unit;
+    bool pool_hit = false, prefer_direct_ir = false;
+    std::size_t proc_id = 0;
+    std::uint64_t guest_tid = 0, actual_stack_size = 0;
+    GuestAddr stack_base = 0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->threads_mu);
+        guest_tid = impl_->next_guest_tid++;
+        // Primary RenderThread/GameThread runs on dedicated direct-linked Tier-1 IR when GL graphics is active.
+        prefer_direct_ir = (impl_->cfg.gl_shadow_guest_va != 0 && guest_tid == kVirtualGuestTid + 1);
+    }
+    if (!prefer_direct_ir) {
+        borrowed_unit = impl_->jit_pool.Borrow();
+        pool_hit = (borrowed_unit != nullptr);
+        if (pool_hit) proc_id = borrowed_unit->processor_id;
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->threads_mu);
+        if (!pool_hit) {
+            if (impl_->free_processor_ids.empty()) {
+                if (auto ev = impl_->jit_pool.Borrow()) { proc_id = ev->processor_id; }
+                else return Result<GuestThreadInfo>::Err("Maximum concurrent Guest threads reached");
+            } else {
+                proc_id = impl_->free_processor_ids.back(); impl_->free_processor_ids.pop_back();
+            }
+            ++impl_->thread_stats.jit_pool_misses;
+        } else {
+            ++impl_->thread_stats.jit_pool_hits;
+        }
+        for (auto it = impl_->free_stacks.begin(); it != impl_->free_stacks.end(); ++it) {
+            if (it->size >= stack_bytes) { stack_base = it->base; actual_stack_size = it->size; impl_->free_stacks.erase(it); break; }
+        }
+    }
+
+    auto release_resources = [&]() {
+        const bool kept = borrowed_unit ? impl_->jit_pool.Return(std::move(borrowed_unit), true) : false;
+        std::lock_guard<std::mutex> lk(impl_->threads_mu);
+        if (!kept) impl_->free_processor_ids.push_back(proc_id);
+        if (stack_base != 0) impl_->free_stacks.push_back(RecycledStack{stack_base, actual_stack_size});
+    };
+    if (stack_base == 0) {
+        auto stack_res = impl_->arena->AllocateRegion(stack_bytes, kPageSize64K, mem::Prot::RW);
+        if (!stack_res) { release_resources(); return Result<GuestThreadInfo>::Err("Failed to allocate Guest worker stack: " + stack_res.error()); }
+        stack_base = stack_res.value(); actual_stack_size = stack_bytes;
+    }
+    auto tls_res = thunk::AllocateBionicTls(*impl_->arena, guest_tid);
+    if (!tls_res) { release_resources(); return Result<GuestThreadInfo>::Err("Failed to allocate Guest worker TLS: " + tls_res.error()); }
+
+    const GuestAddr tls_va = tls_res.value().tpidr_el0;
+    auto entry = std::make_shared<ManagedGuestThread>();
+    entry->handle = tls_va; entry->guest_tid = guest_tid;
+    entry->stack_base = stack_base; entry->stack_size = actual_stack_size;
+    entry->stack_top = AlignDown(stack_base + actual_stack_size - 64ULL, 16ULL);
+    entry->processor_id = proc_id; entry->detached = req.detached;
+    entry->exec.processor_id = proc_id; entry->exec.guest_tid = guest_tid;
+    entry->exec.prefer_direct_ir.store(prefer_direct_ir, std::memory_order_relaxed);
+    entry->exec.tpidr_el0 = tls_va; entry->exec.tpidrro_el0 = tls_va;
+    entry->exec.depth0_unit = std::move(borrowed_unit);
+
+    {
+        std::lock_guard<std::mutex> lk(impl_->threads_mu);
+        impl_->threads[entry->handle] = entry;
+        ++impl_->thread_stats.threads_spawned;
+        ++impl_->thread_stats.active_threads;
+        if (req.detached) ++impl_->thread_stats.threads_detached;
+    }
+
+    Impl* impl_ptr = impl_.get();
+    const GuestAddr start_pc = req.start_routine;
+    const std::uint64_t arg = req.arg;
+
+    entry->worker = std::thread([impl_ptr, entry, start_pc, arg]() {
+        if (entry->guest_tid == kVirtualGuestTid + 1) (void)ApplyCurrentThreadQos(ThreadQosTier::CriticalLatency);
+        ExecutionStats worker_stats{};
+        auto res = impl_ptr->ExecuteAtDepth(
+            entry->exec, 0, true, start_pc, entry->stack_top, entry->handle,
+            {arg, 0, 0, 0, 0, 0, 0, 0}, impl_ptr->cfg.worker_max_ticks, impl_ptr->cfg.worker_timeout_ms, &worker_stats);
+        GuestAddr gl_exp = entry->handle;
+        (void)impl_ptr->active_gl_tls.compare_exchange_strong(gl_exp, 0ULL, std::memory_order_acq_rel);
+        if (impl_ptr->thunks) thunk::FlushBionicThreadHeapCache(*impl_ptr->thunks, entry->handle);
+        entry->exec.ReleaseNestedSlots();
+        bool pool_over_cap = impl_ptr->global_stop.load(std::memory_order_acquire);
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+        if (!pool_over_cap && impl_ptr->shared_cache && impl_ptr->jit_pool.IdleCount() >= kMaxSharedIdleWorkerUnits) pool_over_cap = true;
+#endif
+        const bool kept_in_pool = entry->exec.prefer_direct_ir.load(std::memory_order_relaxed) ? false
+            : impl_ptr->jit_pool.Return(std::move(entry->exec.depth0_unit), pool_over_cap);
+        entry->exec.depth0_unit.reset();
+        if (entry->exec.adaptive_direct_ir_slot.load(std::memory_order_relaxed)) {
+            impl_ptr->adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
+            entry->exec.adaptive_direct_ir_slot.store(false, std::memory_order_relaxed);
+        }
+        {
+            std::lock_guard<std::mutex> d_lk(entry->done_mu);
+            if (res) entry->retval = res.value(); else entry->error_msg = res.error();
+            entry->finished = true;
+        }
+        entry->done_cv.notify_all();
+        std::thread detached_self;
+        bool decommit_tls = false;
+        {
+            std::lock_guard<std::mutex> lk(impl_ptr->threads_mu);
+            if (!res && !impl_ptr->global_stop.load(std::memory_order_relaxed)) {
+                if (impl_ptr->last_worker_error.empty()) {
+                    impl_ptr->last_worker_error = "Worker TID=" + std::to_string(entry->guest_tid) + ": " + res.error();
+                }
+                impl_ptr->global_stop.store(true, std::memory_order_release);
+                impl_ptr->watchdog.Wake();
+            }
+            impl_ptr->thread_stats.total_worker_ticks += worker_stats.executed_ticks;
+            impl_ptr->thread_stats.total_worker_thunks += worker_stats.thunk_calls;
+            impl_ptr->thread_stats.total_worker_svcs += worker_stats.svc_calls;
+            ++impl_ptr->thread_stats.threads_completed;
+            if (impl_ptr->thread_stats.active_threads > 0) --impl_ptr->thread_stats.active_threads;
+            if (!kept_in_pool) impl_ptr->free_processor_ids.push_back(entry->processor_id);
+            if (impl_ptr->free_stacks.size() < kMaxRecycledWorkerStacks) {
+                impl_ptr->free_stacks.push_back(RecycledStack{entry->stack_base, entry->stack_size});
+            } else if (impl_ptr->arena) {
+                (void)impl_ptr->arena->DecommitRegion(entry->stack_base, entry->stack_size);
+            }
+            if (entry->detached && !entry->joined) {
+                if (entry->worker.joinable()) detached_self = std::move(entry->worker);
+                impl_ptr->threads.erase(entry->handle);
+                impl_ptr->thread_names.erase(entry->handle);
+                decommit_tls = true;
+            }
+        }
+        FinalizeDetachedCleanup(decommit_tls ? impl_ptr->arena : nullptr, entry->handle, detached_self);
+    });
+    return Result<GuestThreadInfo>::Ok(GuestThreadInfo{entry->handle, guest_tid, tls_va});
+#endif
+}
+
+Result<std::uint64_t> DynarmicBackend::JoinThread(std::uint64_t thread_handle) {
+    std::shared_ptr<ManagedGuestThread> entry;
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lk(impl_->threads_mu);
+        auto it = impl_->threads.find(thread_handle);
+        if (it == impl_->threads.end()) return Result<std::uint64_t>::Err("Unknown Guest thread handle");
+        entry = it->second;
+        if (entry->detached || entry->joined) return Result<std::uint64_t>::Err("Guest thread is detached or already joined");
+        entry->joined = true;
+        to_join = std::move(entry->worker);
+    }
+    if (to_join.joinable()) {
+        std::unique_lock<std::mutex> d_lk(entry->done_mu);
+        while (!entry->finished) {
+            if (impl_->global_stop.load(std::memory_order_acquire)) {
+                d_lk.unlock();
+                std::lock_guard<std::mutex> lk(impl_->threads_mu);
+                entry->worker = std::move(to_join); entry->joined = false;
+                return Result<std::uint64_t>::Err("Interrupted by runtime shutdown");
+            }
+            (void)entry->done_cv.wait_for(d_lk, std::chrono::milliseconds(50));
+        }
+        d_lk.unlock();
+        to_join.join();
+    }
+    std::uint64_t retval = 0;
+    { std::lock_guard<std::mutex> d_lk(entry->done_mu); retval = entry->retval; }
+    { std::lock_guard<std::mutex> lk(impl_->threads_mu); impl_->threads.erase(thread_handle); impl_->thread_names.erase(thread_handle); ++impl_->thread_stats.threads_joined; }
+    if (impl_->arena) (void)impl_->arena->DecommitRegion(thread_handle, kPageSize16K);
+    return Result<std::uint64_t>::Ok(retval);
+}
+
+Result<void> DynarmicBackend::DetachThread(std::uint64_t thread_handle) {
+    std::thread finished_worker;
+    bool decommit_tls = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->threads_mu);
+        auto it = impl_->threads.find(thread_handle);
+        if (it == impl_->threads.end()) return Result<void>::Err("Unknown Guest thread handle");
+        auto entry = it->second;
+        if (!entry->detached && !entry->joined) { entry->detached = true; ++impl_->thread_stats.threads_detached; }
+        bool is_finished = false;
+        { std::lock_guard<std::mutex> d_lk(entry->done_mu); is_finished = entry->finished; }
+        if (entry->detached && is_finished && !entry->joined) {
+            if (entry->worker.joinable()) finished_worker = std::move(entry->worker);
+            impl_->threads.erase(it); impl_->thread_names.erase(thread_handle); decommit_tls = true;
+        }
+    }
+    FinalizeDetachedCleanup(decommit_tls ? impl_->arena : nullptr, thread_handle, finished_worker);
+    return Result<void>::Ok();
+}
+
+void DynarmicBackend::ExitCurrentThread(std::uint64_t retval) noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    if (ThreadExecState* st = CurrentThreadExecState(); st && st->active_depth > 0) {
+        if (auto* cb = st->ActiveCallbacks(st->active_depth - 1)) cb->MarkThreadExited(retval);
+    }
+#else
+    (void)retval;
+#endif
+}
+
+bool DynarmicBackend::SetThreadName(std::uint64_t thread_handle, std::string_view name) {
+    const ThreadQosTier tier = ClassifyGuestThreadTier(name);
+    const bool is_server = IsServerThreadName(name);
+    const bool is_active_gl = (thread_handle != 0 &&
+                               impl_->active_gl_tls.load(std::memory_order_acquire) == thread_handle);
+    if (ThreadExecState* cur = CurrentThreadExecState(); cur && cur->tpidr_el0 == thread_handle) {
+        const bool keep_critical = is_active_gl || (cur->guest_tid == kVirtualGuestTid + 1) ||
+                                   is_server ||
+                                   (cur->prefer_direct_ir.load(std::memory_order_relaxed) &&
+                                    !cur->adaptive_direct_ir_slot.load(std::memory_order_relaxed));
+        (void)ApplyCurrentThreadQos(keep_critical ? ThreadQosTier::CriticalLatency : tier);
+        if (is_server) {
+            cur->prefer_direct_ir.store(true, std::memory_order_relaxed);
+            cur->promote_requested.store(true, std::memory_order_release);
+#ifdef NEMC_HAS_DYNARMIC
+            if (auto* cb = cur->ActiveCallbacks(0)) cb->RequestPromoteDirectIr();
+#endif
+        }
+    }
+    std::lock_guard<std::mutex> lk(impl_->threads_mu);
+    impl_->thread_names[thread_handle] = std::string(name);
+    if (auto it = impl_->threads.find(thread_handle); it != impl_->threads.end()) {
+#ifdef _WIN32
+        if (it->second->worker.joinable()) {
+            const bool keep_critical = is_active_gl || (it->second->guest_tid == kVirtualGuestTid + 1) ||
+                                       is_server ||
+                                       (it->second->exec.prefer_direct_ir.load(std::memory_order_relaxed) &&
+                                        !it->second->exec.adaptive_direct_ir_slot.load(std::memory_order_relaxed));
+            (void)ApplyNativeThreadQos(it->second->worker.native_handle(),
+                                       keep_critical ? ThreadQosTier::CriticalLatency : tier);
+        }
+#endif
+        if (is_server) it->second->exec.promote_requested.store(true, std::memory_order_release);
+    }
+    return true;
+}
+
+std::string DynarmicBackend::GetThreadName(std::uint64_t thread_handle) const {
+    std::lock_guard<std::mutex> lk(impl_->threads_mu);
+    auto it = impl_->thread_names.find(thread_handle);
+    return (it != impl_->thread_names.end()) ? it->second : std::string{};
+}
+
+std::uint64_t DynarmicBackend::GetGuestTid(std::uint64_t thread_handle) const noexcept {
+    if (thread_handle == 0) {
+        if (ThreadExecState* st = CurrentThreadExecState()) return st->guest_tid;
+        return kVirtualGuestTid;
+    }
+    std::lock_guard<std::mutex> lk(impl_->threads_mu);
+    auto it = impl_->threads.find(thread_handle);
+    return (it != impl_->threads.end()) ? it->second->guest_tid : kVirtualGuestTid;
+}
+
+void DynarmicBackend::RequestStopAllThreads() noexcept {
+    impl_->global_stop.store(true, std::memory_order_release);
+#ifdef NEMC_HAS_DYNARMIC
+    impl_->watchdog.Wake();
+#endif
+    std::lock_guard<std::mutex> lk(impl_->threads_mu);
+    for (auto& [handle, entry] : impl_->threads) entry->exec.stop_requested.store(true, std::memory_order_release);
+}
+
+void DynarmicBackend::JoinAllThreads() noexcept {
+    RequestStopAllThreads();
+    std::vector<std::shared_ptr<ManagedGuestThread>> remaining;
+    { std::lock_guard<std::mutex> lk(impl_->threads_mu); for (auto& [h, e] : impl_->threads) remaining.push_back(e); }
+    const auto join_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    for (auto& entry : remaining) {
+        std::thread to_join;
+        { std::lock_guard<std::mutex> lk(impl_->threads_mu); if (entry->worker.joinable()) to_join = std::move(entry->worker); }
+        if (!to_join.joinable()) continue;
+        std::unique_lock<std::mutex> d_lk(entry->done_mu);
+        const bool done = entry->done_cv.wait_until(d_lk, join_deadline, [&]() { return entry->finished; });
+        d_lk.unlock();
+        if (done) { to_join.join(); continue; }
+        const std::string tname = GetThreadName(entry->handle);
+        log::Warn("JIT", "Detaching unresponsive Guest worker TID=" + std::to_string(entry->guest_tid) +
+                             (tname.empty() ? "" : (" (" + tname + ")")) + " during shutdown");
+        to_join.detach();
+        std::lock_guard<std::mutex> lk(impl_->threads_mu);
+        ++impl_->thread_stats.threads_detached_on_shutdown;
+    }
+    std::lock_guard<std::mutex> lk(impl_->threads_mu);
+    impl_->threads.clear();
+    impl_->thread_names.clear();
+}
+
+bool DynarmicBackend::IsStopRequested() const noexcept { return impl_->global_stop.load(std::memory_order_acquire); }
+std::string DynarmicBackend::LastWorkerError() const { std::lock_guard<std::mutex> lk(impl_->threads_mu); return impl_->last_worker_error; }
+GuestThreadStats DynarmicBackend::ThreadStats() const noexcept { std::lock_guard<std::mutex> lk(impl_->threads_mu); return impl_->thread_stats; }
+
+} // namespace nemc::jit

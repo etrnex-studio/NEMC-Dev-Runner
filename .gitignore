@@ -1,0 +1,47 @@
+# Build outputs
+/build/
+/out/
+/cmake-build-*/
+*.exe
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.dll
+*.so
+*.dylib
+
+# BYOB user-supplied APKs and local extraction caches (NEVER commit official files)
+*.apk
+*.apks
+*.xapk
+*.dex
+*.mcp
+*.mcs
+*.a64c
+/cache/
+/.nemc-cache/
+/user-data/
+
+# Local temporary logs, captures & benchmarks
+perf_tmp*
+tmp_*
+*.bmp
+*.log
+
+# IDE & OS
+/.vs/
+/.vscode/
+/.idea/
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+
+# Secrets
+.env
+.env.*
+
+# Local personal agent rules (untracked)
+AGENTS.local.md
+CLAUDE.local.md
