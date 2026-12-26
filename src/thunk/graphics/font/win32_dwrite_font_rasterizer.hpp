@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Win32 shared font helpers, RAII COM pointer, and DirectWrite grayscale text renderer.
+// Win32 shared font helpers, RAII COM pointer, and DirectWrite grayscale glyph renderer.
 #pragma once
 
 #include "nemc/common/utf_codec.hpp"
 #include "nemc/thunk/font_rasterizer.hpp"
+#include "thunk/graphics/font/font_cache.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -12,8 +13,10 @@
 #include <cstring>
 #include <cwchar>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -84,29 +87,43 @@ private:
     return kFace;
 }
 
-[[nodiscard]] inline std::wstring ResolveWindowsFontFace(std::string_view font_name) {
-    if (font_name.empty()) return DefaultInstalledSansFace();
-    const std::size_t slash = font_name.find_last_of("/\\");
-    std::string_view base = (slash == std::string_view::npos) ? font_name : font_name.substr(slash + 1);
-    if (const std::size_t dot = base.find_last_of('.'); dot != std::string_view::npos) {
-        const std::string_view ext = base.substr(dot);
-        if (ext == ".ttf" || ext == ".otf" || ext == ".ttc" || ext == ".TTF" || ext == ".OTF") {
-            base = base.substr(0, dot);
+[[nodiscard]] inline const std::wstring& DefaultInstalledMonoFace() {
+    static const std::wstring kFace = []() -> std::wstring {
+        for (const wchar_t* cand : {L"Consolas", L"Cascadia Mono", L"Courier New"}) {
+            if (IsWin32GdiFontInstalled(cand)) return std::wstring(cand);
         }
-    }
-    if (base.empty() || base == "default" || base == "sans-serif" || base == "Roboto" ||
-        base == "DroidSans" || base == "DroidSansFallback" || base == "Helvetica" ||
-        base == "Arial" || base == "NotoSansCJK" || base == "Minecraft" ||
-        base == "FZLTHJW_1" || base == "NotoSansSC-Regular") {
         return DefaultInstalledSansFace();
+    }();
+    return kFace;
+}
+
+// Generic cached GDI font-family resolver for the Win32 GDI fallback path (negative-caches misses).
+[[nodiscard]] inline std::wstring ResolveGdiFontFace(std::string_view font_name) {
+    const std::string key = NormalizeFontFamilyKey(font_name);
+    const GenericFontAlias alias = ClassifyGenericFontAlias(key);
+    if (alias == GenericFontAlias::Sans) return DefaultInstalledSansFace();
+    if (alias == GenericFontAlias::Serif) return DefaultInstalledSerifFace();
+    if (alias == GenericFontAlias::Monospace) return DefaultInstalledMonoFace();
+
+    static std::mutex g_mu;
+    static std::unordered_map<std::string, std::wstring> g_cache;
+    {
+        std::lock_guard lk(g_mu);
+        if (auto it = g_cache.find(key); it != g_cache.end()) return it->second;
     }
-    if (base == "monospace" || base == "DroidSansMono") return L"Consolas";
-    if (base == "serif") return DefaultInstalledSerifFace();
-    std::wstring face = nemc::Utf8ToWide(base);
-    if (face.empty() || face.size() >= LF_FACESIZE || !IsWin32GdiFontInstalled(face.c_str())) {
-        return DefaultInstalledSansFace();
+
+    const std::wstring candidate = nemc::Utf8ToWide(StripFontPathAndExt(font_name));
+    std::wstring resolved =
+        (!candidate.empty() && candidate.size() < LF_FACESIZE && IsWin32GdiFontInstalled(candidate.c_str()))
+            ? candidate
+            : DefaultInstalledSansFace();
+
+    {
+        std::lock_guard lk(g_mu);
+        if (g_cache.size() >= 512U) g_cache.clear();
+        g_cache.emplace(key, resolved);
     }
-    return face;
+    return resolved;
 }
 
 [[nodiscard]] inline int ComputeFontPadding(const FontRasterizeRequest& req) noexcept {
@@ -120,6 +137,62 @@ private:
 
 [[nodiscard]] inline float ClampFontSizePx(float font_size) noexcept {
     return std::clamp(font_size > 0.0f ? font_size : 24.0f, 4.0f, 256.0f);
+}
+
+// Rasterizes a DirectWrite glyph run directly into an 8-bit grayscale coverage buffer.
+[[nodiscard]] inline bool RasterizeGlyphRunToCoverage(IDWriteFactory2* factory,
+                                                      DWRITE_GLYPH_RUN const* run,
+                                                      float px,
+                                                      float py,
+                                                      std::vector<std::uint8_t>& cov,
+                                                      std::vector<std::uint8_t>& alpha_scratch,
+                                                      int width,
+                                                      int height) noexcept {
+    if (!run || run->glyphCount == 0 || !factory) return false;
+    ComPtr<IDWriteGlyphRunAnalysis> analysis;
+    HRESULT hr = factory->CreateGlyphRunAnalysis(
+        run, nullptr, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+        DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_ENABLED,
+        DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, px, py, analysis.Put());
+    if (FAILED(hr) || !analysis) {
+        hr = factory->CreateGlyphRunAnalysis(
+            run, nullptr, DWRITE_RENDERING_MODE_NATURAL,
+            DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_ENABLED,
+            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, px, py, analysis.Put());
+        if (FAILED(hr) || !analysis) return false;
+    }
+
+    RECT rc{};
+    hr = analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1, &rc);
+    if (FAILED(hr)) return false;
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return true;
+
+    const int bw = rc.right - rc.left;
+    const int bh = rc.bottom - rc.top;
+    const std::size_t sz = static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh);
+    if (sz == 0 || sz > 16ULL * 1024ULL * 1024ULL) return true;
+
+    alpha_scratch.resize(sz);
+    if (FAILED(analysis->CreateAlphaTexture(
+            DWRITE_TEXTURE_ALIASED_1x1, &rc, alpha_scratch.data(), static_cast<UINT32>(sz)))) {
+        return false;
+    }
+
+    for (int sy = 0; sy < bh; ++sy) {
+        const int dy = rc.top + sy;
+        if (dy < 0 || dy >= height) continue;
+        const std::size_t dst_row = static_cast<std::size_t>(dy) * static_cast<std::size_t>(width);
+        const std::size_t src_row = static_cast<std::size_t>(sy) * static_cast<std::size_t>(bw);
+        for (int sx = 0; sx < bw; ++sx) {
+            const int dx = rc.left + sx;
+            if (dx < 0 || dx >= width) continue;
+            const std::uint32_t s = alpha_scratch[src_row + static_cast<std::size_t>(sx)];
+            if (s == 0U) continue;
+            std::uint8_t& d = cov[dst_row + static_cast<std::size_t>(dx)];
+            d = static_cast<std::uint8_t>(s + d - (s * d + 127U) / 255U);
+        }
+    }
+    return true;
 }
 
 // Stack-scoped DirectWrite renderer capturing pure 8-bit grayscale glyph coverage (zero ClearType).
@@ -164,52 +237,9 @@ public:
                                            DWRITE_GLYPH_RUN const* run,
                                            DWRITE_GLYPH_RUN_DESCRIPTION const*,
                                            IUnknown*) noexcept override {
-        if (!run || run->glyphCount == 0 || !factory_) return S_OK;
         const float px = ox + x_offset_;
         const float py = std::round(oy + y_offset_);
-
-        ComPtr<IDWriteGlyphRunAnalysis> analysis;
-        HRESULT hr = factory_->CreateGlyphRunAnalysis(
-            run, nullptr, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-            DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_ENABLED,
-            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, px, py, analysis.Put());
-        if (FAILED(hr) || !analysis) {
-            hr = factory_->CreateGlyphRunAnalysis(
-                run, nullptr, DWRITE_RENDERING_MODE_NATURAL,
-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_ENABLED,
-                DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, px, py, analysis.Put());
-            if (FAILED(hr) || !analysis) return S_OK;
-        }
-
-        RECT rc{};
-        hr = analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1, &rc);
-        if (FAILED(hr) || rc.right <= rc.left || rc.bottom <= rc.top) return S_OK;
-
-        const int bw = rc.right - rc.left;
-        const int bh = rc.bottom - rc.top;
-        const std::size_t sz = static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh);
-        if (sz == 0 || sz > 16ULL * 1024ULL * 1024ULL) return S_OK;
-
-        alpha_scratch_.resize(sz);
-        if (FAILED(analysis->CreateAlphaTexture(
-                DWRITE_TEXTURE_ALIASED_1x1, &rc, alpha_scratch_.data(), static_cast<UINT32>(sz)))) {
-            return S_OK;
-        }
-
-        for (int sy = 0; sy < bh; ++sy) {
-            const int dy = rc.top + sy;
-            if (dy < 0 || dy >= height_) continue;
-            const std::size_t dst_row = static_cast<std::size_t>(dy) * static_cast<std::size_t>(width_);
-            const std::size_t src_row = static_cast<std::size_t>(sy) * static_cast<std::size_t>(bw);
-            for (int sx = 0; sx < bw; ++sx) {
-                const int dx = rc.left + sx;
-                if (dx < 0 || dx >= width_) continue;
-                const std::uint32_t s = alpha_scratch_[src_row + static_cast<std::size_t>(sx)];
-                if (s == 0U) continue;
-                std::uint8_t& d = cov_[dst_row + static_cast<std::size_t>(dx)];
-                d = static_cast<std::uint8_t>(s + d - (s * d + 127U) / 255U);
-            }
-        }
+        (void)RasterizeGlyphRunToCoverage(factory_, run, px, py, cov_, alpha_scratch_, width_, height_);
         return S_OK;
     }
 

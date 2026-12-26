@@ -60,7 +60,7 @@ public:
     void SetSilentAudio(bool enabled) noexcept;
     [[nodiscard]] bool silent_audio() const noexcept { return silent_audio_.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t silent_audio_overrides() const noexcept { return silent_audio_overrides_.load(std::memory_order_relaxed); }
-    static constexpr std::size_t kPostHudCacheMaxBytes = 16ULL * 1024 * 1024;
+    static constexpr std::size_t kPostHudCacheMaxBytes = 64ULL * 1024 * 1024;
 
     void StartBackgroundPrewarm(std::size_t max_threads = 0);
     void StopBackgroundPrewarm() noexcept;

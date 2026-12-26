@@ -98,7 +98,10 @@ struct AssetManagerState {
         return fallback;
     }
 
+    static constexpr std::uint64_t kPoolBytes = 16ULL * 1024 * 1024;
+
     GuestAddr scratch_base = 0;
+    std::uint64_t scratch_size = 0;
     std::map<GuestAddr, std::uint64_t> free_spans;
 
     AssetManagerState(mem::FastmemArena& a, const AndroidShimConfig& cfg)
@@ -106,12 +109,36 @@ struct AssetManagerState {
           provider(cfg.asset_provider),
           fallback_dir(!cfg.paths.assets_dir.empty() ? cfg.paths.assets_dir : cfg.extracted_assets_dir) {}
 
+    ~AssetManagerState() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto& [handle, asset] : open_assets) {
+            (void)handle;
+            if (!asset.guest_buf_in_pool && asset.guest_buf_va != 0 && asset.guest_buf_cap != 0) {
+                (void)arena.DecommitRegion(asset.guest_buf_va, asset.guest_buf_cap);
+            }
+        }
+        open_assets.clear();
+        for (const auto& [handle, dir] : open_dirs) {
+            (void)handle;
+            if (!dir.name_buf_in_pool && dir.name_buf_va != 0 && dir.name_buf_cap != 0) {
+                (void)arena.DecommitRegion(dir.name_buf_va, dir.name_buf_cap);
+            }
+        }
+        open_dirs.clear();
+        if (scratch_base != 0 && scratch_size != 0) {
+            (void)arena.DecommitRegion(scratch_base, scratch_size);
+            scratch_base = 0;
+            scratch_size = 0;
+        }
+        free_spans.clear();
+    }
+
     bool EnsureScratchLocked() {
         if (scratch_base != 0) return true;
-        constexpr std::uint64_t kPoolBytes = 4ULL * 1024 * 1024;
         auto res = arena.AllocateRegion(kPoolBytes, kPageSize64K, mem::Prot::RW);
         if (!res) return false;
         scratch_base = res.value();
+        scratch_size = kPoolBytes;
         free_spans[scratch_base] = kPoolBytes;
         return true;
     }

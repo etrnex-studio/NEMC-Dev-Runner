@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Unit tests for pure-grayscale DirectWrite/GDI font rasterization, tight metrics, and contrast LUT.
 #include "test_harness.hpp"
+#include "test_fixtures.hpp"
+#include "nemc/byob/apk_asset_store.hpp"
+#include "nemc/byob/apk_extractor.hpp"
+#include "nemc/mem/fastmem_arena.hpp"
+#include "nemc/thunk/android_ndk_shim.hpp"
 #include "nemc/thunk/font_rasterizer.hpp"
 #include "nemc/thunk/graphics_backend.hpp"
+#include "nemc/thunk/thunk_table.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <limits>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <thread>
+#include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -260,10 +269,182 @@ void TestGraphicsBackendUiFontMipmapToggle() {
     gfx->GlDeleteObjects(nemc::thunk::GlObjectKind::Texture, 1, &tex);
 }
 
+void TestGenericFontCacheAndGlyphLruEviction() {
+    auto host = nemc::thunk::CreateHostFontRasterizer();
+    EXPECT(host != nullptr);
+
+    // 1. Generic family-name cache hit, case/path/ext normalization, and negative-cache fallback.
+    auto raster = [&](const char* font_name, const char* text, bool tight = true) {
+        nemc::thunk::FontRasterizeRequest req{};
+        req.font_name = font_name;
+        req.text = text;
+        req.font_size = 24.0f;
+        req.tight_glyph_metrics = tight;
+        return host->Rasterize(req);
+    };
+    const auto arial_a = raster("Arial", "A");
+    const auto arial_mixed = raster("aRiAl", "A");
+    const auto arial_path = raster("assets/fonts/Arial.TTF", "A");
+    EXPECT(arial_a.width == arial_mixed.width && arial_a.height == arial_mixed.height &&
+           arial_a.rgba == arial_mixed.rgba && arial_a.rgba == arial_path.rgba);
+
+    const auto def_sans = raster("", "Q");
+    EXPECT(def_sans.rgba == raster("sans-serif", "Q").rgba);
+    EXPECT(def_sans.rgba == raster("SyntheticUnknownModFont_001.ttf", "Q").rgba);
+    EXPECT(def_sans.rgba == raster("SyntheticUnknownModFont_001.ttf", "Q").rgba);
+    for (const char* css : {"serif", "monospace", "default"}) {
+        EXPECT(MeasureInkAndVerifyPureGrayscale(raster(css, "M")).has_ink);
+    }
+
+    // Direct IDWriteFontFace fast path must fall back to layout when primary face lacks a CJK glyph.
+    if (HostHasModernCjkOutlineFont()) {
+        EXPECT(MeasureInkAndVerifyPureGrayscale(raster("Arial", "\xE4\xB8\xAD", true)).has_ink);
+    }
+    auto headless = nemc::thunk::CreateHeadlessFontRasterizer();
+    EXPECT(headless != nullptr && headless->RasterizeCodepoint('A', 16.0f).width > 0U);
+
+    // 2. 8 MiB glyph LRU hit + byte-budget eviction stress (> 9 MiB total) + thread safety.
+    auto make_box_req = [](int idx) {
+        nemc::thunk::FontRasterizeRequest req{};
+        req.text = "LRU_ENTRY_" + std::to_string(idx);
+        req.font_size = 20.0f;
+        req.max_width = 256;
+        req.max_height = 64; // 64 KiB RGBA8888 per entry
+        return req;
+    };
+    const auto first_before = host->Rasterize(make_box_req(0));
+    EXPECT(first_before.width == 256U && first_before.height == 64U &&
+           first_before.rgba == host->Rasterize(make_box_req(0)).rgba);
+    for (int i = 1; i < 150; ++i) { // 150 * 64 KiB = 9.375 MiB > 8 MiB LRU ceiling
+        EXPECT(host->Rasterize(make_box_req(i)).width == 256U);
+    }
+    EXPECT(host->Rasterize(make_box_req(0)).rgba == first_before.rgba);
+
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int k = 0; k < 24; ++k) {
+                const auto b = host->RasterizeCodepoint(static_cast<std::uint32_t>('A' + ((t + k) % 26)), 20.0f);
+                EXPECT(b.width > 0 && b.height > 0);
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+}
+
+void TestVfsFourShardRetentionPoolReuseAndInflate() {
+    const auto tmp_big = std::filesystem::temp_directory_path() / "nemc_test_vfs_64m_lru.zip";
+    const auto tmp_def = std::filesystem::temp_directory_path() / "nemc_test_vfs_deflate.zip";
+    struct Cleanup {
+        std::filesystem::path a, b;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(a, ec); std::filesystem::remove(b, ec); }
+    } cleanup{tmp_big, tmp_def};
+    auto write_bin = [](const std::filesystem::path& p, const std::vector<std::uint8_t>& d) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
+    };
+
+    // 1. AssetLruCache 4-shard 64 MiB post-HUD retention (16 MiB/shard, zero 1 MiB cliff thrash).
+    const std::string blob_a(3ULL * 1024 * 1024, 'A');
+    const std::string blob_b(6ULL * 1024 * 1024, '\x3C');
+    write_bin(tmp_big, nemc::test_fixtures::BuildSyntheticStoredZip({
+        {"assets/ui/atlas_a.astc", blob_a}, {"assets/ui/mid6m.bin", blob_b},
+    }));
+
+    nemc::byob::ApkAssetStore store;
+    EXPECT(store.Open(tmp_big).ok());
+    store.TrimAfterHud();
+    EXPECT(store.cache_max_bytes() == nemc::byob::ApkAssetStore::kPostHudCacheMaxBytes &&
+           store.cache_max_bytes() == 64ULL * 1024 * 1024);
+    auto r1 = store.ReadAssetShared("ui/atlas_a.astc");
+    auto r2 = store.ReadAssetShared("ui/mid6m.bin");
+    EXPECT(r1.ok() && r2.ok() && r1.value()->size() == blob_a.size() && r2.value()->size() == blob_b.size());
+    const std::uint64_t hits_before = store.cache_hits();
+    auto r1_hit = store.ReadAssetShared("ui/atlas_a.astc");
+    auto r2_hit = store.ReadAssetShared("ui/mid6m.bin");
+    EXPECT(r1_hit.ok() && r2_hit.ok() && store.cache_hits() >= hits_before + 2U);
+    EXPECT(r1_hit.value().get() == r1.value().get() && r2_hit.value().get() == r2.value().get());
+
+    // 2. InflateRaw zero-fill-free correctness: stored block + fixed Huffman + RLE + overlap + copy.
+    std::vector<std::uint8_t> raw_def;
+    std::uint32_t bbuf = 0;
+    int bcnt = 0;
+    auto put_lsb = [&](std::uint32_t v, int n) {
+        for (int i = 0; i < n; ++i) {
+            bbuf |= ((v >> i) & 1U) << bcnt++;
+            if (bcnt == 8) { raw_def.push_back(static_cast<std::uint8_t>(bbuf)); bbuf = 0; bcnt = 0; }
+        }
+    };
+    auto put_msb = [&](std::uint32_t v, int n) { for (int i = n - 1; i >= 0; --i) put_lsb((v >> i) & 1U, 1); };
+    auto align = [&]() { if (bcnt > 0) { raw_def.push_back(static_cast<std::uint8_t>(bbuf)); bbuf = 0; bcnt = 0; } };
+    put_lsb(0, 3); align(); // Block 1: non-final stored "ABCD"
+    put_lsb(4, 16); put_lsb(static_cast<std::uint16_t>(~4U), 16);
+    for (char c : std::string_view("ABCD")) raw_def.push_back(static_cast<std::uint8_t>(c));
+    put_lsb(3, 3); // Block 2: final fixed Huffman (bfinal=1, btype=1)
+    put_msb(48U + static_cast<std::uint32_t>('X'), 8);
+    put_msb(4U, 7); put_msb(0U, 5); // len=6, dist=1 -> "XXXXXX"
+    for (char c : std::string_view("123")) put_msb(48U + static_cast<std::uint32_t>(c), 8);
+    put_msb(8U, 7); put_msb(2U, 5); // len=10, dist=3 -> "1231231231"
+    put_msb(4U, 7); put_msb(6U, 5); put_lsb(1U, 2); // len=6, dist=10 -> "123123"
+    put_msb(0U, 7); align();
+    const std::string expected = "ABCDXXXXXXX1231231231231123123";
+    const std::string entry_name = "assets/pack/stream.dat";
+    auto def_zip = nemc::test_fixtures::BuildSyntheticStoredZip({
+        {entry_name, std::string(reinterpret_cast<const char*>(raw_def.data()), raw_def.size())},
+    });
+    const auto crc = nemc::byob::ApkExtractor::ComputeCrc32(
+        reinterpret_cast<const std::uint8_t*>(expected.data()), expected.size());
+    const auto usz = static_cast<std::uint32_t>(expected.size());
+    const std::size_t cd_off = 30U + entry_name.size() + raw_def.size();
+    nemc::test_fixtures::WriteLE<std::uint16_t>(def_zip, 8U, 8U);
+    nemc::test_fixtures::WriteLE<std::uint32_t>(def_zip, 14U, crc);
+    nemc::test_fixtures::WriteLE<std::uint32_t>(def_zip, 22U, usz);
+    nemc::test_fixtures::WriteLE<std::uint16_t>(def_zip, cd_off + 10U, 8U);
+    nemc::test_fixtures::WriteLE<std::uint32_t>(def_zip, cd_off + 16U, crc);
+    nemc::test_fixtures::WriteLE<std::uint32_t>(def_zip, cd_off + 24U, usz);
+    write_bin(tmp_def, def_zip);
+    nemc::byob::ApkAssetStore def_store;
+    EXPECT(def_store.Open(tmp_def).ok());
+    auto inf = def_store.ReadAsset("pack/stream.dat");
+    EXPECT(inf.ok() && std::string(inf.value().begin(), inf.value().end()) == expected);
+
+    // 3. 16 MiB AAsset reusable pool reuses a 6 MiB slot across close/reopen & releases on shutdown.
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+    nemc::GuestAddr reused_va = 0;
+    {
+        nemc::thunk::ThunkTable thunks(arena);
+        EXPECT(thunks.Initialize().ok());
+        nemc::thunk::RegisterAndroidAndGraphicsShims(thunks, nemc::thunk::AndroidShimConfig{.asset_provider = &store});
+        EXPECT(thunks.Seal().ok());
+        auto path_reg = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+        EXPECT(path_reg.ok() && arena.WriteBytes(path_reg.value(), "ui/mid6m.bin", 13));
+        auto call = [&](const char* sym, std::uint64_t x0, std::uint64_t x1 = 0, std::uint64_t x2 = 0) {
+            nemc::thunk::GuestCpuState st{};
+            st.x[0] = x0; st.x[1] = x1; st.x[2] = x2;
+            EXPECT(thunks.Dispatch(thunks.FindThunkId(sym), st));
+            return st.x[0];
+        };
+        const nemc::GuestAddr a1 = call("AAssetManager_open", 0, path_reg.value(), 0);
+        const nemc::GuestAddr va1 = call("AAsset_getBuffer", a1);
+        EXPECT(a1 != 0 && va1 != 0 && arena.IsCommitted(va1, 6ULL * 1024 * 1024));
+        std::uint8_t probe = 0;
+        EXPECT(arena.ReadBytes(va1 + 5ULL * 1024 * 1024, &probe, 1) && probe == 0x3CU);
+        EXPECT(call("AAsset_close", a1) == 0ULL);
+        const nemc::GuestAddr a2 = call("AAssetManager_open", 0, path_reg.value(), 0);
+        const nemc::GuestAddr va2 = call("AAsset_getBuffer", a2);
+        EXPECT(a2 != 0 && va2 == va1 && call("AAsset_close", a2) == 0ULL);
+        reused_va = va1;
+    }
+    EXPECT(reused_va != 0 && !arena.IsCommitted(reused_va, 6ULL * 1024 * 1024));
+}
+
 } // namespace
 
 void RunM13FontTests() {
     TestContrastLutMonotonicityAndBounds();
     TestWin32DirectWriteAndGdiGrayscaleRasterizers();
     TestGraphicsBackendUiFontMipmapToggle();
+    TestGenericFontCacheAndGlyphLruEviction();
+    TestVfsFourShardRetentionPoolReuseAndInflate();
 }

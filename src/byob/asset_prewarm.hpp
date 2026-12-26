@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Bounded background parallel pre-inflate pool for hot APK .json/.bin/.lang assets.
+// Bounded background parallel pre-inflate pool for small DEFLATE APK assets (generic size/LRU policy).
 // All worker threads are joined deterministically on Stop() / destruction (zero detached threads).
 #pragma once
 
@@ -29,7 +29,8 @@ namespace nemc::byob::detail {
 
 class AssetPrewarmPool {
 public:
-    static constexpr std::size_t kDefaultMaxPrewarmBytes = 128ULL * 1024 * 1024;
+    static constexpr std::size_t kDefaultMaxPrewarmBytes = 64ULL * 1024 * 1024;
+    static constexpr std::size_t kDefaultMaxPrewarmEntryBytes = 256ULL * 1024;
     static constexpr std::size_t kMaxWorkerThreads = 3;
 
     AssetPrewarmPool() = default;
@@ -38,8 +39,10 @@ public:
     AssetPrewarmPool(const AssetPrewarmPool&) = delete;
     AssetPrewarmPool& operator=(const AssetPrewarmPool&) = delete;
 
-    [[nodiscard]] static bool IsHotPrewarmAsset(std::string_view rel_path) noexcept {
-        return rel_path.ends_with(".json") || rel_path.ends_with(".bin") || rel_path.ends_with(".lang");
+    [[nodiscard]] static bool IsPrewarmCandidate(std::uint16_t compression_method,
+                                                 std::uint64_t uncompressed_size,
+                                                 std::size_t max_entry_bytes = kDefaultMaxPrewarmEntryBytes) noexcept {
+        return compression_method == 8 && uncompressed_size > 0 && uncompressed_size <= max_entry_bytes;
     }
 
     template <typename EntryMap, typename InflateFn>
@@ -51,13 +54,13 @@ public:
         std::lock_guard lk(lifecycle_mu_);
         if (running_) return;
 
+        const std::size_t prewarm_entry_cap = std::min<std::size_t>(max_entry_bytes, kDefaultMaxPrewarmEntryBytes);
         queue_.clear();
         std::vector<const ZipEntryInfo*> candidates;
         candidates.reserve(entries.size() / 4 + 16);
         for (const auto& [rel, info] : entries) {
-            if (info.compression_method != 8) continue;
-            if (info.uncompressed_size == 0 || info.uncompressed_size > max_entry_bytes) continue;
-            if (!IsHotPrewarmAsset(rel)) continue;
+            (void)rel;
+            if (!IsPrewarmCandidate(info.compression_method, info.uncompressed_size, prewarm_entry_cap)) continue;
             candidates.push_back(&info);
         }
         if (candidates.empty()) return;

@@ -82,10 +82,9 @@ struct ScopedGdiSelect {
     ScopedGdiSelect& operator=(const ScopedGdiSelect&) = delete;
 };
 
-HFONT CreateGdiFont(const FontRasterizeRequest& req) noexcept {
+HFONT CreateGdiFont(const FontRasterizeRequest& req, const std::wstring& face) noexcept {
     const float px = graphics::font::detail::ClampFontSizePx(req.font_size);
     const int height = -static_cast<int>(std::lround(px));
-    const std::wstring face = graphics::font::detail::ResolveWindowsFontFace(req.font_name);
     LOGFONTW lf{};
     lf.lfHeight = height;
     lf.lfWeight = req.bold ? FW_BOLD : FW_NORMAL;
@@ -124,9 +123,10 @@ public:
             out_height = (req.max_height > 0) ? static_cast<std::uint32_t>(req.max_height) : 0U;
             return;
         }
+        const std::wstring face = graphics::font::detail::ResolveGdiFontFace(req.font_name);
         const std::wstring wide = nemc::Utf8ToWide(req.text);
         ScopedDc dc(::CreateCompatibleDC(nullptr));
-        ScopedGdiObj<HFONT> font(dc ? CreateGdiFont(req) : nullptr);
+        ScopedGdiObj<HFONT> font(dc ? CreateGdiFont(req, face) : nullptr);
         if (!dc || !font) {
             HeadlessFontRasterizer{}.Measure(req, out_width, out_height);
             return;
@@ -160,9 +160,17 @@ public:
             return empty;
         }
 
+        const float px = graphics::font::detail::ClampFontSizePx(req.font_size);
+        const std::wstring face = graphics::font::detail::ResolveGdiFontFace(req.font_name);
+        auto lru_key = graphics::font::detail::MakeGlyphBitmapCacheKey(face, req, px);
+        FontBitmap cached_bmp{};
+        if (glyph_lru_.Get(lru_key, cached_bmp)) {
+            return cached_bmp;
+        }
+
         const std::wstring wide = nemc::Utf8ToWide(req.text);
         ScopedDc dc(::CreateCompatibleDC(nullptr));
-        ScopedGdiObj<HFONT> font(dc ? CreateGdiFont(req) : nullptr);
+        ScopedGdiObj<HFONT> font(dc ? CreateGdiFont(req, face) : nullptr);
         if (!dc || !font) {
             return graphics::font::detail::RasterizeHeadlessFallback(req);
         }
@@ -224,10 +232,13 @@ public:
         bmp.height = static_cast<std::uint32_t>(h);
         bmp.used_host_font = true;
         graphics::font::detail::CompositeCoverageToRgba(cov, bmp.width, bmp.height, req, bmp.rgba, /*apply_contrast=*/true);
+        glyph_lru_.Put(std::move(lru_key), bmp);
         return bmp;
     }
 
 private:
+    graphics::font::detail::GlyphBitmapLruCache glyph_lru_;
+
     static void MeasureGdiExtent(HDC hdc, const std::wstring& wide,
                                  const FontRasterizeRequest& req, int pad,
                                  int& text_w, int& text_h, int& top_trim) noexcept {

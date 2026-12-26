@@ -143,14 +143,16 @@ Result<void> ApkAssetStore::Open(const std::filesystem::path& apk_path) {
 #endif
 
     apk_path_ = apk_path;
-    std::size_t hot_compressed_count = 0;
+    std::size_t prewarm_candidate_count = 0;
     for (auto& e : entries_res.value()) {
         if (e.name.rfind("assets/", 0) != 0 || e.name.ends_with("/")) continue;
         if (!detail::IsSafeZipRelativePath(e.name)) continue;
         const std::string rel = e.name.substr(7);
         if (rel.empty()) continue;
         if (rel.starts_with("assets/")) has_nested_assets_prefix_ = true;
-        if (e.compression_method == 8 && detail::AssetPrewarmPool::IsHotPrewarmAsset(rel)) ++hot_compressed_count;
+        if (detail::AssetPrewarmPool::IsPrewarmCandidate(e.compression_method, e.uncompressed_size)) {
+            ++prewarm_candidate_count;
+        }
         total_asset_bytes_ += e.uncompressed_size;
         const std::size_t slash = rel.find_last_of('/');
         const std::string parent = (slash == std::string::npos) ? std::string{} : rel.substr(0, slash);
@@ -164,7 +166,7 @@ Result<void> ApkAssetStore::Open(const std::filesystem::path& apk_path) {
     }
 
     is_open_ = true;
-    if (hot_compressed_count >= 16) StartBackgroundPrewarm();
+    if (prewarm_candidate_count >= 16) StartBackgroundPrewarm();
 
     log::Info("AssetStore", "Indexed " + std::to_string(entries_.size()) + " APK assets (" +
                                 std::to_string(total_asset_bytes_ / (1024 * 1024)) + " MiB logical, " +
@@ -279,15 +281,19 @@ Result<std::vector<std::uint8_t>> ApkAssetStore::ReadEntryFast(const ZipEntryInf
 
     const bool in_combined = (prefetched > 0 && hdr_total + entry.compressed_size <= prefetched);
     if (entry.compression_method == 0) {
-        std::vector<std::uint8_t> raw(static_cast<std::size_t>(entry.compressed_size));
-        if (!raw.empty()) {
-            if (mapped_view_) {
-                std::memcpy(raw.data(), mapped_view_ + data_off, raw.size());
-            } else if (in_combined) {
-                std::memcpy(raw.data(), tls_buf.data() + hdr_total, raw.size());
-            } else if (!ReadFileSlice(data_off, raw.data(), raw.size())) {
-                return Result<std::vector<std::uint8_t>>::Err("Failed to read stored payload for: " + entry.name);
-            }
+        const auto sz = static_cast<std::size_t>(entry.compressed_size);
+        if (sz == 0) return Result<std::vector<std::uint8_t>>::Ok(std::vector<std::uint8_t>{});
+        if (mapped_view_) {
+            const std::uint8_t* p = mapped_view_ + data_off;
+            return Result<std::vector<std::uint8_t>>::Ok(std::vector<std::uint8_t>(p, p + sz));
+        }
+        if (in_combined) {
+            const std::uint8_t* p = tls_buf.data() + hdr_total;
+            return Result<std::vector<std::uint8_t>>::Ok(std::vector<std::uint8_t>(p, p + sz));
+        }
+        std::vector<std::uint8_t> raw(sz);
+        if (!ReadFileSlice(data_off, raw.data(), raw.size())) {
+            return Result<std::vector<std::uint8_t>>::Err("Failed to read stored payload for: " + entry.name);
         }
         return Result<std::vector<std::uint8_t>>::Ok(std::move(raw));
     }

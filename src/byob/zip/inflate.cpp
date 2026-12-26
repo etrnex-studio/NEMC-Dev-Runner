@@ -134,6 +134,24 @@ public:
         return true;
     }
 
+    bool AppendAlignedBytes(std::vector<std::uint8_t>& out, std::size_t n) {
+        AlignToByte();
+        const std::size_t avail_bits_bytes = static_cast<std::size_t>(bit_count_ >> 3);
+        const std::size_t from_buf = std::min(n, avail_bits_bytes);
+        const std::size_t from_src = n - from_buf;
+        if (from_src > size_ - pos_) return false;
+        for (std::size_t i = 0; i < from_buf; ++i) {
+            out.push_back(static_cast<std::uint8_t>(bit_buf_ & 0xFFU));
+            bit_buf_ >>= 8;
+            bit_count_ -= 8;
+        }
+        if (from_src > 0) {
+            out.insert(out.end(), data_ + pos_, data_ + pos_ + from_src);
+            pos_ += from_src;
+        }
+        return true;
+    }
+
     bool DecodeSymbol(const HuffmanTable& table, int& out_sym) noexcept {
         if (bit_count_ < HuffmanTable::kFastBits) RefillFast();
         const std::uint16_t entry = table.fast_lut[bit_buf_ & HuffmanTable::kFastMask];
@@ -204,12 +222,35 @@ void CopyMatchFast(std::uint8_t* dst, const std::uint8_t* src, std::size_t dist,
     for (; k < len; ++k) dst[k] = src[k];
 }
 
+void AppendMatchNoZeroFill(std::vector<std::uint8_t>& out, std::size_t dist, std::size_t len) {
+    if (dist == 1) {
+        const std::uint8_t b = out.back();
+        out.insert(out.end(), len, b);
+        return;
+    }
+    // RFC 1951 match length is strictly bounded to [3, 258]; stage on stack to avoid
+    // self-referential vector::insert UB and remain 100% ASan container-overflow clean.
+    std::array<std::uint8_t, 258> match_buf{};
+    const std::uint8_t* src = out.data() + (out.size() - dist);
+    if (dist >= len) {
+        std::memcpy(match_buf.data(), src, len);
+    } else {
+        std::memcpy(match_buf.data(), src, dist);
+        CopyMatchFast(match_buf.data() + dist, match_buf.data(), dist, len - dist);
+    }
+    out.insert(out.end(), match_buf.data(), match_buf.data() + len);
+}
+
 } // namespace
 
 Result<std::vector<std::uint8_t>> InflateRaw(
     const std::uint8_t* src,
     std::size_t src_size,
     std::size_t expected_out_size) {
+    if (src_size > 0 && !src) {
+        return Result<std::vector<std::uint8_t>>::Err("deflate: null input buffer");
+    }
+
     static constexpr std::array<std::uint16_t, 29> kLenBase = {
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
         35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
@@ -232,15 +273,10 @@ Result<std::vector<std::uint8_t>> InflateRaw(
 
     constexpr std::size_t kMaxPrealloc = 64ULL * 1024 * 1024;
     const std::size_t init_cap = (expected_out_size > 0)
-        ? (std::min<std::size_t>(expected_out_size, kMaxPrealloc) + 258U)
+        ? std::min<std::size_t>(expected_out_size, kMaxPrealloc)
         : 4096U;
-    std::vector<std::uint8_t> out(init_cap);
-    std::size_t out_pos = 0;
-    auto ensure_out = [&](std::size_t need) {
-        if (out_pos + need > out.size()) {
-            out.resize(std::max<std::size_t>(out.size() * 2U, out_pos + need + 512U));
-        }
-    };
+    std::vector<std::uint8_t> out;
+    out.reserve(init_cap);
 
     BitReader br(src, src_size);
     std::uint32_t bfinal = 0;
@@ -260,11 +296,9 @@ Result<std::vector<std::uint8_t>> InflateRaw(
             if (static_cast<std::uint16_t>(~len) != nlen) {
                 return Result<std::vector<std::uint8_t>>::Err("deflate: stored block length mismatch");
             }
-            ensure_out(len);
-            if (len > 0 && !br.ReadAlignedBytes(out.data() + out_pos, len)) {
+            if (len > 0 && !br.AppendAlignedBytes(out, len)) {
                 return Result<std::vector<std::uint8_t>>::Err("deflate: truncated stored block payload");
             }
-            out_pos += len;
             continue;
         }
         if (btype != 1 && btype != 2) {
@@ -356,8 +390,7 @@ Result<std::vector<std::uint8_t>> InflateRaw(
                 return Result<std::vector<std::uint8_t>>::Err("deflate: literal/length decode failed");
             }
             if (sym < 256) {
-                ensure_out(1);
-                out[out_pos++] = static_cast<std::uint8_t>(sym);
+                out.push_back(static_cast<std::uint8_t>(sym));
                 continue;
             }
             if (sym == 256) break;
@@ -379,16 +412,12 @@ Result<std::vector<std::uint8_t>> InflateRaw(
                 return Result<std::vector<std::uint8_t>>::Err("deflate: truncated dist extra");
             }
             const std::size_t dist = kDistBase[dsym] + dextra;
-            if (dist == 0 || dist > out_pos) {
+            if (dist == 0 || dist > out.size()) {
                 return Result<std::vector<std::uint8_t>>::Err("deflate: distance beyond window");
             }
-            ensure_out(length);
-            std::uint8_t* dst_ptr = out.data() + out_pos;
-            CopyMatchFast(dst_ptr, dst_ptr - dist, dist, length);
-            out_pos += length;
+            AppendMatchNoZeroFill(out, dist, length);
         }
     }
-    out.resize(out_pos);
     return Result<std::vector<std::uint8_t>>::Ok(std::move(out));
 }
 

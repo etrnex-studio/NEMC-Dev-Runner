@@ -212,7 +212,7 @@ void TestStreamingInflateMultiChunk() {
 void TestAssetDecommitFutexPipeAndOfflineSocket() {
     struct BigAssetProvider final : public nemc::IAssetProvider {
         std::shared_ptr<const std::vector<std::uint8_t>> big =
-            std::make_shared<std::vector<std::uint8_t>>(5U * 1024U * 1024U, 0x5AU);
+            std::make_shared<std::vector<std::uint8_t>>(17U * 1024U * 1024U, 0x5AU);
         bool HasAsset(std::string_view p) const override { return p == "big.bin"; }
         std::optional<std::uint64_t> GetAssetSize(std::string_view p) const override {
             if (p == "big.bin") return big->size();
@@ -244,18 +244,18 @@ void TestAssetDecommitFutexPipeAndOfflineSocket() {
     EXPECT(mem.ok());
     const nemc::GuestAddr base = mem.value();
 
-    // 1. AssetManagerState out-of-pool (> 4 MiB) buffer MUST decommit on AAsset_close, and AAsset_read works unlocked.
+    // 1. AssetManagerState out-of-pool (> 16 MiB) buffer MUST decommit on AAsset_close, and AAsset_read works unlocked.
     EXPECT(arena.WriteBytes(base, "big.bin", 8));
     const nemc::GuestAddr asset = CallBionic(thunks, "AAssetManager_open", 0, base, 0).x[0];
     EXPECT(asset != 0);
     const nemc::GuestAddr big_va = CallBionic(thunks, "AAsset_getBuffer", asset).x[0];
-    EXPECT(big_va != 0 && arena.IsCommitted(big_va, 5ULL * 1024 * 1024));
+    EXPECT(big_va != 0 && arena.IsCommitted(big_va, 17ULL * 1024 * 1024));
     std::uint8_t probe = 0;
-    EXPECT(arena.ReadBytes(big_va + 4ULL * 1024 * 1024, &probe, 1) && probe == 0x5AU);
+    EXPECT(arena.ReadBytes(big_va + 16ULL * 1024 * 1024, &probe, 1) && probe == 0x5AU);
     EXPECT(CallBionic(thunks, "AAsset_read", asset, base + 256, 1024).x[0] == 1024ULL);
     EXPECT(arena.ReadBytes(base + 256 + 1023, &probe, 1) && probe == 0x5AU);
     EXPECT(CallBionic(thunks, "AAsset_close", asset).x[0] == 0ULL);
-    EXPECT(!arena.IsCommitted(big_va, 5ULL * 1024 * 1024));
+    EXPECT(!arena.IsCommitted(big_va, 17ULL * 1024 * 1024));
 
     // 2. FdHub pipe FD recycling strictly within [2000..2999] (never colliding with EpollHub [3000..3999]).
     for (int i = 0; i < 650; ++i) {
