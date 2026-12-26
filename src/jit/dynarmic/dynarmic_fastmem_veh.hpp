@@ -220,17 +220,17 @@ inline Dynarmic::A64::UserConfig BuildDynarmicUserConfig(
         uc.enable_baseline_hot_optimization = true;
         uc.shared_code_cache = std::move(shared_cache);
         uc.shared_cache_invalidation_managed = false;
-        uc.code_cache_size = (depth == 0) ? (16ULL * 1024 * 1024) : (4ULL * 1024 * 1024);
+        uc.code_cache_size = (depth == 0) ? (16ULL * 1024 * 1024) : (8ULL * 1024 * 1024);
         uc.baseline_cache_segment_size = (1ULL * 1024 * 1024);
         return uc;
     }
-    // Direct-linked private Tier-1 IR mode (RenderThread/ServerThread & --no-shared-jit):
-    // Always detached from SharedCodeCache to preserve full private direct-linked speed.
+    // Direct-linked private Tier-1 IR mode (RenderThread/MC_SERVER & --no-shared-jit):
+    // Detached from SharedCodeCache; fast single-block Translate during loading -> ClearCache -> Superblocks post-HUD.
     uc.enable_baseline_hot_optimization = false;
 #endif
 
     std::uint64_t cache_sz = std::clamp<std::uint64_t>(
-        cfg.nested_code_cache_bytes, 4ULL * 1024 * 1024, 16ULL * 1024 * 1024);
+        cfg.nested_code_cache_bytes, 8ULL * 1024 * 1024, 16ULL * 1024 * 1024);
     if (depth == 0) {
         if (is_worker) {
             cache_sz = std::clamp<std::uint64_t>(

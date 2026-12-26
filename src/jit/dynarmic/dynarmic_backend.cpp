@@ -52,10 +52,19 @@ Result<std::uint64_t> DynarmicBackend::Impl::ExecuteAtDepth(
         cb->BindThreadPromotion(&state.promote_requested,
                                 is_worker ? &adaptive_direct_ir_count : nullptr,
                                 &state.adaptive_direct_ir_slot,
-                                &state.pending_post_hud_reopt);
+                                &state.pending_post_hud_reopt,
+                                &state.idle_drip_requested,
+                                &state.post_hud_active,
+                                &state.idle_prewarm_cursor,
+                                state.is_server_thread.load(std::memory_order_relaxed) ? 0U : hot_prewarm.TotalRebasedCount(),
+                                &state.swap_self_driven);
     }
     cb->ResetCallState(max_ticks, timeout_ms);
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+    jit_ptr->ResetCallRegisters();
+#else
     jit_ptr->Reset();
+#endif
     jit_ptr->ClearExclusiveState();
     jit_ptr->ClearHalt(static_cast<Dynarmic::HaltReason>(0xFFFFFFFFU));
     jit_ptr->SetPC(entry_pc);
@@ -78,24 +87,19 @@ Result<std::uint64_t> DynarmicBackend::Impl::ExecuteAtDepth(
     const std::atomic<bool>* tstop = (depth == 0) ? &state.depth0_unit->thread_stop : &state.stop_requested;
     const std::atomic<bool>* pflag = (depth == 0) ? &state.promote_requested : nullptr;
     const std::atomic<bool>* rflag = (depth == 0) ? &state.pending_post_hud_reopt : nullptr;
+    const std::atomic<bool>* dflag = (depth == 0) ? &state.idle_drip_requested : nullptr;
     const bool check_ticks = cfg.enable_cycle_counting;
     while (!cb->returned_cleanly() && !cb->exited_via_svc() && !cb->thread_exited() &&
            !cb->cancelled() && !cb->timed_out() && cb->fault_message().empty() &&
            (!check_ticks || cb->ticks_remaining() > 0)) {
-        if (depth == 0 && !cb->using_shared_cache() &&
-            state.pending_post_hud_reopt.exchange(false, std::memory_order_acq_rel)) {
-            jit_ptr->ClearCache();
-            state.ReleaseNestedSlots();
-            post_hud_reopt_count.fetch_add(1U, std::memory_order_acq_rel);
-            log::Info("JIT", "Post-HUD Direct-IR superblock ClearCache triggered on TID=" +
-                                 std::to_string(state.guest_tid));
-        }
+        if (depth == 0) detail::HandleDepth0PostHudAndIdleDrip(*this, state, cb, jit_ptr);
         {
             ScopedWatchdogRegistration wd_reg(use_wd ? &watchdog : nullptr, jit_ptr, cb, tstop,
-                                              timeout_ms, pflag, rflag);
+                                              timeout_ms, pflag, rflag, dflag);
             detail::ScopedJitVehActive veh_scope;
             (void)jit_ptr->Run();
         }
+        if (depth == 0) detail::PublishLiveTierStats(state, jit_ptr);
         if (cb->ConsumePromoteDirectIr()) {
             if (depth == 0 && state.depth0_unit) detail::PromoteDepth0ToDirectIr(*this, state, cb, jit_ptr);
             else jit_ptr->ClearHalt(Dynarmic::HaltReason::UserDefined3);
@@ -190,6 +194,7 @@ SharedJitCacheStats DynarmicBackend::GetSharedCacheStats() const noexcept {
 }
 
 void DynarmicBackend::RegisterCodeImage(std::string identity, GuestAddr base_va, std::size_t size) {
+    impl_->hot_prewarm.RegisterCodeImage(identity, base_va, size);
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
     detail::RegisterSharedCodeImage(impl_->shared_cache, impl_->arena, impl_->arena_alive,
                                     std::move(identity), base_va, size);
@@ -199,6 +204,9 @@ void DynarmicBackend::RegisterCodeImage(std::string identity, GuestAddr base_va,
 }
 
 void DynarmicBackend::RestoreCodeCachePersistence() {
+    if (!impl_->cfg.jit_cache_dir.empty()) {
+        (void)impl_->hot_prewarm.LoadManifest(impl_->cfg.jit_cache_dir);
+    }
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
     if (impl_->shared_cache && !impl_->cfg.jit_cache_dir.empty()) {
         impl_->shared_cache->RestorePersistence();
@@ -207,10 +215,19 @@ void DynarmicBackend::RestoreCodeCachePersistence() {
 }
 
 void DynarmicBackend::FlushCodeCachePersistence() {
-#ifdef NEMC_HAS_SHARED_CODE_CACHE
-    if (!impl_->shared_cache || impl_->cfg.jit_cache_dir.empty() || impl_->persistence_flushed) return;
     const auto ts = ThreadStats();
-    if (ts.threads_detached_on_shutdown != 0 || !LastWorkerError().empty()) return;
+    const bool clean_shutdown = (ts.threads_detached_on_shutdown == 0 && LastWorkerError().empty());
+    if (!impl_->cfg.jit_cache_dir.empty() && clean_shutdown) {
+#if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
+        if (impl_->main_state.depth0_unit && impl_->main_state.depth0_unit->jit &&
+            !impl_->main_state.depth0_unit->jit->IsExecuting()) {
+            impl_->hot_prewarm.HarvestFromJit(*impl_->main_state.depth0_unit->jit);
+        }
+#endif
+        (void)impl_->hot_prewarm.FlushManifest(impl_->cfg.jit_cache_dir);
+    }
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+    if (!impl_->shared_cache || impl_->cfg.jit_cache_dir.empty() || impl_->persistence_flushed || !clean_shutdown) return;
     impl_->persistence_flushed = true;
     impl_->shared_cache->FlushPersistence();
 #endif
@@ -261,6 +278,25 @@ std::uint64_t DynarmicBackend::DirectIrPostHudReoptCount() const noexcept {
     return impl_->post_hud_reopt_count.load(std::memory_order_acquire);
 }
 
+void DynarmicBackend::TickIdlePrewarm(std::uint64_t budget_us) noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    detail::TickBackendIdlePrewarm(*impl_, budget_us);
+#else
+    (void)budget_us;
+#endif
+}
+
+DirectIrTierStats DynarmicBackend::GetDirectIrTierStats() const noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    return detail::ReadBackendDirectIrTierStats(*impl_);
+#else
+    DirectIrTierStats out{};
+    out.manifest_entries_loaded = impl_->hot_prewarm.LoadedCount();
+    out.manifest_entries_saved = impl_->hot_prewarm.SavedCount();
+    return out;
+#endif
+}
+
 void DynarmicBackend::SetAddressSymbolizer(const IAddressSymbolizer* symbolizer) noexcept {
     impl_->symbolizer.store(symbolizer, std::memory_order_release);
 }
@@ -296,13 +332,20 @@ Result<void> DynarmicBackend::Initialize(mem::FastmemArena& arena,
     impl_->post_hud_reopt_dispatched.store(false, std::memory_order_release);
     impl_->post_hud_reopt_count.store(0, std::memory_order_release);
     impl_->adaptive_direct_ir_count.store(0, std::memory_order_release);
-    impl_->main_state.processor_id = 0;
-    impl_->main_state.guest_tid = kVirtualGuestTid;
+    impl_->hot_prewarm.Reset();
+    impl_->main_state.processor_id = 0; impl_->main_state.guest_tid = kVirtualGuestTid;
     // Keep main_state on fast Tier-0 baseline so one-shot DT_INIT_ARRAY constructors avoid Tier-1 overhead.
     impl_->main_state.prefer_direct_ir.store(false, std::memory_order_relaxed);
+    impl_->main_state.is_server_thread.store(false, std::memory_order_relaxed);
     impl_->main_state.adaptive_direct_ir_slot.store(false, std::memory_order_relaxed);
     impl_->main_state.promote_requested.store(false, std::memory_order_release);
     impl_->main_state.pending_post_hud_reopt.store(false, std::memory_order_release);
+    impl_->main_state.post_hud_active.store(false, std::memory_order_release);
+    impl_->main_state.idle_drip_requested.store(false, std::memory_order_release);
+    impl_->main_state.swap_self_driven.store(false, std::memory_order_release);
+    impl_->main_state.stats_harvested.store(false, std::memory_order_release);
+    impl_->main_state.idle_drip_budget_us.store(500ULL, std::memory_order_release);
+    impl_->main_state.idle_prewarm_cursor.store(0U, std::memory_order_release);
     impl_->main_state.stop_requested.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(impl_->threads_mu);

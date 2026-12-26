@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: Apache-2.0
+// Private L3 generic PGO hot-PC manifest manager and post-HUD idle-drip coordinator (J-B1b).
+// Maps runtime LocationDescriptors to ASLR-independent image RVAs and drips post-HUD Superblocks.
+#pragma once
+
+#include "nemc/common/log.hpp"
+#include "nemc/jit/cpu_backend.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <span>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#ifdef NEMC_HAS_DYNARMIC
+#include <dynarmic/interface/A64/a64.h>
+#endif
+
+namespace nemc::jit {
+
+class DirectHotPrewarmState {
+public:
+    static constexpr const char* kManifestFileName = "direct_hot_pcs.bin";
+    static constexpr std::uint64_t kPcMask56 = 0x00FF'FFFF'FFFF'FFFFULL;
+
+    void Reset() {
+        std::lock_guard<std::mutex> lk(mu_);
+        images_.clear();
+        loaded_entries_.clear();
+        harvested_entries_.clear();
+        rebased_locations_.clear();
+        fingerprint_ = 0;
+        manifest_loaded_ = false;
+        manifest_saved_ = false;
+        loaded_count_.store(0U, std::memory_order_release);
+        saved_count_.store(0U, std::memory_order_release);
+        total_rebased_.store(0U, std::memory_order_release);
+        harvested_post_hud_.store(0U, std::memory_order_release);
+        harvested_prewarmed_.store(0U, std::memory_order_release);
+        harvested_clears_.store(0U, std::memory_order_release);
+    }
+
+    void RegisterCodeImage(std::string identity, GuestAddr base_va, std::size_t size) {
+        if (identity.empty() || base_va == 0 || size == 0) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& img : images_) {
+            if (img.identity == identity && img.base_va == base_va && img.size == size) return;
+        }
+        images_.push_back(CodeImageDescriptor{std::move(identity), base_va, size});
+        std::sort(images_.begin(), images_.end(), [](const CodeImageDescriptor& a, const CodeImageDescriptor& b) {
+            return std::tie(a.identity, a.size, a.base_va) < std::tie(b.identity, b.size, b.base_va);
+        });
+        fingerprint_ = ComputeCodeImageFingerprint(images_);
+    }
+
+    std::size_t LoadManifest(const std::filesystem::path& jit_cache_dir) {
+        if (jit_cache_dir.empty()) return 0U;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (manifest_loaded_ || fingerprint_ == 0ULL || images_.empty()) return rebased_locations_.size();
+        const auto dir = ResolvePersistentCacheDir(jit_cache_dir);
+        auto entries = LoadDirectHotManifest(dir / kManifestFileName, fingerprint_);
+        manifest_loaded_ = true;
+        loaded_entries_ = std::move(entries);
+        rebased_locations_.clear();
+        rebased_locations_.reserve(loaded_entries_.size());
+        for (const auto& e : loaded_entries_) {
+            if (e.image_index >= images_.size()) continue;
+            const auto& img = images_[e.image_index];
+            if ((e.rva_offset & 3ULL) != 0ULL || e.rva_offset + 4ULL > img.size) continue;
+            const std::uint64_t pc = img.base_va + e.rva_offset;
+            const std::uint64_t flags = static_cast<std::uint64_t>(e.flags_hi & 0xFDU) << 56;
+            rebased_locations_.push_back((pc & kPcMask56) | flags);
+        }
+        loaded_count_.store(loaded_entries_.size(), std::memory_order_release);
+        total_rebased_.store(rebased_locations_.size(), std::memory_order_release);
+        if (!rebased_locations_.empty()) {
+            log::Info("JIT", "Loaded PGO hot-PC manifest (" + std::to_string(rebased_locations_.size()) +
+                                 " entries queued for post-HUD idle-drip)");
+        }
+        return rebased_locations_.size();
+    }
+
+#if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
+    void HarvestFromJit(const Dynarmic::A64::Jit& jit, bool accumulate_retired_stats = false) {
+        if (accumulate_retired_stats) {
+            const auto st = jit.GetDirectTierStats();
+            harvested_post_hud_.fetch_add(st.post_hud_compiled_blocks, std::memory_order_relaxed);
+            harvested_prewarmed_.fetch_add(st.prewarmed_blocks, std::memory_order_relaxed);
+            harvested_clears_.fetch_add(st.full_clears, std::memory_order_relaxed);
+        }
+        const auto raw = jit.SnapshotHotLocations();
+        if (raw.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (images_.empty()) return;
+        for (const auto& [loc, hits] : raw) {
+            const std::uint64_t pc = loc & kPcMask56;
+            if ((pc & 3ULL) != 0ULL) continue;
+            const std::uint16_t flags_hi = static_cast<std::uint16_t>((loc >> 56) & 0xFDU);
+            for (std::size_t idx = 0; idx < images_.size(); ++idx) {
+                const auto& img = images_[idx];
+                if (pc >= img.base_va && (pc - img.base_va) + 4ULL <= img.size) {
+                    harvested_entries_.push_back(DirectHotPcEntry{
+                        .rva_offset = pc - img.base_va,
+                        .hit_count = std::max<std::uint32_t>(hits, 1U),
+                        .image_index = static_cast<std::uint16_t>(idx),
+                        .flags_hi = flags_hi,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    std::size_t DrainSlice(Dynarmic::A64::Jit& jit,
+                           std::atomic<std::size_t>& cursor,
+                           std::uint64_t budget_us) const {
+        if (budget_us == 0ULL) return 0U;
+        const std::size_t total = total_rebased_.load(std::memory_order_acquire);
+        const std::size_t cur = cursor.load(std::memory_order_acquire);
+        if (cur >= total) return 0U;
+        std::vector<std::uint64_t> batch;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (cur >= rebased_locations_.size()) {
+                cursor.store(rebased_locations_.size(), std::memory_order_release);
+                return 0U;
+            }
+            const std::size_t count = std::min<std::size_t>(256U, rebased_locations_.size() - cur);
+            batch.assign(rebased_locations_.begin() + static_cast<std::ptrdiff_t>(cur),
+                         rebased_locations_.begin() + static_cast<std::ptrdiff_t>(cur + count));
+        }
+        const std::size_t consumed = jit.PrewarmHotBlocks(batch, budget_us);
+        cursor.store(cur + consumed, std::memory_order_release);
+        return consumed;
+    }
+#endif
+
+    std::size_t FlushManifest(const std::filesystem::path& jit_cache_dir) {
+        if (jit_cache_dir.empty()) return 0U;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (manifest_saved_ || fingerprint_ == 0ULL || images_.empty()) return 0U;
+        std::vector<DirectHotPcEntry> combined;
+        combined.reserve(loaded_entries_.size() + harvested_entries_.size());
+        combined.insert(combined.end(), loaded_entries_.begin(), loaded_entries_.end());
+        combined.insert(combined.end(), harvested_entries_.begin(), harvested_entries_.end());
+        if (combined.empty()) return 0U;
+        manifest_saved_ = true;
+        const auto dir = ResolvePersistentCacheDir(jit_cache_dir);
+        auto res = SaveDirectHotManifest(dir / kManifestFileName, fingerprint_, std::move(combined));
+        if (!res) {
+            log::Warn("JIT", "Failed to persist direct_hot_pcs.bin: " + res.error());
+            return 0U;
+        }
+        saved_count_.store(res.value(), std::memory_order_release);
+        log::Info("JIT", "Persisted PGO hot-PC manifest (" + std::to_string(res.value()) + " entries)");
+        return res.value();
+    }
+
+    [[nodiscard]] bool HasPendingLocations(std::size_t cursor) const noexcept {
+        return cursor < total_rebased_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::size_t TotalRebasedCount() const noexcept {
+        return total_rebased_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::size_t LoadedCount() const noexcept {
+        return loaded_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::size_t SavedCount() const noexcept {
+        return saved_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::uint64_t HarvestedPostHudCompiled() const noexcept {
+        return harvested_post_hud_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t HarvestedPrewarmed() const noexcept {
+        return harvested_prewarmed_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t HarvestedClears() const noexcept {
+        return harvested_clears_.load(std::memory_order_relaxed);
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::vector<CodeImageDescriptor> images_;
+    std::vector<DirectHotPcEntry> loaded_entries_;
+    std::vector<DirectHotPcEntry> harvested_entries_;
+    std::vector<std::uint64_t> rebased_locations_;
+    std::uint64_t fingerprint_ = 0;
+    bool manifest_loaded_ = false;
+    bool manifest_saved_ = false;
+    std::atomic<std::size_t> loaded_count_{0};
+    std::atomic<std::size_t> saved_count_{0};
+    std::atomic<std::size_t> total_rebased_{0};
+    std::atomic<std::uint64_t> harvested_post_hud_{0};
+    std::atomic<std::uint64_t> harvested_prewarmed_{0};
+    std::atomic<std::uint64_t> harvested_clears_{0};
+};
+
+} // namespace nemc::jit

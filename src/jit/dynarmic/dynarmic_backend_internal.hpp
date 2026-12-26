@@ -4,6 +4,7 @@
 #pragma once
 
 #include "jit/dynarmic/dynarmic_callbacks.hpp"
+#include "jit/dynarmic/pool/direct_hot_prewarm.hpp"
 #include "jit/dynarmic/pool/jit_watchdog.hpp"
 #include "jit/dynarmic/pool/jit_worker_pool.hpp"
 #include "jit/syscall/linux_syscall.hpp"
@@ -35,7 +36,7 @@ inline constexpr std::size_t kMaxNestingDepth = 8;
 inline constexpr std::size_t kMaxProcessorSlots = 128;
 inline constexpr std::uint64_t kNestedStackGuardBytes = 128ULL;
 inline constexpr std::size_t kSharedCacheWorkerCodeBytes = 16ULL * 1024 * 1024;
-inline constexpr std::size_t kSharedCacheNestedCodeBytes = 4ULL * 1024 * 1024;
+inline constexpr std::size_t kSharedCacheNestedCodeBytes = 8ULL * 1024 * 1024;
 
 struct ThreadExecState {
     std::size_t processor_id = 0;
@@ -45,9 +46,19 @@ struct ThreadExecState {
     GuestAddr last_stack_top = 0;
     std::size_t active_depth = 0;
     std::atomic<bool> prefer_direct_ir{false};
+    std::atomic<bool> is_server_thread{false};
     std::atomic<bool> adaptive_direct_ir_slot{false};
     std::atomic<bool> promote_requested{false};
     std::atomic<bool> pending_post_hud_reopt{false};
+    std::atomic<bool> post_hud_active{false};
+    std::atomic<bool> idle_drip_requested{false};
+    std::atomic<bool> swap_self_driven{false};
+    std::atomic<bool> stats_harvested{false};
+    std::atomic<std::uint64_t> idle_drip_budget_us{500ULL};
+    std::atomic<std::size_t> idle_prewarm_cursor{0U};
+    std::atomic<std::uint64_t> stat_post_hud_compiled{0};
+    std::atomic<std::uint64_t> stat_prewarmed_blocks{0};
+    std::atomic<std::uint64_t> stat_full_clears{0};
     std::atomic<bool> stop_requested{false};
 
 #ifdef NEMC_HAS_DYNARMIC
@@ -130,6 +141,7 @@ struct DynarmicBackend::Impl {
     std::atomic<std::uint64_t> post_hud_reopt_count{0};
     std::atomic<GuestAddr> active_gl_tls{0};
     std::atomic<std::uint32_t> adaptive_direct_ir_count{0};
+    DirectHotPrewarmState hot_prewarm;
 
     mutable std::mutex threads_mu;
     std::vector<std::size_t> free_processor_ids;

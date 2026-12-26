@@ -62,16 +62,132 @@ inline void PromoteDepth0ToDirectIr(ImplT& impl,
                                     FastmemCallbacks* cb,
                                     Dynarmic::A64::Jit*& jit_ptr) {
     if (!state.depth0_unit || !cb) return;
+    const bool is_server = state.is_server_thread.load(std::memory_order_relaxed);
     SwapSlotToDirectIrJit(state.depth0_unit->jit, cb, impl.cfg, state.processor_id, impl.monitor.get(),
                           &state.depth0_unit->tpidr_el0, &state.depth0_unit->tpidrro_el0, 0);
     jit_ptr = state.depth0_unit->jit.get();
     cb->BindJit(jit_ptr);
     cb->SetUsingSharedCache(false);
+    if (is_server) cb->DisableIdleDrip();
     state.prefer_direct_ir.store(true, std::memory_order_relaxed);
     state.promote_requested.store(false, std::memory_order_release);
     state.pending_post_hud_reopt.store(false, std::memory_order_release);
     log::Info("JIT", "Promoted TID=" + std::to_string(state.guest_tid) + " to Direct-Linked Tier-1 IR" +
                          (state.adaptive_direct_ir_slot.load(std::memory_order_relaxed) ? " (adaptive)" : ""));
+}
+
+inline void PublishLiveTierStats(ThreadExecState& state, const Dynarmic::A64::Jit* jit_ptr) noexcept {
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+    if (!jit_ptr) return;
+    const auto s = jit_ptr->GetDirectTierStats();
+    state.stat_post_hud_compiled.store(s.post_hud_compiled_blocks, std::memory_order_relaxed);
+    state.stat_prewarmed_blocks.store(s.prewarmed_blocks, std::memory_order_relaxed);
+    state.stat_full_clears.store(s.full_clears, std::memory_order_relaxed);
+#else
+    (void)state; (void)jit_ptr;
+#endif
+}
+
+template <typename ImplT>
+inline void HandleDepth0PostHudAndIdleDrip(ImplT& impl,
+                                           ThreadExecState& state,
+                                           FastmemCallbacks* cb,
+                                           Dynarmic::A64::Jit* jit_ptr) {
+    if (!cb || !jit_ptr || cb->using_shared_cache()) return;
+    if (state.pending_post_hud_reopt.exchange(false, std::memory_order_acq_rel)) {
+        jit_ptr->ClearHalt(Dynarmic::HaltReason::UserDefined4);
+        // Restore v0.1.0 one-time post-HUD ClearCache (keeps nested_slots alive per J-A3!)
+        // so post-HUD gameplay compiles clean TranslateTrace + PrepareShared* Superblocks.
+        jit_ptr->ClearCache();
+        state.post_hud_active.store(true, std::memory_order_release);
+        impl.post_hud_reopt_count.fetch_add(1U, std::memory_order_acq_rel);
+        log::Info("JIT", "Post-HUD Direct-IR superblock ClearCache triggered on TID=" +
+                             std::to_string(state.guest_tid));
+    } else if (state.idle_drip_requested.exchange(false, std::memory_order_acq_rel)) {
+        jit_ptr->ClearHalt(Dynarmic::HaltReason::UserDefined4);
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+        if (state.post_hud_active.load(std::memory_order_acquire) &&
+            !state.is_server_thread.load(std::memory_order_relaxed)) {
+            const std::uint64_t budget =
+                std::min<std::uint64_t>(state.idle_drip_budget_us.load(std::memory_order_acquire), 1000ULL);
+            (void)impl.hot_prewarm.DrainSlice(*jit_ptr, state.idle_prewarm_cursor, budget);
+        }
+#endif
+    }
+    PublishLiveTierStats(state, jit_ptr);
+}
+
+template <typename ImplT>
+inline void TickBackendIdlePrewarm(ImplT& impl, std::uint64_t budget_us) noexcept {
+    if (budget_us == 0ULL || !impl.post_hud_reopt_dispatched.load(std::memory_order_acquire)) return;
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+    if (impl.hot_prewarm.TotalRebasedCount() == 0U) return;
+    const std::uint64_t capped = std::min<std::uint64_t>(budget_us, 1000ULL);
+    ThreadExecState* cur = CurrentThreadExecState();
+    if (!cur) cur = &impl.main_state;
+    if (cur->depth0_unit && cur->depth0_unit->jit && cur->depth0_unit->callbacks &&
+        !cur->depth0_unit->callbacks->using_shared_cache() &&
+        !cur->depth0_unit->jit->IsExecuting()) {
+        if (cur->pending_post_hud_reopt.exchange(false, std::memory_order_acq_rel)) {
+            cur->depth0_unit->jit->ClearCache();
+            cur->post_hud_active.store(true, std::memory_order_release);
+            impl.post_hud_reopt_count.fetch_add(1U, std::memory_order_acq_rel);
+        }
+        if (cur->post_hud_active.load(std::memory_order_acquire) &&
+            impl.hot_prewarm.HasPendingLocations(cur->idle_prewarm_cursor.load(std::memory_order_acquire))) {
+            try { (void)impl.hot_prewarm.DrainSlice(*cur->depth0_unit->jit, cur->idle_prewarm_cursor, capped); }
+            catch (...) {}
+            PublishLiveTierStats(*cur, cur->depth0_unit->jit.get());
+        }
+    }
+    bool woke_worker = false;
+    {
+        std::lock_guard<std::mutex> lk(impl.threads_mu);
+        for (auto& [handle, entry] : impl.threads) {
+            (void)handle;
+            if (!entry->exec.prefer_direct_ir.load(std::memory_order_relaxed)) continue;
+            if (entry->exec.is_server_thread.load(std::memory_order_relaxed)) continue;
+            if (entry->exec.swap_self_driven.load(std::memory_order_relaxed)) continue;
+            // Never trigger idle-drip until after the thread's one-time post-HUD ClearCache has executed.
+            if (!entry->exec.post_hud_active.load(std::memory_order_acquire)) continue;
+            if (!impl.hot_prewarm.HasPendingLocations(entry->exec.idle_prewarm_cursor.load(std::memory_order_acquire))) continue;
+            entry->exec.idle_drip_budget_us.store(capped, std::memory_order_release);
+            entry->exec.idle_drip_requested.store(true, std::memory_order_release);
+            woke_worker = true;
+        }
+    }
+    if (woke_worker) impl.watchdog.Wake();
+#else
+    (void)impl; (void)budget_us;
+#endif
+}
+
+template <typename ImplT>
+inline DirectIrTierStats ReadBackendDirectIrTierStats(const ImplT& impl) noexcept {
+    DirectIrTierStats out{};
+    out.manifest_entries_loaded = impl.hot_prewarm.LoadedCount();
+    out.manifest_entries_saved = impl.hot_prewarm.SavedCount();
+    out.post_hud_compiled_blocks = impl.hot_prewarm.HarvestedPostHudCompiled();
+    out.prewarmed_blocks = impl.hot_prewarm.HarvestedPrewarmed();
+    out.full_clears = impl.hot_prewarm.HarvestedClears();
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+    if (impl.main_state.depth0_unit && impl.main_state.depth0_unit->jit) {
+        const auto s = impl.main_state.depth0_unit->jit->GetDirectTierStats();
+        out.post_hud_compiled_blocks += s.post_hud_compiled_blocks;
+        out.prewarmed_blocks += s.prewarmed_blocks;
+        out.full_clears += s.full_clears;
+    }
+    std::lock_guard<std::mutex> lk(impl.threads_mu);
+    for (const auto& [handle, entry] : impl.threads) {
+        (void)handle;
+        if (!entry->exec.prefer_direct_ir.load(std::memory_order_relaxed)) continue;
+        if (entry->exec.stats_harvested.load(std::memory_order_acquire)) continue;
+        out.post_hud_compiled_blocks += entry->exec.stat_post_hud_compiled.load(std::memory_order_relaxed);
+        out.prewarmed_blocks += entry->exec.stat_prewarmed_blocks.load(std::memory_order_relaxed);
+        out.full_clears += entry->exec.stat_full_clears.load(std::memory_order_relaxed);
+    }
+#endif
+    return out;
 }
 
 struct ScopedExecDepthGuard {

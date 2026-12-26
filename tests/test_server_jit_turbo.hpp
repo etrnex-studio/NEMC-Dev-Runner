@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Unit tests for post-HUD Direct-IR superblock ClearCache, PrepareSharedDispatch + r11 PC caching,
-// RSB=64 deep call stacks, L2-sized fast_dispatch_table, boot worker unthrottling, and core topology.
+// Unit tests for post-HUD Direct-IR ClearCache + Superblocks, ResetCallRegisters & nested slots (J-A3),
+// PGO direct_hot_pcs.bin idle-drip (J-B1b), and RSB=64/FDT turbo.
 #pragma once
 
 #include "test_harness.hpp"
@@ -13,21 +13,60 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <thread>
 #include <vector>
 
 namespace nemc::test_jit_turbo {
 
 inline void TestTopologyCoreSelection() {
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(6U, 12U) == 8U); // 6c/12t Ryzen 5 9600X -> 8 Guest cores
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(8U, 16U) == 8U);
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(4U, 8U) == 6U);
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(6U, 6U) == 6U);
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(7U, 7U) == 7U);
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(8U, 8U) == 8U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(6U, 12U) == 8U && nemc::SelectGuestCpuCoresForTopology(8U, 16U) == 8U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(4U, 8U) == 6U && nemc::SelectGuestCpuCoresForTopology(6U, 6U) == 6U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(7U, 7U) == 7U && nemc::SelectGuestCpuCoresForTopology(8U, 8U) == 8U);
     EXPECT(nemc::SelectGuestCpuCoresForTopology(2U, 4U) == 6U);
     const std::uint32_t detected = nemc::DetectOptimalGuestCoreCount();
     EXPECT(detected >= nemc::kMinDynamicGuestCores && detected <= nemc::kMaxDynamicGuestCores);
+}
+
+inline void TestPgoManifestRoundtripAndCap() {
+    static_assert(nemc::jit::kMaxDirectHotPcEntries == 1024U);
+    const std::vector<nemc::jit::CodeImageDescriptor> imgs_a = {{"libb.so", 0x200000ULL, 0x4000U}, {"liba.so", 0x100000ULL, 0x8000U}};
+    const std::vector<nemc::jit::CodeImageDescriptor> imgs_b = {{"liba.so", 0x500000ULL, 0x8000U}, {"libb.so", 0x600000ULL, 0x4000U}};
+    const std::vector<nemc::jit::CodeImageDescriptor> imgs_c = {{"liba.so", 0x500000ULL, 0x9000U}, {"libb.so", 0x600000ULL, 0x4000U}};
+    const std::uint64_t fp_a = nemc::jit::ComputeCodeImageFingerprint(imgs_a);
+    EXPECT(fp_a != 0ULL && fp_a == nemc::jit::ComputeCodeImageFingerprint(imgs_b) && fp_a != nemc::jit::ComputeCodeImageFingerprint(imgs_c));
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nemc_pgo_manifest_test";
+    std::error_code ec; std::filesystem::remove_all(tmp_dir, ec);
+    struct Cleanup { std::filesystem::path d; ~Cleanup() { std::error_code e; std::filesystem::remove_all(d, e); } } cleanup{tmp_dir};
+    const auto manifest_path = tmp_dir / "direct_hot_pcs.bin";
+    std::vector<nemc::jit::DirectHotPcEntry> raw = {
+        {0x100ULL, 5U, 0U, 0x02U}, {0x200ULL, 50U, 0U, 0x00U}, {0x100ULL, 70U, 0U, 0x00U},
+        {0x303ULL, 999U, 0U, 0x00U}, {0x400ULL, 12U, 1U, 0x00U},
+    };
+    auto saved = nemc::jit::SaveDirectHotManifest(manifest_path, fp_a, raw);
+    EXPECT(saved.ok() && saved.value() == 3U);
+    const auto loaded = nemc::jit::LoadDirectHotManifest(manifest_path, fp_a);
+    EXPECT(loaded.size() == 3U && loaded[0].rva_offset == 0x100ULL && loaded[0].hit_count == 75U && loaded[0].flags_hi == 0U);
+    EXPECT(loaded[1].rva_offset == 0x200ULL && loaded[1].hit_count == 50U && loaded[2].rva_offset == 0x400ULL && loaded[2].image_index == 1U);
+    EXPECT(nemc::jit::LoadDirectHotManifest(manifest_path, fp_a ^ 1ULL).empty());
+    { std::fstream fs(manifest_path, std::ios::in | std::ios::out | std::ios::binary); fs.seekp(35); char b = 0; fs.read(&b, 1); b ^= 0x01; fs.seekp(35); fs.write(&b, 1); }
+    EXPECT(nemc::jit::LoadDirectHotManifest(manifest_path, fp_a).empty());
+    { std::ofstream ofs(manifest_path, std::ios::binary | std::ios::trunc); ofs.write("NEMCHPC1\x01\x00", 10); }
+    EXPECT(nemc::jit::LoadDirectHotManifest(manifest_path, fp_a).empty());
+
+    // Verify kMaxDirectHotPcEntries (1024) PGO cap retains the hottest entries in descending hit_count order.
+    std::vector<nemc::jit::DirectHotPcEntry> bulk;
+    bulk.reserve(1200U);
+    for (std::uint32_t i = 0; i < 1200U; ++i) {
+        bulk.push_back(nemc::jit::DirectHotPcEntry{static_cast<std::uint64_t>(i) * 4ULL, i + 1U, 0U, 0U});
+    }
+    auto capped = nemc::jit::SaveDirectHotManifest(manifest_path, fp_a, std::move(bulk));
+    EXPECT(capped.ok() && capped.value() == nemc::jit::kMaxDirectHotPcEntries);
+    const auto loaded_cap = nemc::jit::LoadDirectHotManifest(manifest_path, fp_a);
+    EXPECT(loaded_cap.size() == 1024U && loaded_cap.front().hit_count == 1200U && loaded_cap.back().hit_count == 177U);
 }
 
 inline void TestSharedCacheBootPriorityAndWorkerCount() {
@@ -44,7 +83,7 @@ inline void TestSharedCacheBootPriorityAndWorkerCount() {
     cfg.enable_shared_code_cache = true;
     cfg.shared_code_cache_bytes = 64ULL * 1024 * 1024;
     cfg.shared_region_bytes = 8ULL * 1024 * 1024;
-    cfg.shared_worker_count = 0; // auto -> 3 boot-unthrottled workers
+    cfg.shared_worker_count = 0;
     cfg.call_timeout_ms = 5000;
     cfg.worker_timeout_ms = 5000;
 
@@ -53,25 +92,21 @@ inline void TestSharedCacheBootPriorityAndWorkerCount() {
 
     cpu->SetLoadingPhase(true);
     const auto loading_stats = cpu->GetSharedCacheStats();
-    EXPECT(loading_stats.enabled);
-    EXPECT(loading_stats.worker_count == 3U);
-    EXPECT(loading_stats.loading_phase);
+    EXPECT(loading_stats.enabled && loading_stats.worker_count == 3U && loading_stats.loading_phase);
 #ifdef _WIN32
-    EXPECT(loading_stats.worker_thread_priority == 0); // THREAD_PRIORITY_NORMAL
+    EXPECT(loading_stats.worker_thread_priority == 0);
 #endif
 
     cpu->NotifyHudScreenReached();
     const auto steady_stats = cpu->GetSharedCacheStats();
-    EXPECT(steady_stats.enabled);
-    EXPECT(steady_stats.worker_count == 3U);
-    EXPECT(!steady_stats.loading_phase);
+    EXPECT(steady_stats.enabled && steady_stats.worker_count == 3U && !steady_stats.loading_phase);
 #ifdef _WIN32
-    EXPECT(steady_stats.worker_thread_priority == -1); // THREAD_PRIORITY_BELOW_NORMAL
+    EXPECT(steady_stats.worker_thread_priority == -1);
 #endif
 #endif
 }
 
-inline void TestPostHudCooperativeClearCacheOnRenderAndServer() {
+inline void TestPostHudClearCacheOnRenderAndServer() {
 #ifdef NEMC_HAS_DYNARMIC
     nemc::mem::FastmemArena arena;
     EXPECT(arena.Initialize(128ULL * 1024 * 1024).ok());
@@ -102,36 +137,13 @@ inline void TestPostHudCooperativeClearCacheOnRenderAndServer() {
     const nemc::GuestAddr render_entry = code_reg.value();
     const nemc::GuestAddr server_entry = code_reg.value() + 0x80;
 
-    // RenderThread (x0 = gate_va): spin while *(u32*)x0 == 0, incrementing x1; return x1 + 7.
     const std::uint32_t render_insns[] = {
-        0xD2800001U, // mov x1, #0
-        0xB9400002U, // loop: ldr w2, [x0]
-        0x91000421U, // add x1, x1, #1
-        0x34FFFFC2U, // cbz w2, loop (-8)
-        0x91001C20U, // add x0, x1, #7
-        0xD65F03C0U, // ret
+        0xD2800001U, 0xB9400002U, 0x91000421U, 0x34FFFFC2U, 0x91001C20U, 0xD65F03C0U,
     };
-    // MC_SERVER (x0 = arg_va): call prctl(PR_SET_NAME, "MC_SERVER"), store ready=1, spin on gate, return x1 + 11.
     const std::uint32_t server_insns[] = {
-        0xA9BF7BFDU, // stp x29, x30, [sp, #-16]!
-        0xA9BF53F3U, // stp x19, x20, [sp, #-16]!
-        0xAA0003F3U, // mov x19, x0
-        0xF940026AU, // ldr x10, [x19, #0] (prctl_stub)
-        0xF9400661U, // ldr x1, [x19, #8] (name_va)
-        0xD28001E0U, // mov x0, #15 (PR_SET_NAME)
-        0xD63F0140U, // blr x10
-        0xF9400A69U, // ldr x9, [x19, #16] (ready_va)
-        0x52800022U, // mov w2, #1
-        0xB9000122U, // str w2, [x9]
-        0xF9400E74U, // ldr x20, [x19, #24] (gate_va)
-        0xD2800001U, // mov x1, #0
-        0xB9400282U, // loop: ldr w2, [x20]
-        0x91000421U, // add x1, x1, #1
-        0x34FFFFC2U, // cbz w2, loop (-8)
-        0x91002C20U, // add x0, x1, #11
-        0xA8C153F3U, // ldp x19, x20, [sp], #16
-        0xA8C17BFDU, // ldp x29, x30, [sp], #16
-        0xD65F03C0U, // ret
+        0xA9BF7BFDU, 0xA9BF53F3U, 0xAA0003F3U, 0xF940026AU, 0xF9400661U, 0xD28001E0U,
+        0xD63F0140U, 0xF9400A69U, 0x52800022U, 0xB9000122U, 0xF9400E74U, 0xD2800001U,
+        0xB9400282U, 0x91000421U, 0x34FFFFC2U, 0x91002C20U, 0xA8C153F3U, 0xA8C17BFDU, 0xD65F03C0U,
     };
     EXPECT(arena.WriteBytes(render_entry, render_insns, sizeof(render_insns)));
     EXPECT(arena.WriteBytes(server_entry, server_insns, sizeof(server_insns)));
@@ -142,7 +154,7 @@ inline void TestPostHudCooperativeClearCacheOnRenderAndServer() {
     cfg.enable_shared_code_cache = true;
     cfg.shared_code_cache_bytes = 64ULL * 1024 * 1024;
     cfg.shared_region_bytes = 8ULL * 1024 * 1024;
-    cfg.gl_shadow_guest_va = shadow_va; // marks guest_tid == kVirtualGuestTid + 1 as Direct-IR RenderThread
+    cfg.gl_shadow_guest_va = shadow_va;
     cfg.worker_timeout_ms = 5000;
 
     auto cpu = nemc::jit::CreateCpuBackend(cfg);
@@ -154,7 +166,6 @@ inline void TestPostHudCooperativeClearCacheOnRenderAndServer() {
     auto sv = cpu->SpawnThread({.start_routine = server_entry, .arg = arg_va, .stack_size = 256ULL * 1024});
     EXPECT(rt.ok() && sv.ok());
 
-    // Wait until MC_SERVER finishes prctl promotion and enters its Direct-IR spin loop.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     std::uint32_t ready = 0;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -173,8 +184,6 @@ inline void TestPostHudCooperativeClearCacheOnRenderAndServer() {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     EXPECT(cpu->DirectIrPostHudReoptCount() == 2U);
-
-    // Calling NotifyHudScreenReached() a second time is strictly a one-time no-op.
     cpu->NotifyHudScreenReached();
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     EXPECT(cpu->DirectIrPostHudReoptCount() == 2U);
@@ -183,9 +192,11 @@ inline void TestPostHudCooperativeClearCacheOnRenderAndServer() {
     EXPECT(arena.WriteBytes(gate_va, &go, sizeof(go)));
     auto rt_res = cpu->JoinThread(rt.value().thread_handle);
     auto sv_res = cpu->JoinThread(sv.value().thread_handle);
-    EXPECT(rt_res.ok() && rt_res.value() > 7ULL);
-    EXPECT(sv_res.ok() && sv_res.value() > 11ULL);
-    EXPECT(cpu->LastWorkerError().empty());
+    EXPECT(rt_res.ok() && rt_res.value() > 7ULL && sv_res.ok() && sv_res.value() > 11ULL && cpu->LastWorkerError().empty());
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+    const auto tier = cpu->GetDirectIrTierStats();
+    EXPECT(tier.full_clears == 2U && tier.post_hud_compiled_blocks >= 2U);
+#endif
     thunks.SetThreadSpawner(nullptr);
 #endif
 }
@@ -210,47 +221,15 @@ inline void TestDirectIrDispatchTurboAndRsb64() {
     const nemc::GuestAddr dispatch_va = code_reg.value() + 0x100;
     const nemc::GuestAddr handlers_va = code_reg.value() + 0x200;
 
-    // (1) Constant ADR + BR static dispatch (PrepareSharedDispatch -> Direct-IR LinkBlock).
-    const std::uint32_t adr_br_insns[] = {
-        0x10000049U, // adr x9, +8
-        0xD61F0120U, // br x9
-        0x91003400U, // add x0, x0, #13
-        0xD65F03C0U, // ret
-    };
-    // (2) Deep 56-level recursive BL/RET (exceeds old RSBSize=32, fits cleanly in RSBSize=64).
+    const std::uint32_t adr_br_insns[] = {0x10000049U, 0xD61F0120U, 0x91003400U, 0xD65F03C0U};
     const std::uint32_t rec_insns[] = {
-        0xB5000040U, // cbnz x0, +8
-        0xD65F03C0U, // ret
-        0xA9BF7BFDU, // stp x29, x30, [sp, #-16]!
-        0xD1000400U, // sub x0, x0, #1
-        0x97FFFFFCU, // bl rec_va (-16)
-        0x91000400U, // add x0, x0, #1
-        0xA8C17BFDU, // ldp x29, x30, [sp], #16
-        0xD65F03C0U, // ret
+        0xB5000040U, 0xD65F03C0U, 0xA9BF7BFDU, 0xD1000400U,
+        0x97FFFFFCU, 0x91000400U, 0xA8C17BFDU, 0xD65F03C0U,
     };
-    // (3) Indirect jump-table loop (x0=table_va, x1=iters): exercises r11 PC caching + L2 512KiB FDT + RSB.
     const std::uint32_t dispatch_insns[] = {
-        0xA9BD7BFDU, // stp x29, x30, [sp, #-48]!
-        0xA90153F3U, // stp x19, x20, [sp, #16]
-        0xA9025BF5U, // stp x21, x22, [sp, #32]
-        0xAA0003F3U, // mov x19, x0
-        0xAA0103F4U, // mov x20, x1
-        0xD2800015U, // mov x21, #0
-        0xD2800016U, // mov x22, #0
-        0xB4000134U, // loop: cbz x20, done (+36)
-        0x92400EA9U, // and x9, x21, #15
-        0xF8697A6AU, // ldr x10, [x19, x9, lsl #3]
-        0xAA1603E0U, // mov x0, x22
-        0xD63F0140U, // blr x10
-        0xAA0003F6U, // mov x22, x0
-        0x910006B5U, // add x21, x21, #1
-        0xD1000694U, // sub x20, x20, #1
-        0x17FFFFF8U, // b loop (-32)
-        0xAA1603E0U, // done: mov x0, x22
-        0xA9425BF5U, // ldp x21, x22, [sp, #32]
-        0xA94153F3U, // ldp x19, x20, [sp, #16]
-        0xA8C37BFDU, // ldp x29, x30, [sp], #48
-        0xD65F03C0U, // ret
+        0xA9BD7BFDU, 0xA90153F3U, 0xA9025BF5U, 0xAA0003F3U, 0xAA0103F4U, 0xD2800015U, 0xD2800016U,
+        0xB4000134U, 0x92400EA9U, 0xF8697A6AU, 0xAA1603E0U, 0xD63F0140U, 0xAA0003F6U, 0x910006B5U,
+        0xD1000694U, 0x17FFFFF8U, 0xAA1603E0U, 0xA9425BF5U, 0xA94153F3U, 0xA8C37BFDU, 0xD65F03C0U,
     };
     EXPECT(arena.WriteBytes(adr_br_va, adr_br_insns, sizeof(adr_br_insns)));
     EXPECT(arena.WriteBytes(rec_va, rec_insns, sizeof(rec_insns)));
@@ -278,36 +257,146 @@ inline void TestDirectIrDispatchTurboAndRsb64() {
 
         auto cpu = nemc::jit::CreateCpuBackend(cfg);
         EXPECT(cpu->Initialize(arena, thunks, cfg).ok());
-
-        // Pre-HUD loading compile (single-block) -> NotifyHudScreenReached() -> post-HUD ClearCache + turbo!
         cpu->SetLoadingPhase(true);
         auto r0 = cpu->CallGuestFunction(adr_br_va, sp, tpidr, 29ULL);
         EXPECT(r0.ok() && r0.value() == 42ULL);
         EXPECT(cpu->DirectIrPostHudReoptCount() == 0U);
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+        EXPECT(cpu->GetDirectIrTierStats().post_hud_compiled_blocks == 0U);
+#endif
 
         cpu->NotifyHudScreenReached();
         auto r1 = cpu->CallGuestFunction(adr_br_va, sp, tpidr, 100ULL);
         EXPECT(r1.ok() && r1.value() == 113ULL);
         EXPECT(cpu->DirectIrPostHudReoptCount() == 1U);
 
-        // Deep 56-level recursion + 160-iteration 16-target indirect dispatch post-HUD.
-        auto r2 = cpu->CallGuestFunction(rec_va, sp, tpidr, 56ULL);
-        EXPECT(r2.ok() && r2.value() == 56ULL);
-        auto r3 = cpu->CallGuestFunction(dispatch_va, sp, tpidr, table_reg.value(), 160ULL);
-        EXPECT(r3.ok() && r3.value() == 1360ULL);
-        // Repeated call verifies hot RSB=64 + L2 FDT + r11 hit paths & one-time ClearCache stability.
-        auto r4 = cpu->CallGuestFunction(dispatch_va, sp, tpidr, table_reg.value(), 160ULL);
-        EXPECT(r4.ok() && r4.value() == 1360ULL);
+        for (int iter = 0; iter < 4; ++iter) {
+            auto r2 = cpu->CallGuestFunction(rec_va, sp, tpidr, 56ULL);
+            EXPECT(r2.ok() && r2.value() == 56ULL);
+            auto r3 = cpu->CallGuestFunction(dispatch_va, sp, tpidr, table_reg.value(), 160ULL);
+            EXPECT(r3.ok() && r3.value() == 1360ULL);
+        }
         EXPECT(cpu->DirectIrPostHudReoptCount() == 1U);
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+        const auto tier = cpu->GetDirectIrTierStats();
+        EXPECT(tier.full_clears == 1U && tier.post_hud_compiled_blocks > 0U);
+#endif
+    }
+#endif
+}
+
+inline void TestResetCallRegistersNestedSlotsAndIdleDripRoundtrip() {
+#if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nemc_jb1b_idle_drip_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    struct Cleanup {
+        std::filesystem::path d;
+        ~Cleanup() { std::error_code e; std::filesystem::remove_all(d, e); }
+    } cleanup{tmp_dir};
+
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(128ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+
+    nemc::jit::ICpuBackend* active_cpu = nullptr;
+    nemc::GuestAddr leaf_entry = 0;
+    const nemc::GuestAddr nested_cb_stub = thunks.Register("invoke_nested_cb", "test",
+        [&](nemc::thunk::GuestCpuState& st) {
+            auto r = active_cpu->InvokeGuestCallback(leaf_entry, st.x[0]);
+            st.x[0] = r.ok() ? r.value() : 0ULL;
+        });
+    EXPECT(nested_cb_stub != 0ULL && thunks.Seal().ok());
+
+    auto code_reg = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    auto stack_reg = arena.AllocateRegion(nemc::kPageSize64K, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    auto tls = nemc::thunk::AllocateBionicTls(arena);
+    EXPECT(code_reg.ok() && stack_reg.ok() && tls.ok());
+
+    const nemc::GuestAddr outer_entry = code_reg.value();
+    leaf_entry = code_reg.value() + 0x40;
+    const std::uint32_t outer_insns[] = {0xA9BF7BFDU, 0xD63F0020U, 0x91001400U, 0xA8C17BFDU, 0xD65F03C0U};
+    const std::uint32_t leaf_insns[] = {0x91004400U, 0xD65F03C0U};
+    EXPECT(arena.WriteBytes(outer_entry, outer_insns, sizeof(outer_insns)));
+    EXPECT(arena.WriteBytes(leaf_entry, leaf_insns, sizeof(leaf_insns)));
+    EXPECT(arena.Protect(code_reg.value(), nemc::kPageSize16K, nemc::mem::Prot::RX).ok());
+
+    const nemc::GuestAddr sp = nemc::AlignDown(stack_reg.value() + nemc::kPageSize64K - 64ULL, 16ULL);
+    const nemc::GuestAddr tpidr = tls.value().tpidr_el0;
+
+    // Session 1: verify ResetCallRegisters + nested_slots preserved across HUD ClearCache + direct_hot_pcs.bin persist!
+    {
+        nemc::jit::CpuBackendConfig cfg{};
+        cfg.enable_cycle_counting = false;
+        cfg.enable_shared_code_cache = false;
+        cfg.jit_cache_dir = tmp_dir;
+        cfg.call_timeout_ms = 5000;
+        auto cpu = nemc::jit::CreateCpuBackend(cfg);
+        EXPECT(cpu->Initialize(arena, thunks, cfg).ok());
+        active_cpu = cpu.get();
+        cpu->RegisterCodeImage("test_unit.so", code_reg.value(), nemc::kPageSize16K);
+        cpu->SetLoadingPhase(true);
+
+        auto pre_hud = cpu->CallGuestFunction(outer_entry, sp, tpidr, 10ULL, nested_cb_stub);
+        EXPECT(pre_hud.ok() && pre_hud.value() == 32ULL);
+        cpu->NotifyHudScreenReached();
+        for (std::uint64_t i = 0; i < 40ULL; ++i) {
+            auto r = cpu->CallGuestFunction(outer_entry, sp, tpidr, i, nested_cb_stub);
+            EXPECT(r.ok() && r.value() == i + 22ULL);
+        }
+        const auto s1 = cpu->GetDirectIrTierStats();
+        EXPECT(s1.full_clears == 1U && s1.post_hud_compiled_blocks > 0U);
+        cpu->FlushCodeCachePersistence();
+        EXPECT(cpu->GetDirectIrTierStats().manifest_entries_saved > 0U);
+        const auto mpath = tmp_dir / "v3" / "direct_hot_pcs.bin";
+        EXPECT(std::filesystem::is_regular_file(mpath));
+        // Append an out-of-range RVA so LoadedCount() > TotalRebasedCount(), verifying finite drain termination.
+        const nemc::jit::CodeImageDescriptor img{"test_unit.so", code_reg.value(), nemc::kPageSize16K};
+        const std::uint64_t fp = nemc::jit::ComputeCodeImageFingerprint(std::span{&img, 1U});
+        auto entries = nemc::jit::LoadDirectHotManifest(mpath, fp);
+        entries.push_back(nemc::jit::DirectHotPcEntry{nemc::kPageSize16K + 0x100ULL, 1U, 0U, 0U});
+        EXPECT(nemc::jit::SaveDirectHotManifest(mpath, fp, std::move(entries)).ok());
+    }
+
+    // Session 2: Fresh backend loads manifest (0 ms boot compile), flushes ClearCache first, then drips post-HUD!
+    {
+        nemc::jit::CpuBackendConfig cfg{};
+        cfg.enable_cycle_counting = false;
+        cfg.enable_shared_code_cache = false;
+        cfg.jit_cache_dir = tmp_dir;
+        cfg.call_timeout_ms = 5000;
+        auto cpu = nemc::jit::CreateCpuBackend(cfg);
+        EXPECT(cpu->Initialize(arena, thunks, cfg).ok());
+        active_cpu = cpu.get();
+        cpu->RegisterCodeImage("test_unit.so", code_reg.value(), nemc::kPageSize16K);
+        cpu->RestoreCodeCachePersistence();
+        const auto boot_st = cpu->GetDirectIrTierStats();
+        EXPECT(boot_st.manifest_entries_loaded > 0U && boot_st.prewarmed_blocks == 0U);
+        cpu->TickIdlePrewarm(500ULL);
+        EXPECT(cpu->GetDirectIrTierStats().prewarmed_blocks == 0U);
+
+        cpu->NotifyHudScreenReached();
+        cpu->TickIdlePrewarm(500ULL);
+        const auto post_st = cpu->GetDirectIrTierStats();
+        EXPECT(post_st.prewarmed_blocks > 0U && post_st.full_clears == 1U);
+        // Second TickIdlePrewarm is a clean O(1) no-op once drained.
+        cpu->TickIdlePrewarm(500ULL);
+        EXPECT(cpu->GetDirectIrTierStats().prewarmed_blocks == post_st.prewarmed_blocks);
+        auto r = cpu->CallGuestFunction(outer_entry, sp, tpidr, 100ULL, nested_cb_stub);
+        EXPECT(r.ok() && r.value() == 122ULL);
     }
 #endif
 }
 
 inline void RunServerJitTurboTests() {
     TestTopologyCoreSelection();
+    TestPgoManifestRoundtripAndCap();
     TestSharedCacheBootPriorityAndWorkerCount();
-    TestPostHudCooperativeClearCacheOnRenderAndServer();
+    TestPostHudClearCacheOnRenderAndServer();
     TestDirectIrDispatchTurboAndRsb64();
+    TestResetCallRegistersNestedSlotsAndIdleDripRoundtrip();
 }
 
 } // namespace nemc::test_jit_turbo

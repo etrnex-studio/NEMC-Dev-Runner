@@ -237,6 +237,7 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
     auto in_game_tp = start_tp;
     auto last_js_attempt_tp = start_tp;
     auto last_title_tp = start_tp;
+    auto last_prewarm_tp = start_tp;
     std::uint64_t last_title_swaps = 0;
 
     while (ok && !close_requested && (!has_deadline || std::chrono::steady_clock::now() < deadline) &&
@@ -311,6 +312,14 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
             if (graphics_ && active_swap_cap_fps != 0) {
                 graphics_->SetLobbySwapPacing(false, 0);
                 active_swap_cap_fps = 0;
+            }
+            last_prewarm_tp = std::chrono::steady_clock::now();
+        }
+        if (hud_jit_notified && cpu_) {
+            const auto now_tp = std::chrono::steady_clock::now();
+            if (now_tp - last_prewarm_tp >= std::chrono::milliseconds(50)) {
+                cpu_->TickIdlePrewarm(500ULL);
+                last_prewarm_tp = now_tp;
             }
         }
         if (run_opts.windowed && graphics_) {

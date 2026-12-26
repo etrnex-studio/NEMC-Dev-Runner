@@ -5,6 +5,8 @@
 # fast promotion, bounded persistence (sparse skip + file cap + 65% restore cap + eager parallel bulk restore),
 # and boot-only NORMAL -> post-HUD EcoQoS worker priority transitions.
 
+include("${CMAKE_CURRENT_LIST_DIR}/dynarmic_v020_overlay.cmake")
+
 function(nemc_apply_dynarmic_overlay dynarmic_src_dir)
     if(NOT EXISTS "${dynarmic_src_dir}/src/dynarmic/backend/x64/a64_jitstate.h")
         return()
@@ -2097,4 +2099,6 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescri
             message(STATUS "[NEMC] Dynarmic overlay Hunk 10 (v4) applied: Direct-IR PrepareSharedDispatch + r11 PC caching + L2 512KiB FDT")
         endif()
     endif()
+
+    nemc_apply_dynarmic_v020_overlay("${dynarmic_src_dir}")
 endfunction()

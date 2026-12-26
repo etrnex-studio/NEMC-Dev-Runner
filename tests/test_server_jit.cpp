@@ -79,13 +79,14 @@ void TestPersistentCacheQuotaAndV3SubdirInvariants() {
     EXPECT(nemc::DeviceProfile{}.total_memory_bytes == 8ULL * 1024 * 1024 * 1024);
 
     // 2. On-disk .a64c file count cap: <= min(24, (capacity_bytes / region_size) / 2).
+    EXPECT(nemc::jit::ComputeSharedMaxPersistentFiles(384U * kMiB, 16U * kMiB) == 12U);
     EXPECT(nemc::jit::ComputeSharedMaxPersistentFiles(384U * kMiB, 8U * kMiB) == 24U);
     EXPECT(nemc::jit::ComputeSharedMaxPersistentFiles(768U * kMiB, 16U * kMiB) == 24U);
     EXPECT(nemc::jit::ComputeSharedMaxPersistentFiles(256U * kMiB, 16U * kMiB) == 8U);
     EXPECT(nemc::jit::ComputeSharedMaxPersistentFiles(64U * kMiB, 8U * kMiB) == 4U);
 
     // 3. Restore budget cap: <= 65% of capacity_bytes AND leaves live headroom.
-    const auto budget_384 = nemc::jit::ComputeSharedRestoreBudgetBytes(384U * kMiB, 8U * kMiB, 2U);
+    const auto budget_384 = nemc::jit::ComputeSharedRestoreBudgetBytes(384U * kMiB, 16U * kMiB, 3U);
     EXPECT(budget_384 <= (384U * kMiB * 65U) / 100U);
     EXPECT(384U * kMiB - budget_384 >= 128U * kMiB);
 

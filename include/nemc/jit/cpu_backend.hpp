@@ -15,7 +15,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace nemc::thunk {
 class IGraphicsBackend;
@@ -85,6 +87,30 @@ struct ExecutionStats {
     std::string last_trapped_symbol;
 };
 
+struct DirectIrTierStats {
+    std::uint64_t post_hud_compiled_blocks = 0;
+    std::uint64_t prewarmed_blocks = 0;
+    std::uint64_t full_clears = 0;
+    std::size_t manifest_entries_loaded = 0;
+    std::size_t manifest_entries_saved = 0;
+};
+
+struct CodeImageDescriptor {
+    std::string identity;
+    GuestAddr base_va = 0;
+    std::size_t size = 0;
+};
+
+struct DirectHotPcEntry {
+    std::uint64_t rva_offset = 0;  // 4-byte aligned offset from image base_va
+    std::uint32_t hit_count = 0;   // Observed heat (descending PGO sort order)
+    std::uint16_t image_index = 0; // Index into sorted CodeImageDescriptor table
+    std::uint16_t flags_hi = 0;    // Upper 8 bits of LocationDescriptor (FPCR bits, single-step masked off)
+};
+static_assert(sizeof(DirectHotPcEntry) == 16);
+
+inline constexpr std::size_t kMaxDirectHotPcEntries = 1024U; // ~16 KB on disk
+
 struct FastmemTelemetry {
     bool direct_fastmem_enabled = false;
     std::uint64_t veh_faults_observed = 0;
@@ -127,7 +153,9 @@ public:
     virtual void FlushCodeCachePersistence() {}
     virtual void SetLoadingPhase(bool loading) noexcept { (void)loading; }
     virtual void NotifyHudScreenReached() noexcept { SetLoadingPhase(false); }
+    virtual void TickIdlePrewarm(std::uint64_t budget_us) noexcept { (void)budget_us; }
     [[nodiscard]] virtual std::uint64_t DirectIrPostHudReoptCount() const noexcept { return 0; }
+    [[nodiscard]] virtual DirectIrTierStats GetDirectIrTierStats() const noexcept { return {}; }
     virtual void SetAddressSymbolizer(const IAddressSymbolizer* symbolizer) noexcept { (void)symbolizer; }
     virtual void SetPendingFloatArgs(float s0, float s1) noexcept { (void)s0; (void)s1; }
 };
@@ -160,6 +188,13 @@ public:
     const std::size_t headroom_cap = (capacity_bytes > reserve) ? (capacity_bytes - reserve) : 0U;
     return std::min(cap_pct, headroom_cap);
 }
+
+[[nodiscard]] std::uint64_t ComputeCodeImageFingerprint(std::span<const CodeImageDescriptor> images) noexcept;
+[[nodiscard]] Result<std::size_t> SaveDirectHotManifest(const std::filesystem::path& path,
+                                                        std::uint64_t fingerprint,
+                                                        std::vector<DirectHotPcEntry> entries);
+[[nodiscard]] std::vector<DirectHotPcEntry> LoadDirectHotManifest(const std::filesystem::path& path,
+                                                                  std::uint64_t expected_fingerprint) noexcept;
 
 [[nodiscard]] ExecutionPolicy SelectDefaultExecutionPolicy() noexcept;
 [[nodiscard]] const char* ExecutionPolicyName(ExecutionPolicy policy) noexcept;

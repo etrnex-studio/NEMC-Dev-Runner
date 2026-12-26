@@ -62,7 +62,8 @@ public:
                                          const std::atomic<bool>* thread_stop,
                                          std::uint64_t timeout_ms,
                                          const std::atomic<bool>* promote_flag = nullptr,
-                                         const std::atomic<bool>* reopt_flag = nullptr) {
+                                         const std::atomic<bool>* reopt_flag = nullptr,
+                                         const std::atomic<bool>* idle_drip_flag = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
         const std::uint64_t token = next_token_++;
         Entry e{};
@@ -72,6 +73,7 @@ public:
         e.thread_stop = thread_stop;
         e.promote_flag = promote_flag;
         e.reopt_flag = reopt_flag;
+        e.idle_drip_flag = idle_drip_flag;
         e.has_deadline = (timeout_ms > 0);
         if (e.has_deadline) {
             e.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -102,6 +104,7 @@ private:
         const std::atomic<bool>* thread_stop = nullptr;
         const std::atomic<bool>* promote_flag = nullptr;
         const std::atomic<bool>* reopt_flag = nullptr;
+        const std::atomic<bool>* idle_drip_flag = nullptr;
         bool has_deadline = false;
         std::chrono::steady_clock::time_point deadline{};
     };
@@ -134,7 +137,10 @@ private:
                     e.jit->HaltExecution(Dynarmic::HaltReason::UserDefined3);
                 } else if (e.reopt_flag && e.reopt_flag->load(std::memory_order_acquire) &&
                            !e.callbacks->using_shared_cache()) {
-                    e.jit->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+                    e.jit->HaltExecution(Dynarmic::HaltReason::UserDefined4);
+                } else if (e.idle_drip_flag && e.idle_drip_flag->load(std::memory_order_acquire) &&
+                           !e.callbacks->using_shared_cache()) {
+                    e.jit->HaltExecution(Dynarmic::HaltReason::UserDefined4);
                 }
             }
         }
@@ -157,9 +163,10 @@ public:
                                const std::atomic<bool>* thread_stop,
                                std::uint64_t timeout_ms,
                                const std::atomic<bool>* promote_flag = nullptr,
-                               const std::atomic<bool>* reopt_flag = nullptr)
+                               const std::atomic<bool>* reopt_flag = nullptr,
+                               const std::atomic<bool>* idle_drip_flag = nullptr)
         : wd_(wd),
-          token_(wd ? wd->Register(jit, cb, thread_stop, timeout_ms, promote_flag, reopt_flag) : 0ULL) {}
+          token_(wd ? wd->Register(jit, cb, thread_stop, timeout_ms, promote_flag, reopt_flag, idle_drip_flag) : 0ULL) {}
 
     ~ScopedWatchdogRegistration() {
         if (wd_ && token_ != 0) {

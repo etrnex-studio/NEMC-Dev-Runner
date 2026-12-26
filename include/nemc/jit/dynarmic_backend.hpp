@@ -50,7 +50,9 @@ public:
     void FlushCodeCachePersistence() override;
     void SetLoadingPhase(bool loading) noexcept override;
     void NotifyHudScreenReached() noexcept override;
+    void TickIdlePrewarm(std::uint64_t budget_us) noexcept override;
     [[nodiscard]] std::uint64_t DirectIrPostHudReoptCount() const noexcept override;
+    [[nodiscard]] DirectIrTierStats GetDirectIrTierStats() const noexcept override;
     void SetAddressSymbolizer(const IAddressSymbolizer* symbolizer) noexcept override;
     void SetPendingFloatArgs(float s0, float s1) noexcept override;
 

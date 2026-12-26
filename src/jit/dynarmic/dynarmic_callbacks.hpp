@@ -64,12 +64,25 @@ public:
     void BindThreadPromotion(const std::atomic<bool>* external_promote,
                              std::atomic<std::uint32_t>* adaptive_budget,
                              std::atomic<bool>* adaptive_slot_flag,
-                             const std::atomic<bool>* external_reopt = nullptr) noexcept {
+                             const std::atomic<bool>* external_reopt = nullptr,
+                             std::atomic<bool>* idle_drip_flag = nullptr,
+                             const std::atomic<bool>* post_hud_flag = nullptr,
+                             const std::atomic<std::size_t>* prewarm_cursor = nullptr,
+                             std::size_t prewarm_total = 0U,
+                             std::atomic<bool>* swap_self_driven = nullptr) noexcept {
         external_promote_ = external_promote;
         adaptive_budget_ = adaptive_budget;
         adaptive_slot_flag_ = adaptive_slot_flag;
         external_reopt_ = external_reopt;
+        idle_drip_flag_ = idle_drip_flag;
+        post_hud_flag_ = post_hud_flag;
+        prewarm_cursor_ = prewarm_cursor;
+        prewarm_total_ = (prewarm_cursor && prewarm_cursor->load(std::memory_order_relaxed) >= prewarm_total)
+                             ? 0U
+                             : prewarm_total;
+        swap_self_driven_ = swap_self_driven;
     }
+    void DisableIdleDrip() noexcept { prewarm_total_ = 0U; }
     [[nodiscard]] bool ConsumePromoteDirectIr() noexcept {
         return promote_direct_ir_.exchange(false, std::memory_order_acq_rel);
     }
@@ -211,6 +224,7 @@ private:
     const thunk::IGraphicsBackend* graphics_backend_ = nullptr;
     ThunkId egl_make_current_id_ = 0;
     ThunkId egl_release_thread_id_ = 0;
+    ThunkId egl_swap_buffers_id_ = 0;
     Dynarmic::A64::Jit* jit_ = nullptr;
     thunk::GuestCpuState scratch_state_{};
 
@@ -228,6 +242,12 @@ private:
     std::atomic<bool> promote_direct_ir_{false};
     const std::atomic<bool>* external_promote_ = nullptr;
     const std::atomic<bool>* external_reopt_ = nullptr;
+    std::atomic<bool>* idle_drip_flag_ = nullptr;
+    const std::atomic<bool>* post_hud_flag_ = nullptr;
+    const std::atomic<std::size_t>* prewarm_cursor_ = nullptr;
+    std::size_t prewarm_total_ = 0U;
+    std::atomic<bool>* swap_self_driven_ = nullptr;
+    std::chrono::steady_clock::time_point last_idle_drip_{};
     std::atomic<std::uint32_t>* adaptive_budget_ = nullptr;
     std::atomic<bool>* adaptive_slot_flag_ = nullptr;
     std::atomic<bool> cancelled_{false};

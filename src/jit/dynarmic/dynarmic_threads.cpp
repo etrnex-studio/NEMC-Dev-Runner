@@ -119,6 +119,9 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
     entry->processor_id = proc_id; entry->detached = req.detached;
     entry->exec.processor_id = proc_id; entry->exec.guest_tid = guest_tid;
     entry->exec.prefer_direct_ir.store(prefer_direct_ir, std::memory_order_relaxed);
+    entry->exec.is_server_thread.store(false, std::memory_order_relaxed);
+    entry->exec.post_hud_active.store(impl_->post_hud_reopt_dispatched.load(std::memory_order_acquire), std::memory_order_relaxed);
+    entry->exec.idle_prewarm_cursor.store(0U, std::memory_order_relaxed);
     entry->exec.tpidr_el0 = tls_va; entry->exec.tpidrro_el0 = tls_va;
     entry->exec.depth0_unit = std::move(borrowed_unit);
 
@@ -143,6 +146,13 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
         GuestAddr gl_exp = entry->handle;
         (void)impl_ptr->active_gl_tls.compare_exchange_strong(gl_exp, 0ULL, std::memory_order_acq_rel);
         if (impl_ptr->thunks) thunk::FlushBionicThreadHeapCache(*impl_ptr->thunks, entry->handle);
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+        if (entry->exec.depth0_unit && entry->exec.depth0_unit->jit &&
+            entry->exec.prefer_direct_ir.load(std::memory_order_relaxed)) {
+            entry->exec.stats_harvested.store(true, std::memory_order_release);
+            impl_ptr->hot_prewarm.HarvestFromJit(*entry->exec.depth0_unit->jit, true);
+        }
+#endif
         entry->exec.ReleaseNestedSlots();
         bool pool_over_cap = impl_ptr->global_stop.load(std::memory_order_acquire);
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
@@ -271,6 +281,7 @@ bool DynarmicBackend::SetThreadName(std::uint64_t thread_handle, std::string_vie
                                     !cur->adaptive_direct_ir_slot.load(std::memory_order_relaxed));
         (void)ApplyCurrentThreadQos(keep_critical ? ThreadQosTier::CriticalLatency : tier);
         if (is_server) {
+            cur->is_server_thread.store(true, std::memory_order_relaxed);
             cur->prefer_direct_ir.store(true, std::memory_order_relaxed);
             cur->promote_requested.store(true, std::memory_order_release);
 #ifdef NEMC_HAS_DYNARMIC
@@ -291,7 +302,10 @@ bool DynarmicBackend::SetThreadName(std::uint64_t thread_handle, std::string_vie
                                        keep_critical ? ThreadQosTier::CriticalLatency : tier);
         }
 #endif
-        if (is_server) it->second->exec.promote_requested.store(true, std::memory_order_release);
+        if (is_server) {
+            it->second->exec.is_server_thread.store(true, std::memory_order_relaxed);
+            it->second->exec.promote_requested.store(true, std::memory_order_release);
+        }
     }
     return true;
 }
