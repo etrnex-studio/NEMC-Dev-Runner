@@ -2,6 +2,7 @@
 // Implements zero-overhead AAPCS64 FP libm fast thunks (via GuestCpuState::v) and libz shims.
 #include "thunk/bionic/bionic_internal.hpp"
 #include "thunk/bionic/sys/bionic_zlib_stream.hpp"
+#include "thunk/bionic/sys/zlib/bionic_crc32c.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -152,6 +153,7 @@ void RegisterBionicMathZlibSubmodule(const std::shared_ptr<BionicContext>& ctx) 
     }, true, 1);
 
     zlib_detail::RegisterZlibThunks(ctx);
+    zlib_detail::RegisterCrc32cThunks(ctx);
 }
 
 } // namespace nemc::thunk::bionic

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tests M11 Windows extended-length (280+ char) SandboxFs POSIX I/O and O(N) streaming libz inflate.
 #include "test_harness.hpp"
+#include "test_m11_crc_pwrite_cases.hpp"
 #include "nemc/common/asset_provider.hpp"
 #include "nemc/common/atomic_file.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
@@ -306,10 +307,133 @@ void TestAssetDecommitFutexPipeAndOfflineSocket() {
     t_col.join();
 }
 
+void TestOverlayRoStatCacheAndConcurrentPread() {
+    const auto tmp_root = std::filesystem::temp_directory_path() / "nemc_m11_ro_stat_pread_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+    const auto sb_root = tmp_root / "sandbox", ro_dir = tmp_root / "ro_mod", rw_dir = tmp_root / "rw_mod";
+    std::filesystem::create_directories(sb_root, ec);
+    std::filesystem::create_directories(ro_dir / "sub", ec);
+    std::filesystem::create_directories(rw_dir, ec);
+
+    const std::string ro_v1 = "RO_MOD_INITIAL_24_BYTES!";
+    EXPECT(ro_v1.size() == 24U && nemc::AtomicWriteFile(ro_dir / "manifest.json", ro_v1).ok() &&
+           nemc::AtomicWriteFile(rw_dir / "mutable.bin", "0123456789").ok());
+
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    nemc::thunk::SetBionicSandboxRoot(thunks, sb_root);
+    const std::string ro_guest = "/data/user/0/com.netease.x19/files/games/com.netease/behavior_packs/ro01";
+    const std::string rw_guest = "/data/user/0/com.netease.x19/files/games/com.netease/behavior_packs/rw01";
+    nemc::thunk::SetBionicVirtualMounts(thunks, {
+        nemc::thunk::VirtualDirMount{ro_guest, ro_dir, true, false},
+        nemc::thunk::VirtualDirMount{rw_guest, rw_dir, false, false},
+    });
+    EXPECT(thunks.Seal().ok());
+
+    auto mem = arena.AllocateRegion(128ULL * 1024, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    EXPECT(mem.ok());
+    const nemc::GuestAddr p_va = mem.value(), st_va = mem.value() + 1024ULL, buf_va = mem.value() + 4096ULL;
+    auto read_stat = [&](const std::string& gpath, std::uint32_t& mode, std::int64_t& size) -> bool {
+        if (!arena.WriteBytes(p_va, gpath.c_str(), gpath.size() + 1)) return false;
+        if (CallBionic(thunks, "stat", p_va, st_va).x[0] != 0ULL) return false;
+        return arena.ReadBytes(st_va + 16ULL, &mode, 4) && arena.ReadBytes(st_va + 48ULL, &size, 8);
+    };
+
+    // (a) Read-only overlay positive stat cache returns accurate metadata and never leaks into writable paths.
+    std::uint32_t mode = 0;
+    std::int64_t sz = -1;
+    EXPECT(read_stat(ro_guest + "/manifest.json", mode, sz) && mode == 0100644U && sz == 24);
+    EXPECT(read_stat(ro_guest + "/sub", mode, sz) && mode == 0040755U && sz == 4096);
+    const std::string ro_file = ro_guest + "/manifest.json";
+    EXPECT(arena.WriteBytes(p_va, ro_file.c_str(), ro_file.size() + 1));
+    const auto ro_fd = static_cast<std::int64_t>(CallBionic(thunks, "open", p_va, 0ULL).x[0]);
+    std::string ro_got(24U, '\0');
+    EXPECT(ro_fd >= 0 && CallBionic(thunks, "read", static_cast<std::uint64_t>(ro_fd), buf_va, 64ULL).x[0] == 24ULL &&
+           arena.ReadBytes(buf_va, ro_got.data(), 24U) && ro_got == ro_v1 &&
+           CallBionic(thunks, "close", static_cast<std::uint64_t>(ro_fd)).x[0] == 0ULL);
+
+    // Mutate host RO file externally: cached positive stat stays 24 (proving RO positive cache hit).
+    EXPECT(nemc::AtomicWriteFile(ro_dir / "manifest.json", "MODIFIED_EXTERNALLY_40_BYTES_PAYLOAD!!!!").ok());
+    EXPECT(read_stat(ro_file, mode, sz) && mode == 0100644U && sz == 24);
+
+    // Writable overlay and writable sandbox paths MUST stay live (never cached).
+    EXPECT(read_stat(rw_guest + "/mutable.bin", mode, sz) && sz == 10);
+    EXPECT(nemc::AtomicWriteFile(rw_dir / "mutable.bin", "GROWN_TO_25_BYTES_LIVE!!!").ok());
+    EXPECT(read_stat(rw_guest + "/mutable.bin", mode, sz) && sz == 25);
+
+    const std::string sb_file = "/data/user/0/com.netease.x19/files/live_sb.bin";
+    EXPECT(arena.WriteBytes(p_va, sb_file.c_str(), sb_file.size() + 1) && arena.WriteBytes(buf_va, "HELLO12345", 10U));
+    const auto sfd = static_cast<std::int64_t>(CallBionic(thunks, "open", p_va, 0x242ULL, 0644ULL).x[0]);
+    EXPECT(sfd >= 0 && CallBionic(thunks, "write", static_cast<std::uint64_t>(sfd), buf_va, 10U).x[0] == 10ULL &&
+           CallBionic(thunks, "close", static_cast<std::uint64_t>(sfd)).x[0] == 0ULL && read_stat(sb_file, mode, sz) && sz == 10);
+    const auto sfd2 = static_cast<std::int64_t>(CallBionic(thunks, "open", p_va, 0x402ULL, 0644ULL).x[0]);
+    EXPECT(sfd2 >= 0 && CallBionic(thunks, "write", static_cast<std::uint64_t>(sfd2), buf_va, 10U).x[0] == 10ULL &&
+           CallBionic(thunks, "close", static_cast<std::uint64_t>(sfd2)).x[0] == 0ULL && read_stat(sb_file, mode, sz) && sz == 20);
+    EXPECT(CallBionic(thunks, "unlink", p_va).x[0] == 0ULL && !read_stat(sb_file, mode, sz));
+
+    // (b) Concurrent multi-threaded pread/pread64 on the same O_RDONLY fd preserves lseek/read cursor.
+    constexpr std::size_t kDataSize = 192U * 1024U;
+    std::string table_data(kDataSize, '\0');
+    for (std::size_t i = 0; i < kDataSize; ++i) table_data[i] = static_cast<char>((i * 131U + (i >> 8) * 17U) & 0xFFU);
+    EXPECT(nemc::AtomicWriteFile(sb_root / "internal" / "level_table.ldb", table_data).ok());
+    const std::string ldb_guest = "/data/user/0/com.netease.x19/files/level_table.ldb";
+    EXPECT(arena.WriteBytes(p_va, ldb_guest.c_str(), ldb_guest.size() + 1));
+    const auto lfd = static_cast<std::int64_t>(CallBionic(thunks, "open", p_va, 0ULL).x[0]);
+    std::string seq_head(100U, '\0');
+    EXPECT(lfd >= 0 && CallBionic(thunks, "lseek", static_cast<std::uint64_t>(lfd), 1234ULL, 0ULL).x[0] == 1234ULL &&
+           CallBionic(thunks, "read", static_cast<std::uint64_t>(lfd), buf_va, 100ULL).x[0] == 100ULL &&
+           arena.ReadBytes(buf_va, seq_head.data(), 100U) && seq_head == table_data.substr(1234U, 100U));
+
+    constexpr int kThreads = 6, kIters = 128;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            const nemc::GuestAddr tbuf = buf_va + 4096ULL + static_cast<std::uint64_t>(t) * 4096ULL;
+            std::string got(2048U, '\0');
+            for (int iter = 0; iter < kIters; ++iter) {
+                const std::size_t off = (static_cast<std::size_t>(t * 17389 + iter * 997) % (kDataSize - 2048U));
+                const std::size_t len = 128U + static_cast<std::size_t>((t * 37 + iter * 53) % 1920U);
+                const char* fn = ((iter & 1) == 0) ? "pread" : "pread64";
+                const auto r = static_cast<std::int64_t>(CallBionic(thunks, fn, static_cast<std::uint64_t>(lfd), tbuf, len, off).x[0]);
+                if (r != static_cast<std::int64_t>(len) || !arena.ReadBytes(tbuf, got.data(), len) ||
+                    std::memcmp(got.data(), table_data.data() + off, len) != 0) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            const auto eof_short = static_cast<std::int64_t>(
+                CallBionic(thunks, "pread64", static_cast<std::uint64_t>(lfd), tbuf, 512ULL, kDataSize - 77U).x[0]);
+            if (eof_short != 77 || !arena.ReadBytes(tbuf, got.data(), 77U) ||
+                std::memcmp(got.data(), table_data.data() + (kDataSize - 77U), 77U) != 0 ||
+                CallBionic(thunks, "pread", static_cast<std::uint64_t>(lfd), tbuf, 64ULL, kDataSize + 100U).x[0] != 0ULL) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    std::string seq_tail(256U, '\0');
+    EXPECT(failures.load() == 0 &&
+           static_cast<std::int64_t>(CallBionic(thunks, "pread", static_cast<std::uint64_t>(lfd), buf_va, 16ULL, static_cast<std::uint64_t>(-4LL)).x[0]) == -1 &&
+           CallBionic(thunks, "lseek", static_cast<std::uint64_t>(lfd), 0ULL, 1ULL).x[0] == 1334ULL &&
+           CallBionic(thunks, "read", static_cast<std::uint64_t>(lfd), buf_va, 256ULL).x[0] == 256ULL &&
+           arena.ReadBytes(buf_va, seq_tail.data(), 256U) && seq_tail == table_data.substr(1334U, 256U) &&
+           CallBionic(thunks, "close", static_cast<std::uint64_t>(lfd)).x[0] == 0ULL);
+    std::filesystem::remove_all(tmp_root, ec);
+}
+
 } // namespace
 
 void RunM11IoZlibTests() {
     TestSandboxLongPath280Plus();
     TestStreamingInflateMultiChunk();
     TestAssetDecommitFutexPipeAndOfflineSocket();
+    TestOverlayRoStatCacheAndConcurrentPread();
+    m11_crc_pwrite::TestNativeCrc32cAndZlibHashThunks();
+    m11_crc_pwrite::TestConcurrentOverlappedPwriteAndPread();
 }

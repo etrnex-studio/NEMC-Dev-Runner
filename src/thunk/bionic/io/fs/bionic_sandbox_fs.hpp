@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -29,7 +30,7 @@ public:
     }
 
     void SetRoot(const std::filesystem::path& root) {
-        std::lock_guard lk(mu_);
+        std::unique_lock lk(mu_);
         enoent_.Clear();
         if (root.empty()) {
             sandbox_root_.clear();
@@ -47,7 +48,7 @@ public:
     void SetVirtualMounts(std::vector<VirtualDirMount> mounts) {
         auto table = std::make_shared<OverlayMountTable>();
         table->SetMounts(std::move(mounts));
-        std::lock_guard lk(mu_);
+        std::unique_lock lk(mu_);
         enoent_.Clear();
         overlays_ = std::move(table);
     }
@@ -73,7 +74,7 @@ public:
         std::string root_lc;
         std::shared_ptr<const OverlayMountTable> overlays;
         {
-            std::lock_guard lk(mu_);
+            std::shared_lock lk(mu_);
             root = sandbox_root_;
             root_lc = sandbox_root_lc_;
             overlays = overlays_;
@@ -114,7 +115,7 @@ public:
     std::vector<std::string> CollectVirtualChildDirs(std::string_view canon_guest) const {
         std::shared_ptr<const OverlayMountTable> overlays;
         {
-            std::lock_guard lk(mu_);
+            std::shared_lock lk(mu_);
             overlays = overlays_;
         }
         return overlays ? overlays->CollectDirectVirtualChildDirs(canon_guest) : std::vector<std::string>{};
@@ -124,7 +125,7 @@ public:
         std::string root_lc;
         std::shared_ptr<const OverlayMountTable> overlays;
         {
-            std::lock_guard lk(mu_);
+            std::shared_lock lk(mu_);
             root_lc = sandbox_root_lc_;
             overlays = overlays_;
         }
@@ -189,8 +190,9 @@ public:
         }
         const bool use_enoent = (res.kind == ResolvedPathKind::SandboxPath) ||
                                 (res.kind == ResolvedPathKind::OverlayFileOrDir && res.read_only);
+        const HostPathStat* cached_stat = (res.read_only && res.has_cached_stat) ? &res.cached_stat : nullptr;
         return OpenHostInternal(res.host_path, res.canonical_guest_path, res.read_only,
-                                use_enoent, flags, out_errno);
+                                use_enoent, flags, out_errno, cached_stat);
     }
 
     int Open(const std::filesystem::path& host_path, int flags, int& out_errno) {
@@ -207,7 +209,7 @@ public:
     int DuplicateFd(int fd, int& out_errno) {
         auto entry = LookupEntry(fd);
         if (!entry) { out_errno = 9; return -1; }
-        { std::lock_guard iolk(entry->io_mu); entry->FlushIfWriteDirtyLocked(); }
+        { std::unique_lock iolk(entry->io_mu); entry->FlushIfWriteDirtyLocked(); }
         if (entry->is_synthetic_dir) {
             auto copy = std::make_shared<HostFileEntry>();
             copy->host_path = entry->host_path;
@@ -225,48 +227,68 @@ public:
                                 entry->is_dir ? 0 : flags, out_errno);
     }
 
-    bool Has(int fd) const { std::lock_guard lk(mu_); return files_.contains(fd); }
+    bool Has(int fd) const { std::shared_lock lk(mu_); return files_.contains(fd); }
 
     bool IsReadOnlyFd(int fd) const {
         auto entry = LookupEntry(fd);
         return entry && entry->read_only;
     }
 
-    std::int64_t Read(int fd, std::uint8_t* dst, std::size_t count, std::int64_t pread_off = -1) {
+    bool TryRead(int fd, std::uint8_t* dst, std::size_t count, std::int64_t pread_off, std::int64_t& out_got) {
         auto entry = LookupEntry(fd);
-        if (!entry) return -1;
-        std::lock_guard iolk(entry->io_mu);
-        return entry->ReadLocked(dst, count, pread_off);
+        if (!entry) return false;
+        out_got = entry->Read(dst, count, pread_off);
+        return true;
+    }
+
+    std::int64_t Read(int fd, std::uint8_t* dst, std::size_t count, std::int64_t pread_off = -1) {
+        std::int64_t got = -1;
+        return TryRead(fd, dst, count, pread_off, got) ? got : -1;
+    }
+
+    bool TryWrite(int fd, const std::uint8_t* src, std::size_t count, std::int64_t pwrite_off,
+                  std::int64_t& out_put, bool& out_read_only) {
+        auto entry = LookupEntry(fd);
+        if (!entry) return false;
+        out_read_only = entry->read_only;
+        if (entry->read_only) { out_put = -1; return true; }
+        out_put = entry->Write(src, count, pwrite_off);
+        return true;
     }
 
     std::int64_t Write(int fd, const std::uint8_t* src, std::size_t count, std::int64_t pwrite_off = -1) {
+        std::int64_t put = -1;
+        bool ro = false;
+        return (TryWrite(fd, src, count, pwrite_off, put, ro) && !ro) ? put : -1;
+    }
+
+    bool TrySeek(int fd, std::int64_t off, int whence, std::int64_t& out_pos) {
         auto entry = LookupEntry(fd);
-        if (!entry || entry->read_only) return -1;
-        std::lock_guard iolk(entry->io_mu);
-        return entry->WriteLocked(src, count, pwrite_off);
+        if (!entry) return false;
+        if (whence < 0 || whence > 2) { out_pos = -1; return true; }
+        std::unique_lock iolk(entry->io_mu);
+        if (!entry->fp || !Seek64(entry->fp, off, whence)) { out_pos = -1; return true; }
+        entry->last_dir = HostFileEntry::IoDir::None;
+        out_pos = Tell64(entry->fp);
+        return true;
     }
 
     std::int64_t Seek(int fd, std::int64_t off, int whence) {
-        if (whence < 0 || whence > 2) return -1;
-        auto entry = LookupEntry(fd);
-        if (!entry) return -1;
-        std::lock_guard iolk(entry->io_mu);
-        if (!entry->fp || !Seek64(entry->fp, off, whence)) return -1;
-        entry->last_dir = HostFileEntry::IoDir::None;
-        return Tell64(entry->fp);
+        std::int64_t pos = -1;
+        return TrySeek(fd, off, whence, pos) ? pos : -1;
     }
 
     bool Sync(int fd) {
         auto entry = LookupEntry(fd);
         if (!entry) return false;
-        std::lock_guard iolk(entry->io_mu);
+        std::unique_lock iolk(entry->io_mu);
         return entry->SyncLocked();
     }
 
     bool TruncateFd(int fd, std::int64_t length) {
         auto entry = LookupEntry(fd);
         if (!entry || entry->read_only) return false;
-        std::lock_guard iolk(entry->io_mu);
+        std::unique_lock iolk(entry->io_mu);
         return entry->TruncateLocked(length);
     }
 
@@ -274,7 +296,7 @@ public:
                         std::uint32_t& out_synthetic_mode, std::string& out_guest_key) const {
         auto entry = LookupEntry(fd);
         if (!entry) return false;
-        { std::lock_guard iolk(entry->io_mu); entry->FlushIfWriteDirtyLocked(); }
+        { std::unique_lock iolk(entry->io_mu); entry->FlushIfWriteDirtyLocked(); }
         out_path = entry->host_path;
         out_is_synthetic = entry->is_synthetic_dir;
         out_synthetic_mode = entry->synthetic_mode;
@@ -292,38 +314,41 @@ public:
     bool Close(int fd) {
         std::shared_ptr<HostFileEntry> entry;
         {
-            std::lock_guard lk(mu_);
+            std::unique_lock lk(mu_);
             auto it = files_.find(fd);
             if (it == files_.end()) return false;
             entry = std::move(it->second);
             files_.erase(it);
         }
-        std::lock_guard iolk(entry->io_mu);
-        if (entry->fp) {
-            if (entry->owns_fp) std::fclose(entry->fp);
-            entry->fp = nullptr;
-        }
+        std::unique_lock iolk(entry->io_mu);
+        entry->CloseHandlesLocked();
         return true;
     }
 
-    ~SandboxFs() { std::lock_guard lk(mu_); files_.clear(); }
+    ~SandboxFs() { std::unique_lock lk(mu_); files_.clear(); }
 
 private:
     int InsertEntry(std::shared_ptr<HostFileEntry> entry) {
-        std::lock_guard lk(mu_);
+        std::unique_lock lk(mu_);
         const int fd = next_fd_++;
         files_[fd] = std::move(entry);
         return fd;
     }
 
     int OpenHostInternal(const std::filesystem::path& host_path, const std::string& guest_posix,
-                         bool read_only, bool use_enoent_cache, int flags, int& out_errno) {
+                         bool read_only, bool use_enoent_cache, int flags, int& out_errno,
+                         const HostPathStat* cached_stat = nullptr) {
         const int acc = flags & 3;
         const bool create = (flags & 0x40) != 0, excl = (flags & 0x80) != 0;
         const bool trunc = (flags & 0x200) != 0, append = (flags & 0x400) != 0;
         if (read_only && OpenFlagsRequestWrite(flags)) { out_errno = kPosixErofs; return -1; }
-        if (use_enoent_cache && !create && enoent_.IsMissing(host_path)) { out_errno = 2; return -1; }
-        const HostPathStat st = StatHostPath(host_path);
+        if (!cached_stat && use_enoent_cache && !create && enoent_.IsMissing(host_path)) { out_errno = 2; return -1; }
+        const HostPathStat st = cached_stat ? *cached_stat : StatHostPath(host_path);
+        if (cached_stat && !st.exists && !create) {
+            if (use_enoent_cache) enoent_.NoteMissing(host_path);
+            out_errno = 2;
+            return -1;
+        }
         std::error_code ec;
 
         if (st.exists && st.is_dir) {
@@ -348,17 +373,20 @@ private:
         if (acc != 0) (void)std::setvbuf(fp, nullptr, _IOFBF, 65536);
         auto entry = std::make_shared<HostFileEntry>();
         entry->fp = fp; entry->host_path = host_path; entry->guest_posix_path = guest_posix;
-        entry->is_dir = false; entry->owns_fp = true; entry->read_only = read_only; entry->open_flags = flags;
+        entry->is_dir = false; entry->owns_fp = true; entry->read_only = read_only;
+        entry->can_overlapped_pread = (!append && (acc == 0 || acc == 2));
+        entry->can_overlapped_pwrite = (!read_only && !append && (acc == 1 || acc == 2));
+        entry->open_flags = flags;
         return InsertEntry(std::move(entry));
     }
 
     std::shared_ptr<HostFileEntry> LookupEntry(int fd) const {
-        std::lock_guard lk(mu_);
+        std::shared_lock lk(mu_);
         auto it = files_.find(fd);
         return (it != files_.end()) ? it->second : nullptr;
     }
 
-    mutable std::mutex mu_;
+    mutable std::shared_mutex mu_;
     mutable EnoentCache enoent_;
     int next_fd_ = 4000;
     std::filesystem::path sandbox_root_;

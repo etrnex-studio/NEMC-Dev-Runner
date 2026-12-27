@@ -43,6 +43,48 @@ bool IsSystemThunkLibrary(std::string_view name) noexcept {
     return false;
 }
 
+bool IsVerifiedMinecraftHashOverride(std::string_view name) noexcept {
+    static constexpr std::string_view kSyms[] = {
+        "_ZN7leveldb6crc32c6ExtendEjPKcm",
+        "_ZN6crc32c6ExtendEjPKhm",
+        "_ZN6crc32c11ExtendArm64EjPKhm",
+        "_ZN6crc32c14ExtendPortableEjPKhm",
+        "crc32c_extend",
+        "crc32c_value",
+        "crc32",
+        "crc32_z",
+        "adler32",
+        "adler32_z",
+    };
+    for (auto s : kSyms) {
+        if (name == s) return true;
+    }
+    return false;
+}
+
+GuestAddr FindModuleScopedOverride(const thunk::ThunkTable& thunks,
+                                   std::string_view owner_soname,
+                                   const std::string& sym_name) noexcept {
+    if (owner_soname == "libc++_shared.so") {
+        return thunks.FindScopedOverride("libc++_shared.so", sym_name);
+    }
+    if (owner_soname == "libminecraftpe.so" && IsVerifiedMinecraftHashOverride(sym_name)) {
+        const GuestAddr stub = thunks.FindStubAddr(sym_name);
+        if (stub == 0) return 0;
+        const auto* desc = thunks.LookupByStubAddr(stub);
+        return (desc && !desc->is_trap) ? stub : 0;
+    }
+    return 0;
+}
+
+bool IsInExecutableSegment(const Elf64Image& img, std::uint64_t vaddr, std::uint64_t len) noexcept {
+    for (const auto& ph : img.phdrs) {
+        if (ph.type != kPtLoad || (ph.flags & kPfX) == 0 || ph.memsz < len) continue;
+        if (vaddr >= ph.vaddr && vaddr - ph.vaddr <= ph.memsz - len) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 Linker::Linker(mem::FastmemArena& arena, thunk::ThunkTable& thunks)
@@ -211,18 +253,25 @@ Result<GuestAddr> Linker::ResolveSymbol(const DynSymbol& sym,
     is_unresolved_weak = false;
     if (sym.name.empty()) return Result<GuestAddr>::Ok(0);
 
-    auto maybe_libcxx_override = [&](GuestAddr resolved_addr) -> GuestAddr {
-        const GuestAddr ov = thunks_.FindScopedOverride("libc++_shared.so", sym.name);
-        if (ov == 0) return 0;
-        const auto mit = module_exports_.find("libc++_shared.so");
-        if (mit == module_exports_.end()) return 0;
-        const auto sit = mit->second.find(sym.name);
-        return (sit != mit->second.end() && sit->second == resolved_addr) ? ov : 0;
+    auto maybe_scoped_override = [&](GuestAddr resolved_addr) -> GuestAddr {
+        static constexpr std::string_view kScopedOwners[] = {
+            "libc++_shared.so",
+            "libminecraftpe.so",
+        };
+        for (const std::string_view owner : kScopedOwners) {
+            const GuestAddr ov = FindModuleScopedOverride(thunks_, owner, sym.name);
+            if (ov == 0) continue;
+            const auto mit = module_exports_.find(std::string(owner));
+            if (mit == module_exports_.end()) continue;
+            const auto sit = mit->second.find(sym.name);
+            if (sit != mit->second.end() && sit->second == resolved_addr) return ov;
+        }
+        return 0;
     };
     auto resolve_export = [&](const auto& table) -> GuestAddr {
         const auto it = table.find(sym.name);
         if (it == table.end()) return 0;
-        if (const GuestAddr ov = maybe_libcxx_override(it->second); ov != 0) {
+        if (const GuestAddr ov = maybe_scoped_override(it->second); ov != 0) {
             is_thunked = true;
             return ov;
         }
@@ -325,6 +374,33 @@ Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img) {
                 std::memcpy(&fn, arr_ptr + i * 8ULL, 8);
                 if (fn != 0 && fn != ~0ULL) mod.init_array_addrs.push_back(fn);
             }
+        }
+    }
+
+    if (mod.soname == "libminecraftpe.so") {
+        constexpr std::uint8_t kSttFunc = 2U;
+        std::uint64_t patched_hashes = 0;
+        for (const auto& sym : img.dynsyms) {
+            if (sym.IsUndefined() || sym.name.empty() || sym.type != kSttFunc || sym.size < 8ULL) continue;
+            if (sym.bind != kStbGlobal && sym.bind != kStbWeak) continue;
+            const GuestAddr stub = FindModuleScopedOverride(thunks_, mod.soname, sym.name);
+            if (stub == 0) continue;
+            const auto* desc = thunks_.LookupByStubAddr(stub);
+            if (!desc || desc->is_trap || desc->id == 0) continue;
+            if ((sym.value & 3ULL) != 0ULL || !IsInExecutableSegment(img, sym.value, 8ULL)) continue;
+            const GuestAddr fn_va = load_bias + sym.value;
+            const std::uint32_t patch[2] = {
+                thunk::ThunkTable::EncodeSvcThunk(desc->id),
+                thunk::ThunkTable::kArm64Ret,
+            };
+            if (arena_.IsWritable(fn_va, sizeof(patch)) && arena_.WriteBytes(fn_va, patch, sizeof(patch))) {
+                ++mod.thunked_symbols;
+                ++patched_hashes;
+            }
+        }
+        if (patched_hashes > 0) {
+            log::Info("Linker", "Interposed " + std::to_string(patched_hashes) +
+                                    " native x64 hash prologues in " + mod.soname);
         }
     }
 

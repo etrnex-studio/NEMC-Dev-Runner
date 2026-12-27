@@ -94,26 +94,58 @@ inline void DrainVecBuf(const BionicContext& ctx, const std::vector<std::uint8_t
     }
 }
 
+inline void FastZlibCrc32(void* user, GuestCpuState& st) noexcept {
+    const std::uint32_t crc = static_cast<std::uint32_t>(st.x[0]);
+    const GuestAddr buf = st.x[1];
+    const std::size_t len = static_cast<std::uint32_t>(st.x[2]);
+    if (buf == 0) { st.x[0] = 0; return; }
+    if (len == 0) { st.x[0] = crc; return; }
+    const auto* ctx = static_cast<const BionicContext*>(user);
+    if (!ctx->arena.Contains(buf, len)) { st.x[0] = crc; return; }
+    st.x[0] = ComputeCrc32(crc, ctx->arena.HostPtr(buf), len);
+}
+
+inline void FastZlibCrc32Z(void* user, GuestCpuState& st) noexcept {
+    const std::uint32_t crc = static_cast<std::uint32_t>(st.x[0]);
+    const GuestAddr buf = st.x[1];
+    const std::size_t len = static_cast<std::size_t>(st.x[2]);
+    if (buf == 0) { st.x[0] = 0; return; }
+    if (len == 0) { st.x[0] = crc; return; }
+    const auto* ctx = static_cast<const BionicContext*>(user);
+    if (!ctx->arena.Contains(buf, len)) { st.x[0] = crc; return; }
+    st.x[0] = ComputeCrc32(crc, ctx->arena.HostPtr(buf), len);
+}
+
+inline void FastZlibAdler32(void* user, GuestCpuState& st) noexcept {
+    const std::uint32_t adler = static_cast<std::uint32_t>(st.x[0]);
+    const GuestAddr buf = st.x[1];
+    const std::size_t len = static_cast<std::uint32_t>(st.x[2]);
+    if (buf == 0) { st.x[0] = 1; return; }
+    if (len == 0) { st.x[0] = adler; return; }
+    const auto* ctx = static_cast<const BionicContext*>(user);
+    if (!ctx->arena.Contains(buf, len)) { st.x[0] = adler; return; }
+    st.x[0] = ComputeAdler32(adler, ctx->arena.HostPtr(buf), len);
+}
+
+inline void FastZlibAdler32Z(void* user, GuestCpuState& st) noexcept {
+    const std::uint32_t adler = static_cast<std::uint32_t>(st.x[0]);
+    const GuestAddr buf = st.x[1];
+    const std::size_t len = static_cast<std::size_t>(st.x[2]);
+    if (buf == 0) { st.x[0] = 1; return; }
+    if (len == 0) { st.x[0] = adler; return; }
+    const auto* ctx = static_cast<const BionicContext*>(user);
+    if (!ctx->arena.Contains(buf, len)) { st.x[0] = adler; return; }
+    st.x[0] = ComputeAdler32(adler, ctx->arena.HostPtr(buf), len);
+}
+
 inline void RegisterZlibThunks(const std::shared_ptr<BionicContext>& ctx) {
     auto& t = ctx->thunks;
     auto reg = std::make_shared<ZStreamRegistry>();
 
-    (void)t.Register("crc32", "libz.so", [ctx](GuestCpuState& st) {
-        const std::uint32_t crc = static_cast<std::uint32_t>(st.x[0]);
-        const GuestAddr buf = st.x[1];
-        const std::size_t len = static_cast<std::size_t>(st.x[2]);
-        if (buf == 0) { st.x[0] = 0; return; }
-        if (len > 0 && !ctx->arena.Contains(buf, len)) { st.x[0] = crc; return; }
-        st.x[0] = ComputeCrc32(crc, ctx->arena.HostPtr(buf), len);
-    }, false, 3);
-    (void)t.Register("adler32", "libz.so", [ctx](GuestCpuState& st) {
-        const std::uint32_t adler = static_cast<std::uint32_t>(st.x[0]);
-        const GuestAddr buf = st.x[1];
-        const std::size_t len = static_cast<std::size_t>(st.x[2]);
-        if (buf == 0) { st.x[0] = 1; return; }
-        if (len > 0 && !ctx->arena.Contains(buf, len)) { st.x[0] = adler; return; }
-        st.x[0] = ComputeAdler32(adler, ctx->arena.HostPtr(buf), len);
-    }, false, 3);
+    (void)t.RegisterFast("crc32", "libz.so", &FastZlibCrc32, ctx.get(), false, 3);
+    (void)t.RegisterFast("crc32_z", "libz.so", &FastZlibCrc32Z, ctx.get(), false, 3);
+    (void)t.RegisterFast("adler32", "libz.so", &FastZlibAdler32, ctx.get(), false, 3);
+    (void)t.RegisterFast("adler32_z", "libz.so", &FastZlibAdler32Z, ctx.get(), false, 3);
     auto bound_fn = [](GuestCpuState& st) {
         const std::uint64_t src_len = st.x[0];
         st.x[0] = src_len + (src_len >> 12) + (src_len >> 14) + (src_len >> 25) + 13ULL;

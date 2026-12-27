@@ -67,6 +67,8 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
         const int fd = static_cast<int>(st.x[0]);
         const GuestAddr buf_va = st.x[1];
         const std::size_t count = static_cast<std::size_t>(st.x[2]);
+        const std::int64_t off = is_pread ? static_cast<std::int64_t>(st.x[3]) : -1;
+        if (is_pread && off < 0) { FailPosixInt(*ctx, st, 22); return; }
         if (count == 0) { st.x[0] = 0; return; }
         if (!ctx->arena.IsWritable(buf_va, count)) { FailPosixInt(*ctx, st, 14); return; }
         std::uint8_t* dst = ctx->arena.HostPtr(buf_va);
@@ -91,9 +93,8 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
             st.x[0] = static_cast<std::uint64_t>(got);
             return;
         }
-        if (hub->fs().Has(fd)) {
-            const std::int64_t off = is_pread ? static_cast<std::int64_t>(st.x[3]) : -1;
-            const auto got = hub->fs().Read(fd, dst, count, off);
+        std::int64_t got = -1;
+        if (hub->fs().TryRead(fd, dst, count, off, got)) {
             st.x[0] = (got >= 0) ? static_cast<std::uint64_t>(got) : static_cast<std::uint64_t>(-1LL);
             return;
         }
@@ -101,7 +102,6 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
         if (kind == VirtualDevKind::None) { ctx->SetGuestErrno(st, 9); st.x[0] = static_cast<std::uint64_t>(-1LL); return; }
         if (kind == VirtualDevKind::Null) { st.x[0] = 0; return; }
         if (kind == VirtualDevKind::TextBuffer) {
-            const std::int64_t off = is_pread ? static_cast<std::int64_t>(st.x[3]) : -1;
             st.x[0] = vfds->ReadText(fd, dst, count, off);
             return;
         }
@@ -118,7 +118,9 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
     auto do_write = [ctx, vfds, hub, socks, ep](GuestCpuState& st, bool is_pwrite) {
         const int fd = static_cast<int>(st.x[0]);
         const std::size_t count = static_cast<std::size_t>(st.x[2]);
-        if ((fd == 1 || fd == 2) && count > 0 && ctx->arena.Contains(st.x[1], count)) {
+        const std::int64_t off = is_pwrite ? static_cast<std::int64_t>(st.x[3]) : -1;
+        if (is_pwrite && off < 0) { FailPosixInt(*ctx, st, 22); return; }
+        if ((fd == 1 || fd == 2) && !is_pwrite && count > 0 && ctx->arena.Contains(st.x[1], count)) {
             const std::size_t preview = std::min<std::size_t>(count, 2048);
             std::string s(reinterpret_cast<const char*>(ctx->arena.HostPtr(st.x[1])), preview);
             log::Write(fd == 2 ? log::Level::Warn : log::Level::Info, "GuestFd", s);
@@ -149,16 +151,20 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
             st.x[0] = static_cast<std::uint64_t>(put);
             return;
         }
-        if (hub->fs().Has(fd) && (count == 0 || ctx->arena.Contains(st.x[1], count))) {
-            if (hub->fs().IsReadOnlyFd(fd)) { FailPosixInt(*ctx, st, kPosixErofs); return; }
-            const std::int64_t off = is_pwrite ? static_cast<std::int64_t>(st.x[3]) : -1;
-            const auto put = hub->fs().Write(fd, ctx->arena.HostPtr(st.x[1]), count, off);
-            st.x[0] = (put >= 0) ? static_cast<std::uint64_t>(put) : static_cast<std::uint64_t>(-1LL);
-            return;
+        if (count > 0 && !ctx->arena.Contains(st.x[1], count)) { FailPosixInt(*ctx, st, 14); return; }
+        {
+            std::int64_t put = -1;
+            bool read_only = false;
+            const std::uint8_t* src = (count > 0) ? ctx->arena.HostPtr(st.x[1]) : nullptr;
+            if (hub->fs().TryWrite(fd, src, count, off, put, read_only)) {
+                if (read_only) { FailPosixInt(*ctx, st, kPosixErofs); return; }
+                if (put < 0) { FailPosixInt(*ctx, st, 9); return; }
+                st.x[0] = static_cast<std::uint64_t>(put);
+                return;
+            }
         }
         if (vfds->Lookup(fd) != VirtualDevKind::None) { st.x[0] = count; return; }
-        ctx->SetGuestErrno(st, 9);
-        st.x[0] = static_cast<std::uint64_t>(-1LL);
+        FailPosixInt(*ctx, st, 9);
     };
     (void)t.Register("write", "libc.so", [do_write](GuestCpuState& st) { do_write(st, false); }, false);
     (void)t.Register("pwrite", "libc.so", [do_write](GuestCpuState& st) { do_write(st, true); }, false);
@@ -167,8 +173,8 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
 
     auto do_lseek = [ctx, hub](GuestCpuState& st) {
         const int fd = static_cast<int>(st.x[0]);
-        if (hub->fs().Has(fd)) {
-            const auto pos = hub->fs().Seek(fd, static_cast<std::int64_t>(st.x[1]), static_cast<int>(st.x[2]));
+        std::int64_t pos = -1;
+        if (hub->fs().TrySeek(fd, static_cast<std::int64_t>(st.x[1]), static_cast<int>(st.x[2]), pos)) {
             st.x[0] = (pos >= 0) ? static_cast<std::uint64_t>(pos) : static_cast<std::uint64_t>(-1LL);
             return;
         }
@@ -280,6 +286,11 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
                 st.x[0] = 0; return;
             }
             if (res.kind == ResolvedPathKind::OverlayFileOrDir) {
+                if (res.read_only && res.has_cached_stat) {
+                    if (res.cached_stat.exists) { st.x[0] = 0; return; }
+                    hub->fs().enoent_cache().NoteMissing(res.host_path);
+                    FailPosixInt(*ctx, st, 2); return;
+                }
                 if (res.read_only && hub->fs().enoent_cache().IsMissing(res.host_path)) {
                     FailPosixInt(*ctx, st, 2); return;
                 }

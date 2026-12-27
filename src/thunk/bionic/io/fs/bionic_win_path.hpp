@@ -11,6 +11,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -114,20 +115,37 @@ inline bool HostStdioSeek64(std::FILE* fp, std::int64_t off, int whence) noexcep
 
 struct HostFileEntry {
     enum class IoDir : std::uint8_t { None = 0, Read, Write };
-    mutable std::mutex io_mu;
+    mutable std::shared_mutex io_mu;
     std::FILE* fp = nullptr;
+#ifdef _WIN32
+    HANDLE overlapped_handle = INVALID_HANDLE_VALUE;
+    bool overlapped_open_failed = false;
+#endif
     std::filesystem::path host_path;
     std::string guest_posix_path;
     bool is_dir = false;
     bool owns_fp = true;
     bool read_only = false;
+    bool can_overlapped_pread = false;
+    bool can_overlapped_pwrite = false;
     bool is_synthetic_dir = false;
     std::uint32_t synthetic_mode = 0040755U;
     int open_flags = 0;
     IoDir last_dir = IoDir::None;
 
-    ~HostFileEntry() {
-        if (fp && owns_fp) std::fclose(fp);
+    ~HostFileEntry() { CloseHandlesLocked(); }
+
+    void CloseHandlesLocked() noexcept {
+        if (fp) {
+            if (owns_fp) std::fclose(fp);
+            fp = nullptr;
+        }
+#ifdef _WIN32
+        if (overlapped_handle != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(overlapped_handle);
+            overlapped_handle = INVALID_HANDLE_VALUE;
+        }
+#endif
     }
 
     void FlushIfWriteDirtyLocked() noexcept {
@@ -137,8 +155,163 @@ struct HostFileEntry {
         }
     }
 
+#ifdef _WIN32
+    struct ThreadOverlappedEvent {
+        HANDLE ev = nullptr;
+        ThreadOverlappedEvent() noexcept : ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+        ~ThreadOverlappedEvent() { if (ev) ::CloseHandle(ev); }
+        ThreadOverlappedEvent(const ThreadOverlappedEvent&) = delete;
+        ThreadOverlappedEvent& operator=(const ThreadOverlappedEvent&) = delete;
+    };
+
+    template <bool IsWrite>
+    static std::int64_t OverlappedTransferAt(HANDLE h,
+                                             void* buf,
+                                             std::size_t count,
+                                             std::uint64_t offset) noexcept {
+        if (count == 0) return 0;
+        thread_local ThreadOverlappedEvent tls_ev;
+        if (!tls_ev.ev) return -2;
+        auto* bytes = static_cast<std::uint8_t*>(buf);
+        std::size_t total = 0;
+        while (total < count) {
+            const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(count - total, 0x40000000ULL));
+            OVERLAPPED ov{};
+            const std::uint64_t cur_off = offset + total;
+            ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFULL);
+            ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+            ov.hEvent = tls_ev.ev;
+            DWORD done = 0;
+            const BOOL ok = [&]() noexcept {
+                if constexpr (IsWrite) return ::WriteFile(h, bytes + total, chunk, nullptr, &ov);
+                else return ::ReadFile(h, bytes + total, chunk, nullptr, &ov);
+            }();
+            if (ok != FALSE) {
+                if (::GetOverlappedResult(h, &ov, &done, FALSE) == FALSE) {
+                    if constexpr (!IsWrite) { if (::GetLastError() == ERROR_HANDLE_EOF) break; }
+                    return (total > 0) ? static_cast<std::int64_t>(total) : -1;
+                }
+            } else {
+                const DWORD err = ::GetLastError();
+                if (err == ERROR_IO_PENDING) {
+                    if (::GetOverlappedResult(h, &ov, &done, TRUE) == FALSE) {
+                        const DWORD oerr = ::GetLastError();
+                        if (!HasOverlappedIoCompleted(&ov)) {
+                            (void)::CancelIoEx(h, &ov);
+                            DWORD cancel_done = 0;
+                            (void)::GetOverlappedResult(h, &ov, &cancel_done, TRUE);
+                            return (total > 0) ? static_cast<std::int64_t>(total) : -1;
+                        }
+                        if constexpr (!IsWrite) { if (oerr == ERROR_HANDLE_EOF) break; }
+                        return (total > 0) ? static_cast<std::int64_t>(total) : -1;
+                    }
+                } else {
+                    if constexpr (!IsWrite) { if (err == ERROR_HANDLE_EOF) break; }
+                    return (total > 0) ? static_cast<std::int64_t>(total) : -1;
+                }
+            }
+            if (done == 0) break;
+            total += static_cast<std::size_t>(done);
+            if (done < chunk) break;
+        }
+        return static_cast<std::int64_t>(total);
+    }
+
+    bool SyncStdioBeforeOverlappedLocked(bool for_write) noexcept {
+        if (!fp) return false;
+        if (last_dir == IoDir::Write) {
+            if (std::fflush(fp) != 0) return false;
+            last_dir = IoDir::None;
+        } else if (for_write && last_dir == IoDir::Read) {
+            if (!HostStdioSeek64(fp, 0, SEEK_CUR)) return false;
+            last_dir = IoDir::None;
+        }
+        return true;
+    }
+
+    bool EnsureOverlappedHandleLocked() noexcept {
+        if (overlapped_handle != INVALID_HANDLE_VALUE) return true;
+        if (overlapped_open_failed) return false;
+        std::filesystem::path io_p;
+        try {
+            io_p = ToHostIoPath(host_path);
+        } catch (...) {
+            overlapped_open_failed = true;
+            return false;
+        }
+        if (io_p.empty()) { overlapped_open_failed = true; return false; }
+        DWORD access = 0;
+        if (can_overlapped_pread) access |= GENERIC_READ;
+        if (can_overlapped_pwrite && !read_only) access |= GENERIC_WRITE;
+        if (access == 0) { overlapped_open_failed = true; return false; }
+        HANDLE h = ::CreateFileW(
+            io_p.c_str(), access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) { overlapped_open_failed = true; return false; }
+        overlapped_handle = h;
+        return true;
+    }
+
+    // Concurrent lock-free positioned I/O on a dedicated FILE_FLAG_OVERLAPPED handle (never moves fp cursor).
+    // Returns >= 0 on success, -1 on I/O error, -2 to fall back to the FILE* path.
+    template <bool IsWrite>
+    std::int64_t TryOverlappedAt(void* buf, std::size_t count, std::int64_t off) noexcept {
+        if (off < 0) return -2;
+        if constexpr (IsWrite) { if (!can_overlapped_pwrite || read_only) return -2; }
+        else { if (!can_overlapped_pread) return -2; }
+        if (count == 0) { std::shared_lock lk(io_mu); return fp ? 0 : -1; }
+        auto dir_ready = [&]() noexcept -> bool {
+            if constexpr (IsWrite) return last_dir == IoDir::None;
+            else return last_dir != IoDir::Write;
+        };
+        {
+            std::shared_lock lk(io_mu);
+            if (!fp) return -1;
+            if (dir_ready() && overlapped_handle != INVALID_HANDLE_VALUE) {
+                return OverlappedTransferAt<IsWrite>(overlapped_handle, buf, count, static_cast<std::uint64_t>(off));
+            }
+            if (overlapped_open_failed) return -2;
+        }
+        {
+            std::unique_lock lk(io_mu);
+            if (!fp) return -1;
+            if (!SyncStdioBeforeOverlappedLocked(IsWrite) || !EnsureOverlappedHandleLocked()) return -2;
+        }
+        std::shared_lock lk(io_mu);
+        if (!fp) return -1;
+        if (overlapped_handle == INVALID_HANDLE_VALUE || !dir_ready()) return -2;
+        return OverlappedTransferAt<IsWrite>(overlapped_handle, buf, count, static_cast<std::uint64_t>(off));
+    }
+#endif
+
+    std::int64_t Read(std::uint8_t* dst, std::size_t count, std::int64_t pread_off) noexcept {
+#ifdef _WIN32
+        if (pread_off >= 0 && can_overlapped_pread) {
+            const std::int64_t r = TryOverlappedAt<false>(dst, count, pread_off);
+            if (r != -2) return r;
+        }
+#endif
+        std::unique_lock lk(io_mu);
+        return ReadLocked(dst, count, pread_off);
+    }
+
+    std::int64_t Write(const std::uint8_t* src, std::size_t count, std::int64_t pwrite_off) noexcept {
+#ifdef _WIN32
+        if (pwrite_off >= 0 && can_overlapped_pwrite && !read_only) {
+            const std::int64_t r = TryOverlappedAt<true>(const_cast<std::uint8_t*>(src), count, pwrite_off);
+            if (r != -2) return r;
+        }
+#endif
+        std::unique_lock lk(io_mu);
+        return WriteLocked(src, count, pwrite_off);
+    }
+
     std::int64_t ReadLocked(std::uint8_t* dst, std::size_t count, std::int64_t pread_off) noexcept {
         if (!fp) return -1;
+        if (count == 0) return 0;
         const std::int64_t saved = (pread_off >= 0) ? HostStdioTell64(fp) : 0;
         if (pread_off >= 0) { if (!HostStdioSeek64(fp, pread_off, SEEK_SET)) return -1; }
         else FlushIfWriteDirtyLocked();
@@ -149,7 +322,8 @@ struct HostFileEntry {
     }
 
     std::int64_t WriteLocked(const std::uint8_t* src, std::size_t count, std::int64_t pwrite_off) noexcept {
-        if (!fp || read_only) return -1;
+        if (!fp || read_only || (open_flags & 3) == 0) return -1;
+        if (count == 0) return 0;
         const std::int64_t saved = (pwrite_off >= 0) ? HostStdioTell64(fp) : 0;
         if (pwrite_off >= 0) { if (!HostStdioSeek64(fp, pwrite_off, SEEK_SET)) return -1; }
         else if (last_dir == IoDir::Read) (void)HostStdioSeek64(fp, 0, SEEK_CUR);
@@ -194,13 +368,9 @@ struct HostPathStat {
     std::int64_t mtime_sec = 0;
 };
 
-// Single-syscall host stat (Win32 GetFileAttributesExW / POSIX ::stat).
-inline HostPathStat StatHostPath(const std::filesystem::path& p) noexcept {
-    HostPathStat out{};
 #ifdef _WIN32
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    const auto io_p = ToHostIoPath(p);
-    if (::GetFileAttributesExW(io_p.c_str(), GetFileExInfoStandard, &fad) == FALSE) return out;
+inline HostPathStat HostPathStatFromWin32Attrs(const WIN32_FILE_ATTRIBUTE_DATA& fad) noexcept {
+    HostPathStat out{};
     out.exists = true;
     out.is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     out.size = out.is_dir ? 4096ULL
@@ -209,7 +379,21 @@ inline HostPathStat StatHostPath(const std::filesystem::path& p) noexcept {
         (static_cast<std::uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
         static_cast<std::uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
     constexpr std::uint64_t kWinToUnixEpoch100ns = 116444736000000000ULL;
-    out.mtime_sec = (ft >= kWinToUnixEpoch100ns) ? static_cast<std::int64_t>((ft - kWinToUnixEpoch100ns) / 10000000ULL) : 0;
+    out.mtime_sec = (ft >= kWinToUnixEpoch100ns)
+        ? static_cast<std::int64_t>((ft - kWinToUnixEpoch100ns) / 10000000ULL)
+        : 0;
+    return out;
+}
+#endif
+
+// Single-syscall host stat (Win32 GetFileAttributesExW / POSIX ::stat).
+inline HostPathStat StatHostPath(const std::filesystem::path& p) noexcept {
+    HostPathStat out{};
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    const auto io_p = ToHostIoPath(p);
+    if (::GetFileAttributesExW(io_p.c_str(), GetFileExInfoStandard, &fad) == FALSE) return out;
+    return HostPathStatFromWin32Attrs(fad);
 #else
     struct stat st{};
     if (::stat(p.c_str(), &st) != 0) return out;
@@ -227,25 +411,25 @@ public:
 
     bool IsMissing(const std::filesystem::path& p) const {
         const std::string key = MakeKey(p);
-        std::lock_guard lk(mu_);
+        std::shared_lock lk(mu_);
         return missing_.contains(key);
     }
 
     void NoteMissing(const std::filesystem::path& p) {
         const std::string key = MakeKey(p);
-        std::lock_guard lk(mu_);
+        std::unique_lock lk(mu_);
         if (missing_.size() >= kMaxEntries) missing_.clear();
         missing_.insert(std::move(key));
     }
 
     void Invalidate(const std::filesystem::path& p) {
         const std::string key = MakeKey(p);
-        std::lock_guard lk(mu_);
+        std::unique_lock lk(mu_);
         missing_.erase(key);
     }
 
     void Clear() {
-        std::lock_guard lk(mu_);
+        std::unique_lock lk(mu_);
         missing_.clear();
     }
 
@@ -259,7 +443,7 @@ private:
         return s;
     }
 
-    mutable std::mutex mu_;
+    mutable std::shared_mutex mu_;
     std::unordered_set<std::string> missing_;
 };
 
