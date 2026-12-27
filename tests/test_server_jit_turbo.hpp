@@ -4,6 +4,7 @@
 #pragma once
 
 #include "test_harness.hpp"
+#include "test_server_jit_v030.hpp"
 #include "nemc/common/device_profile.hpp"
 #include "nemc/jit/cpu_backend.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
@@ -31,7 +32,7 @@ inline void TestTopologyCoreSelection() {
 }
 
 inline void TestPgoManifestRoundtripAndCap() {
-    static_assert(nemc::jit::kMaxDirectHotPcEntries == 1024U);
+    static_assert(nemc::jit::kMaxDirectHotPcEntries == 4096U);
     const std::vector<nemc::jit::CodeImageDescriptor> imgs_a = {{"libb.so", 0x200000ULL, 0x4000U}, {"liba.so", 0x100000ULL, 0x8000U}};
     const std::vector<nemc::jit::CodeImageDescriptor> imgs_b = {{"liba.so", 0x500000ULL, 0x8000U}, {"libb.so", 0x600000ULL, 0x4000U}};
     const std::vector<nemc::jit::CodeImageDescriptor> imgs_c = {{"liba.so", 0x500000ULL, 0x9000U}, {"libb.so", 0x600000ULL, 0x4000U}};
@@ -57,16 +58,16 @@ inline void TestPgoManifestRoundtripAndCap() {
     { std::ofstream ofs(manifest_path, std::ios::binary | std::ios::trunc); ofs.write("NEMCHPC1\x01\x00", 10); }
     EXPECT(nemc::jit::LoadDirectHotManifest(manifest_path, fp_a).empty());
 
-    // Verify kMaxDirectHotPcEntries (1024) PGO cap retains the hottest entries in descending hit_count order.
+    // Verify kMaxDirectHotPcEntries (4096) PGO cap retains the hottest entries in descending hit_count order.
     std::vector<nemc::jit::DirectHotPcEntry> bulk;
-    bulk.reserve(1200U);
-    for (std::uint32_t i = 0; i < 1200U; ++i) {
+    bulk.reserve(4500U);
+    for (std::uint32_t i = 0; i < 4500U; ++i) {
         bulk.push_back(nemc::jit::DirectHotPcEntry{static_cast<std::uint64_t>(i) * 4ULL, i + 1U, 0U, 0U});
     }
     auto capped = nemc::jit::SaveDirectHotManifest(manifest_path, fp_a, std::move(bulk));
     EXPECT(capped.ok() && capped.value() == nemc::jit::kMaxDirectHotPcEntries);
     const auto loaded_cap = nemc::jit::LoadDirectHotManifest(manifest_path, fp_a);
-    EXPECT(loaded_cap.size() == 1024U && loaded_cap.front().hit_count == 1200U && loaded_cap.back().hit_count == 177U);
+    EXPECT(loaded_cap.size() == 4096U && loaded_cap.front().hit_count == 4500U && loaded_cap.back().hit_count == 405U);
 }
 
 inline void TestSharedCacheBootPriorityAndWorkerCount() {
@@ -397,6 +398,7 @@ inline void RunServerJitTurboTests() {
     TestPostHudClearCacheOnRenderAndServer();
     TestDirectIrDispatchTurboAndRsb64();
     TestResetCallRegistersNestedSlotsAndIdleDripRoundtrip();
+    nemc::test_jit_v030::RunServerJitV030Tests();
 }
 
 } // namespace nemc::test_jit_turbo

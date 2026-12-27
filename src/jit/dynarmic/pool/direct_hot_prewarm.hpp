@@ -43,6 +43,8 @@ public:
         harvested_post_hud_.store(0U, std::memory_order_release);
         harvested_prewarmed_.store(0U, std::memory_order_release);
         harvested_clears_.store(0U, std::memory_order_release);
+        harvested_burst_fast_.store(0U, std::memory_order_release);
+        harvested_burst_promoted_.store(0U, std::memory_order_release);
     }
 
     void RegisterCodeImage(std::string identity, GuestAddr base_va, std::size_t size) {
@@ -92,6 +94,8 @@ public:
             harvested_post_hud_.fetch_add(st.post_hud_compiled_blocks, std::memory_order_relaxed);
             harvested_prewarmed_.fetch_add(st.prewarmed_blocks, std::memory_order_relaxed);
             harvested_clears_.fetch_add(st.full_clears, std::memory_order_relaxed);
+            harvested_burst_fast_.fetch_add(st.burst_fast_blocks, std::memory_order_relaxed);
+            harvested_burst_promoted_.fetch_add(st.burst_promoted_blocks, std::memory_order_relaxed);
         }
         const auto raw = jit.SnapshotHotLocations();
         if (raw.empty()) return;
@@ -146,7 +150,13 @@ public:
         if (manifest_saved_ || fingerprint_ == 0ULL || images_.empty()) return 0U;
         std::vector<DirectHotPcEntry> combined;
         combined.reserve(loaded_entries_.size() + harvested_entries_.size());
-        combined.insert(combined.end(), loaded_entries_.begin(), loaded_entries_.end());
+        // Decay carry-over weights or replace stale manifest when fresh real-heat harvest is rich.
+        if (harvested_entries_.size() < 256U) {
+            for (auto e : loaded_entries_) {
+                e.hit_count = std::max<std::uint32_t>(e.hit_count / 2U, 1U);
+                combined.push_back(e);
+            }
+        }
         combined.insert(combined.end(), harvested_entries_.begin(), harvested_entries_.end());
         if (combined.empty()) return 0U;
         manifest_saved_ = true;
@@ -182,6 +192,12 @@ public:
     [[nodiscard]] std::uint64_t HarvestedClears() const noexcept {
         return harvested_clears_.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] std::uint64_t HarvestedBurstFast() const noexcept {
+        return harvested_burst_fast_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t HarvestedBurstPromoted() const noexcept {
+        return harvested_burst_promoted_.load(std::memory_order_relaxed);
+    }
 
 private:
     mutable std::mutex mu_;
@@ -198,6 +214,8 @@ private:
     std::atomic<std::uint64_t> harvested_post_hud_{0};
     std::atomic<std::uint64_t> harvested_prewarmed_{0};
     std::atomic<std::uint64_t> harvested_clears_{0};
+    std::atomic<std::uint64_t> harvested_burst_fast_{0};
+    std::atomic<std::uint64_t> harvested_burst_promoted_{0};
 };
 
 } // namespace nemc::jit

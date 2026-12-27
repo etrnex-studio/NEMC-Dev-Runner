@@ -194,6 +194,7 @@ inline Dynarmic::A64::UserConfig BuildDynarmicUserConfig(
     uc.enable_cycle_counting = cfg.enable_cycle_counting;
     uc.cntfrq_el0 = 1'000'000'000U; // 1 GHz matches GetCNTPCT() ns clock & inline steady_clock::now
     uc.wall_clock_cntpct = true;
+    uc.hook_isb = true; // Flush coalesced IC IVAU ranges cleanly at architectural ISB boundary.
     // Keeping check_halt_on_memory_access=false enables Dynarmic's A64GetSetElimination + DCE pass.
     // Fault recovery still halts cleanly at block exit via HaltReason::MemoryAbort + VEH/SEH.
     uc.check_halt_on_memory_access = false;
@@ -219,7 +220,7 @@ inline Dynarmic::A64::UserConfig BuildDynarmicUserConfig(
     if (shared_cache && !direct_ir) {
         uc.enable_baseline_hot_optimization = true;
         uc.shared_code_cache = std::move(shared_cache);
-        uc.shared_cache_invalidation_managed = false;
+        uc.shared_cache_invalidation_managed = true;
         uc.code_cache_size = (depth == 0) ? (16ULL * 1024 * 1024) : (8ULL * 1024 * 1024);
         uc.baseline_cache_segment_size = (1ULL * 1024 * 1024);
         return uc;
@@ -251,7 +252,8 @@ inline void SwapSlotToDirectIrJit(std::unique_ptr<Dynarmic::A64::Jit>& slot_jit,
                                   Dynarmic::ExclusiveMonitor* monitor,
                                   std::uint64_t* tpidr_el0,
                                   const std::uint64_t* tpidrro_el0,
-                                  std::size_t depth) {
+                                  std::size_t depth,
+                                  std::mutex* swap_mu = nullptr) {
     if (!slot_jit) return;
     const auto regs = slot_jit->GetRegisters();
     const auto vecs = slot_jit->GetVectors();
@@ -274,7 +276,15 @@ inline void SwapSlotToDirectIrJit(std::unique_ptr<Dynarmic::A64::Jit>& slot_jit,
     fresh->SetFpcr(fpcr);
     fresh->SetFpsr(fpsr);
     fresh->SetPstate(pstate);
-    slot_jit = std::move(fresh);
+    std::unique_ptr<Dynarmic::A64::Jit> retired;
+    if (swap_mu) {
+        std::lock_guard<std::mutex> lk(*swap_mu);
+        retired = std::move(slot_jit);
+        slot_jit = std::move(fresh);
+    } else {
+        retired = std::move(slot_jit);
+        slot_jit = std::move(fresh);
+    }
 }
 #endif
 

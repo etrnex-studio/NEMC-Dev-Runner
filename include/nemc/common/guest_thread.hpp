@@ -5,6 +5,7 @@
 
 #include "nemc/common/types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -53,6 +54,7 @@ public:
 
     virtual void RequestStopAllThreads() noexcept = 0;
     virtual void JoinAllThreads() noexcept = 0;
+    virtual void InvalidateGuestCodeRange(GuestAddr /*addr*/, std::size_t /*len*/) noexcept {}
     [[nodiscard]] virtual bool IsStopRequested() const noexcept = 0;
     [[nodiscard]] virtual std::string LastWorkerError() const = 0;
     [[nodiscard]] virtual GuestThreadStats ThreadStats() const noexcept = 0;

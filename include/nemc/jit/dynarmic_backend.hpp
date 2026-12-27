@@ -48,6 +48,7 @@ public:
     void RegisterCodeImage(std::string identity, GuestAddr base_va, std::size_t size) override;
     void RestoreCodeCachePersistence() override;
     void FlushCodeCachePersistence() override;
+    void DisableShutdownPersistence() noexcept override;
     void SetLoadingPhase(bool loading) noexcept override;
     void NotifyHudScreenReached() noexcept override;
     void TickIdlePrewarm(std::uint64_t budget_us) noexcept override;
@@ -65,6 +66,7 @@ public:
     [[nodiscard]] std::uint64_t GetGuestTid(std::uint64_t thread_handle = 0) const noexcept override;
     void RequestStopAllThreads() noexcept override;
     void JoinAllThreads() noexcept override;
+    void InvalidateGuestCodeRange(GuestAddr addr, std::size_t len) noexcept override;
     [[nodiscard]] bool IsStopRequested() const noexcept override;
     [[nodiscard]] std::string LastWorkerError() const override;
     [[nodiscard]] GuestThreadStats ThreadStats() const noexcept override;

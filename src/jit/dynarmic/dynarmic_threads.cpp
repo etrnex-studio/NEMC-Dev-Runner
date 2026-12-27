@@ -4,12 +4,14 @@
 #include "jit/dynarmic/dynarmic_backend_internal.hpp"
 #include "jit/dynarmic/dynarmic_fastmem_veh.hpp"
 #include "jit/dynarmic/pool/jit_slot_factory.hpp"
+#include "jit/dynarmic/pool/shared_jit_cache.hpp"
 #include "nemc/common/host_thread_qos.hpp"
 #include "nemc/common/log.hpp"
 #include "nemc/thunk/bionic_shim.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 
 namespace nemc::jit {
 namespace {
@@ -41,12 +43,23 @@ void DynarmicBackend::Impl::EnsureSlot(ThreadExecState& state, std::size_t depth
     }
     const bool direct_ir = state.prefer_direct_ir.load(std::memory_order_relaxed);
     if (depth == 0) {
-        if (!state.depth0_unit) state.depth0_unit = CreatePooledUnit(state.processor_id, is_worker, direct_ir);
+        if (!state.depth0_unit) {
+            auto unit = CreatePooledUnit(state.processor_id, is_worker, direct_ir);
+            std::lock_guard<std::mutex> lk(threads_mu);
+            state.depth0_unit = std::move(unit);
+        }
         return;
     }
     auto& slot = state.nested_slots[depth];
-    if (!slot.jit) detail::InitBoundedJitSlot(*this, slot.callbacks, slot.jit, state.processor_id, state.tpidr_el0,
-                                              state.tpidrro_el0, state.guest_tid, &state.stop_requested, depth, is_worker, direct_ir);
+    if (!slot.jit) {
+        std::unique_ptr<FastmemCallbacks> cb;
+        std::unique_ptr<Dynarmic::A64::Jit> jit;
+        detail::InitBoundedJitSlot(*this, cb, jit, state.processor_id, state.tpidr_el0,
+                                   state.tpidrro_el0, state.guest_tid, &state.stop_requested, depth, is_worker, direct_ir);
+        std::lock_guard<std::mutex> lk(threads_mu);
+        slot.callbacks = std::move(cb);
+        slot.jit = std::move(jit);
+    }
 }
 #endif
 
@@ -121,6 +134,7 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
     entry->exec.prefer_direct_ir.store(prefer_direct_ir, std::memory_order_relaxed);
     entry->exec.is_server_thread.store(false, std::memory_order_relaxed);
     entry->exec.post_hud_active.store(impl_->post_hud_reopt_dispatched.load(std::memory_order_acquire), std::memory_order_relaxed);
+    entry->exec.has_pending_burst_promotions.store(false, std::memory_order_relaxed);
     entry->exec.idle_prewarm_cursor.store(0U, std::memory_order_relaxed);
     entry->exec.tpidr_el0 = tls_va; entry->exec.tpidrro_el0 = tls_va;
     entry->exec.depth0_unit = std::move(borrowed_unit);
@@ -146,21 +160,33 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
         GuestAddr gl_exp = entry->handle;
         (void)impl_ptr->active_gl_tls.compare_exchange_strong(gl_exp, 0ULL, std::memory_order_acq_rel);
         if (impl_ptr->thunks) thunk::FlushBionicThreadHeapCache(*impl_ptr->thunks, entry->handle);
+        entry->exec.post_hud_active.store(false, std::memory_order_release);
+        entry->exec.has_pending_burst_promotions.store(false, std::memory_order_release);
+        std::unique_ptr<PooledJitUnit> retiring_unit;
+        std::array<ThreadExecState::JitSlot, kMaxNestingDepth> retiring_nested{};
+        {
+            std::lock_guard<std::mutex> lk(impl_ptr->threads_mu);
+            retiring_unit = std::move(entry->exec.depth0_unit);
+            for (std::size_t d = 1; d < kMaxNestingDepth; ++d) {
+                retiring_nested[d].jit = std::move(entry->exec.nested_slots[d].jit);
+                retiring_nested[d].callbacks = std::move(entry->exec.nested_slots[d].callbacks);
+            }
+        }
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
-        if (entry->exec.depth0_unit && entry->exec.depth0_unit->jit &&
+        if (retiring_unit && retiring_unit->jit &&
             entry->exec.prefer_direct_ir.load(std::memory_order_relaxed)) {
             entry->exec.stats_harvested.store(true, std::memory_order_release);
-            impl_ptr->hot_prewarm.HarvestFromJit(*entry->exec.depth0_unit->jit, true);
+            impl_ptr->hot_prewarm.HarvestFromJit(*retiring_unit->jit, true);
         }
 #endif
-        entry->exec.ReleaseNestedSlots();
+        for (auto& s : retiring_nested) { s.jit.reset(); s.callbacks.reset(); }
         bool pool_over_cap = impl_ptr->global_stop.load(std::memory_order_acquire);
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
         if (!pool_over_cap && impl_ptr->shared_cache && impl_ptr->jit_pool.IdleCount() >= kMaxSharedIdleWorkerUnits) pool_over_cap = true;
 #endif
         const bool kept_in_pool = entry->exec.prefer_direct_ir.load(std::memory_order_relaxed) ? false
-            : impl_ptr->jit_pool.Return(std::move(entry->exec.depth0_unit), pool_over_cap);
-        entry->exec.depth0_unit.reset();
+            : impl_ptr->jit_pool.Return(std::move(retiring_unit), pool_over_cap);
+        retiring_unit.reset();
         if (entry->exec.adaptive_direct_ir_slot.load(std::memory_order_relaxed)) {
             impl_ptr->adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
             entry->exec.adaptive_direct_ir_slot.store(false, std::memory_order_relaxed);
@@ -173,12 +199,20 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
         entry->done_cv.notify_all();
         std::thread detached_self;
         bool decommit_tls = false;
+        std::optional<detail::FaultReportPayload> pending_fault_report;
         {
             std::lock_guard<std::mutex> lk(impl_ptr->threads_mu);
             if (!res && !impl_ptr->global_stop.load(std::memory_order_relaxed)) {
                 if (impl_ptr->last_worker_error.empty()) {
                     impl_ptr->last_worker_error = "Worker TID=" + std::to_string(entry->guest_tid) + ": " + res.error();
                 }
+                const auto name_it = impl_ptr->thread_names.find(entry->handle);
+                detail::FaultReportPayload report{};
+                report.guest_tid = entry->guest_tid;
+                report.thread_name = (name_it != impl_ptr->thread_names.end()) ? name_it->second : std::string{};
+                report.veh = detail::FastmemVehRegistry::Instance().Snapshot(impl_ptr->cfg.enable_fastmem);
+                report.message = impl_ptr->last_worker_error;
+                pending_fault_report = std::move(report);
                 impl_ptr->global_stop.store(true, std::memory_order_release);
                 impl_ptr->watchdog.Wake();
             }
@@ -200,6 +234,7 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
                 decommit_tls = true;
             }
         }
+        if (pending_fault_report) (void)impl_ptr->fault_report_sink.WriteOnce(*pending_fault_report);
         FinalizeDetachedCleanup(decommit_tls ? impl_ptr->arena : nullptr, entry->handle, detached_self);
     });
     return Result<GuestThreadInfo>::Ok(GuestThreadInfo{entry->handle, guest_tid, tls_va});
@@ -363,5 +398,20 @@ void DynarmicBackend::JoinAllThreads() noexcept {
 bool DynarmicBackend::IsStopRequested() const noexcept { return impl_->global_stop.load(std::memory_order_acquire); }
 std::string DynarmicBackend::LastWorkerError() const { std::lock_guard<std::mutex> lk(impl_->threads_mu); return impl_->last_worker_error; }
 GuestThreadStats DynarmicBackend::ThreadStats() const noexcept { std::lock_guard<std::mutex> lk(impl_->threads_mu); return impl_->thread_stats; }
+
+void DynarmicBackend::DisableShutdownPersistence() noexcept {
+    impl_->shutdown_persistence_disabled.store(true, std::memory_order_release);
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+    detail::DisableSharedCodeCacheShutdownPersistence(impl_->shared_cache);
+#endif
+}
+
+void DynarmicBackend::InvalidateGuestCodeRange(GuestAddr addr, std::size_t len) noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    detail::InvalidateBackendCodeRange(*impl_, addr, len);
+#else
+    (void)addr; (void)len;
+#endif
+}
 
 } // namespace nemc::jit

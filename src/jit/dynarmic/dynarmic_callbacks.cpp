@@ -3,7 +3,9 @@
 // Enforces cooperative stop tokens and wall-clock watchdogs across multi-threaded Guest workers.
 #include "jit/dynarmic/dynarmic_callbacks.hpp"
 #include "jit/dynarmic/dynarmic_cas.hpp"
+#include "jit/dynarmic/dynarmic_fastmem_veh.hpp"
 #include "jit/dynarmic/dynarmic_fault_diag.hpp"
+#include "jit/dynarmic/pool/fault_report_writer.hpp"
 #include "nemc/common/host_thread_qos.hpp"
 #include "nemc/common/log.hpp"
 #include "nemc/thunk/gl_shadow_state.hpp"
@@ -30,12 +32,15 @@ FastmemCallbacks::FastmemCallbacks(mem::FastmemArena& arena,
                                    bool trace_thunks,
                                    GuestAddr gl_shadow_guest_va,
                                    std::atomic<GuestAddr>* active_gl_tls,
-                                   const thunk::IGraphicsBackend* graphics_backend)
+                                   const thunk::IGraphicsBackend* graphics_backend,
+                                   detail::FaultReportSink* fault_sink,
+                                   const detail::CodeInvalidationSink* code_invalidation_sink)
     : arena_(arena), thunks_(thunks), syscalls_(syscalls), sentinel_va_(sentinel_va),
       tpidr_el0_(tpidr_el0), tpidrro_el0_(tpidrro_el0), guest_tid_(guest_tid),
       global_stop_(global_stop), thread_stop_(thread_stop), symbolizer_(symbolizer),
       trace_thunks_(trace_thunks), gl_shadow_guest_va_(gl_shadow_guest_va),
-      active_gl_tls_(active_gl_tls), graphics_backend_(graphics_backend),
+      active_gl_tls_(active_gl_tls), graphics_backend_(graphics_backend), fault_sink_(fault_sink),
+      code_invalidation_sink_(code_invalidation_sink),
       egl_make_current_id_(thunks_.FindThunkId("eglMakeCurrent")),
       egl_release_thread_id_(thunks_.FindThunkId("eglReleaseThread")),
       egl_swap_buffers_id_(thunks_.FindThunkId("eglSwapBuffers")) {
@@ -56,7 +61,8 @@ void FastmemCallbacks::ResetCallState(std::uint64_t max_ticks, std::uint64_t tim
     promote_direct_ir_.store(false, std::memory_order_release);
     cancelled_.store(false, std::memory_order_release);
     timed_out_.store(false, std::memory_order_release);
-    thread_exit_retval_ = 0; svc_exit_code_ = 0;
+    thread_exit_retval_ = 0; svc_exit_code_ = 0; last_fault_va_ = 0;
+    icache_coalescer_.Reset();
     fault_message_.clear(); last_trapped_symbol_.clear();
 }
 
@@ -192,6 +198,15 @@ void FastmemCallbacks::ExceptionRaised(Dynarmic::A64::VAddr pc, Dynarmic::A64::E
     RecordFault(oss.str());
 }
 
+void FastmemCallbacks::InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op,
+                                                       Dynarmic::A64::VAddr value) {
+    icache_coalescer_.OnInstructionCacheOp(op, value, code_invalidation_sink_);
+}
+
+void FastmemCallbacks::InstructionSynchronizationBarrierRaised() {
+    icache_coalescer_.Flush(code_invalidation_sink_);
+}
+
 void FastmemCallbacks::AddTicks(std::uint64_t ticks) {
     ticks_executed_ += ticks;
     ticks_remaining_ = (ticks >= ticks_remaining_) ? 0 : (ticks_remaining_ - ticks);
@@ -212,11 +227,18 @@ void FastmemCallbacks::AddTicks(std::uint64_t ticks) {
         if (using_shared_cache_) CheckDirectIrPromotion();
         else if (external_reopt_ && external_reopt_->load(std::memory_order_acquire)) {
             if (jit_) jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
-        } else if (prewarm_total_ > 0U && idle_drip_flag_ && post_hud_flag_ && prewarm_cursor_ &&
-                   post_hud_flag_->load(std::memory_order_relaxed)) {
-            if (prewarm_cursor_->load(std::memory_order_relaxed) >= prewarm_total_) {
+        } else if (idle_drip_flag_ && post_hud_flag_ && post_hud_flag_->load(std::memory_order_relaxed)) {
+            if (prewarm_total_ > 0U && prewarm_cursor_ &&
+                prewarm_cursor_->load(std::memory_order_relaxed) >= prewarm_total_) {
                 prewarm_total_ = 0U;
-            } else {
+            }
+            const bool need_burst =
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+                (jit_ && jit_->HasPendingBurstPromotions());
+#else
+                false;
+#endif
+            if (need_burst || prewarm_total_ > 0U) {
                 const auto now = std::chrono::steady_clock::now();
                 if (last_idle_drip_ == std::chrono::steady_clock::time_point{} ||
                     now - last_idle_drip_ >= std::chrono::milliseconds(16)) {
@@ -236,6 +258,7 @@ std::uint64_t FastmemCallbacks::GetCNTPCT() {
 }
 
 void FastmemCallbacks::ReportMemoryFault(const char* op, std::size_t width, Dynarmic::A64::VAddr vaddr) {
+    last_fault_va_ = vaddr;
     std::ostringstream oss;
     oss << "Invalid guest memory " << op << " (" << width << "B) at VA=0x" << std::hex << vaddr;
     if (jit_) {
@@ -275,7 +298,12 @@ void FastmemCallbacks::UpdateGlShadowTls(bool bind) noexcept {
 
 void FastmemCallbacks::DispatchThunk(Dynarmic::A64::VAddr pc, ThunkId id, bool advance_pc) {
     if (!fault_message_.empty()) { jit_->HaltExecution(Dynarmic::HaltReason::MemoryAbort); return; }
-    if (id == 0) { returned_cleanly_ = true; jit_->HaltExecution(Dynarmic::HaltReason::UserDefined1); return; }
+    if (id == 0) {
+        icache_coalescer_.Flush(code_invalidation_sink_);
+        returned_cleanly_ = true;
+        jit_->HaltExecution(Dynarmic::HaltReason::UserDefined1);
+        return;
+    }
     ++thunk_calls_;
     if (using_shared_cache_) {
         if (external_promote_ && external_promote_->load(std::memory_order_relaxed)) RequestPromoteDirectIr();
@@ -284,11 +312,21 @@ void FastmemCallbacks::DispatchThunk(Dynarmic::A64::VAddr pc, ThunkId id, bool a
         jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
     } else if (id == egl_swap_buffers_id_ && id != 0) {
         if (swap_self_driven_) swap_self_driven_->store(true, std::memory_order_relaxed);
-        if (prewarm_total_ > 0U && idle_drip_flag_ && post_hud_flag_ && prewarm_cursor_ &&
-            post_hud_flag_->load(std::memory_order_relaxed)) {
-            if (prewarm_cursor_->load(std::memory_order_relaxed) >= prewarm_total_) {
+        if (idle_drip_flag_ && post_hud_flag_ && post_hud_flag_->load(std::memory_order_relaxed)) {
+            if (prewarm_total_ > 0U && prewarm_cursor_ &&
+                prewarm_cursor_->load(std::memory_order_relaxed) >= prewarm_total_) {
                 prewarm_total_ = 0U;
-            } else {
+            }
+            const bool need_burst =
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+                (jit_ && jit_->HasPendingBurstPromotions());
+#else
+                false;
+#endif
+            if (need_burst) {
+                idle_drip_flag_->store(true, std::memory_order_release);
+                jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
+            } else if (prewarm_total_ > 0U) {
                 const auto now = std::chrono::steady_clock::now();
                 if (last_idle_drip_ == std::chrono::steady_clock::time_point{} ||
                     now - last_idle_drip_ >= std::chrono::milliseconds(16)) {
@@ -386,6 +424,19 @@ void FastmemCallbacks::RecordFault(const std::string& msg, Dynarmic::HaltReason 
     if (fault_message_.empty()) {
         fault_message_ = msg;
         log::Warn("GuestFault", "TID=" + std::to_string(guest_tid_) + " " + msg);
+        if (fault_sink_) {
+            detail::FaultReportPayload report{};
+            report.guest_tid = guest_tid_;
+            report.thread_name = fault_sink_->ResolveThreadName(tpidr_el0_);
+            report.fault_va = last_fault_va_;
+            report.veh = detail::FastmemVehRegistry::Instance().Snapshot(fault_sink_->fastmem_enabled());
+            report.message = msg;
+            if (jit_ && msg.find("PC=") == std::string::npos) {
+                const IAddressSymbolizer* sym = symbolizer_ ? symbolizer_->load(std::memory_order_acquire) : nullptr;
+                report.regs_and_bt = detail::FormatFaultRegs(sym, jit_->GetPC(), jit_->GetSP(), jit_->GetRegisters(), &arena_);
+            }
+            (void)fault_sink_->WriteOnce(report);
+        }
     }
     if (jit_) jit_->HaltExecution(hr);
 }

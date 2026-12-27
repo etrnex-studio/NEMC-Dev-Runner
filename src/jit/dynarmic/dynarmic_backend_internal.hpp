@@ -5,6 +5,8 @@
 
 #include "jit/dynarmic/dynarmic_callbacks.hpp"
 #include "jit/dynarmic/pool/direct_hot_prewarm.hpp"
+#include "jit/dynarmic/pool/fault_report_writer.hpp"
+#include "jit/dynarmic/pool/icache_invalidation.hpp"
 #include "jit/dynarmic/pool/jit_watchdog.hpp"
 #include "jit/dynarmic/pool/jit_worker_pool.hpp"
 #include "jit/syscall/linux_syscall.hpp"
@@ -59,6 +61,10 @@ struct ThreadExecState {
     std::atomic<std::uint64_t> stat_post_hud_compiled{0};
     std::atomic<std::uint64_t> stat_prewarmed_blocks{0};
     std::atomic<std::uint64_t> stat_full_clears{0};
+    std::atomic<std::uint64_t> stat_burst_fast{0};
+    std::atomic<std::uint64_t> stat_burst_promoted{0};
+    std::atomic<bool> has_pending_burst_promotions{false};
+    std::atomic<std::uint64_t> post_hud_start_ms{0};
     std::atomic<bool> stop_requested{false};
 
 #ifdef NEMC_HAS_DYNARMIC
@@ -141,7 +147,10 @@ struct DynarmicBackend::Impl {
     std::atomic<std::uint64_t> post_hud_reopt_count{0};
     std::atomic<GuestAddr> active_gl_tls{0};
     std::atomic<std::uint32_t> adaptive_direct_ir_count{0};
+    std::atomic<bool> shutdown_persistence_disabled{false};
     DirectHotPrewarmState hot_prewarm;
+    detail::FaultReportSink fault_report_sink;
+    detail::CodeInvalidationSink code_invalidation_sink;
 
     mutable std::mutex threads_mu;
     std::vector<std::size_t> free_processor_ids;

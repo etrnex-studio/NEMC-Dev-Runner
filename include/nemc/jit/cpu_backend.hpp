@@ -58,6 +58,7 @@ struct CpuBackendConfig {
     std::size_t shared_max_blocks = 1048576U;
     std::size_t shared_worker_count = 0; // 0 = auto (3 boot-unthrottled workers -> EcoQoS post-HUD)
     std::filesystem::path jit_cache_dir;
+    std::filesystem::path crash_report_dir; // Optional override for last_crash_report.txt (defaults to cache_dir)
     GuestAddr gl_shadow_guest_va = 0; // Optional 4 KiB GlShadowState page bound to RenderThread TLS+0x180
     const thunk::IGraphicsBackend* graphics_backend = nullptr; // Optional primary live GL context probe
 };
@@ -91,6 +92,8 @@ struct DirectIrTierStats {
     std::uint64_t post_hud_compiled_blocks = 0;
     std::uint64_t prewarmed_blocks = 0;
     std::uint64_t full_clears = 0;
+    std::uint64_t burst_fast_blocks = 0;
+    std::uint64_t burst_promoted_blocks = 0;
     std::size_t manifest_entries_loaded = 0;
     std::size_t manifest_entries_saved = 0;
 };
@@ -109,7 +112,7 @@ struct DirectHotPcEntry {
 };
 static_assert(sizeof(DirectHotPcEntry) == 16);
 
-inline constexpr std::size_t kMaxDirectHotPcEntries = 1024U; // ~16 KB on disk
+inline constexpr std::size_t kMaxDirectHotPcEntries = 4096U; // ~64 KB on disk
 
 struct FastmemTelemetry {
     bool direct_fastmem_enabled = false;
@@ -151,6 +154,7 @@ public:
     }
     virtual void RestoreCodeCachePersistence() {}
     virtual void FlushCodeCachePersistence() {}
+    virtual void DisableShutdownPersistence() noexcept {}
     virtual void SetLoadingPhase(bool loading) noexcept { (void)loading; }
     virtual void NotifyHudScreenReached() noexcept { SetLoadingPhase(false); }
     virtual void TickIdlePrewarm(std::uint64_t budget_us) noexcept { (void)budget_us; }
@@ -169,6 +173,31 @@ public:
     }
     if (clean.filename() == "v3") return clean;
     return clean / "v3";
+}
+
+[[nodiscard]] inline std::filesystem::path ResolveCrashReportPath(
+    const std::filesystem::path& crash_report_dir,
+    const std::filesystem::path& jit_cache_dir) {
+    auto strip_trailing = [](std::filesystem::path p) {
+        p = p.lexically_normal();
+        while (!p.empty() && p.filename().empty() &&
+               p.has_parent_path() && p != p.parent_path()) {
+            p = p.parent_path();
+        }
+        return p;
+    };
+    if (!crash_report_dir.empty()) {
+        return strip_trailing(crash_report_dir) / "last_crash_report.txt";
+    }
+    if (jit_cache_dir.empty()) return {};
+    std::filesystem::path dir = strip_trailing(jit_cache_dir);
+    if (dir.filename() == "v3" && dir.has_parent_path()) {
+        dir = strip_trailing(dir.parent_path());
+    }
+    if (dir.filename() == "jit_cache" && dir.has_parent_path()) {
+        dir = strip_trailing(dir.parent_path());
+    }
+    return dir.empty() ? std::filesystem::path{} : (dir / "last_crash_report.txt");
 }
 
 [[nodiscard]] inline std::size_t ComputeSharedMaxPersistentFiles(std::size_t capacity_bytes,

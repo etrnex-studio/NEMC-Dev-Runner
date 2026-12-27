@@ -66,7 +66,7 @@ Result<std::uint64_t> DynarmicBackend::Impl::ExecuteAtDepth(
     jit_ptr->Reset();
 #endif
     jit_ptr->ClearExclusiveState();
-    jit_ptr->ClearHalt(static_cast<Dynarmic::HaltReason>(0xFFFFFFFFU));
+    jit_ptr->ClearHalt(static_cast<Dynarmic::HaltReason>(~static_cast<std::uint32_t>(Dynarmic::HaltReason::CacheInvalidation)));
     jit_ptr->SetPC(entry_pc);
     jit_ptr->SetSP(aligned_sp);
     for (std::size_t i = 0; i < 8; ++i) jit_ptr->SetRegister(i, args[i]);
@@ -216,7 +216,8 @@ void DynarmicBackend::RestoreCodeCachePersistence() {
 
 void DynarmicBackend::FlushCodeCachePersistence() {
     const auto ts = ThreadStats();
-    const bool clean_shutdown = (ts.threads_detached_on_shutdown == 0 && LastWorkerError().empty());
+    const bool clean_shutdown = !impl_->shutdown_persistence_disabled.load(std::memory_order_acquire) &&
+                                ts.threads_detached_on_shutdown == 0 && LastWorkerError().empty();
     if (!impl_->cfg.jit_cache_dir.empty() && clean_shutdown) {
 #if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
         if (impl_->main_state.depth0_unit && impl_->main_state.depth0_unit->jit &&
@@ -227,9 +228,7 @@ void DynarmicBackend::FlushCodeCachePersistence() {
         (void)impl_->hot_prewarm.FlushManifest(impl_->cfg.jit_cache_dir);
     }
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
-    if (!impl_->shared_cache || impl_->cfg.jit_cache_dir.empty() || impl_->persistence_flushed || !clean_shutdown) return;
-    impl_->persistence_flushed = true;
-    impl_->shared_cache->FlushPersistence();
+    detail::FlushOrDisableSharedCodeCachePersistence(impl_->shared_cache, impl_->cfg.jit_cache_dir, impl_->persistence_flushed, clean_shutdown);
 #endif
 }
 
@@ -332,7 +331,7 @@ Result<void> DynarmicBackend::Initialize(mem::FastmemArena& arena,
     impl_->post_hud_reopt_dispatched.store(false, std::memory_order_release);
     impl_->post_hud_reopt_count.store(0, std::memory_order_release);
     impl_->adaptive_direct_ir_count.store(0, std::memory_order_release);
-    impl_->hot_prewarm.Reset();
+    impl_->hot_prewarm.Reset(); detail::ResetFaultReportSink(*impl_);
     impl_->main_state.processor_id = 0; impl_->main_state.guest_tid = kVirtualGuestTid;
     // Keep main_state on fast Tier-0 baseline so one-shot DT_INIT_ARRAY constructors avoid Tier-1 overhead.
     impl_->main_state.prefer_direct_ir.store(false, std::memory_order_relaxed);
@@ -365,7 +364,7 @@ Result<void> DynarmicBackend::Initialize(mem::FastmemArena& arena,
     if (auto prot = arena.Protect(impl_->sentinel_va, kPageSize16K, mem::Prot::RX); !prot) {
         return Result<void>::Err("Failed to W^X-seal JIT return sentinel: " + prot.error());
     }
-    impl_->syscalls = std::make_unique<LinuxSyscallDispatcher>(arena);
+    impl_->syscalls = detail::CreateSyscallDispatcherWithInvalidation<Impl, LinuxSyscallDispatcher>(*impl_);
     impl_->monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(kMaxProcessorSlots);
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
     detail::SetSharedCodeCacheLoadingPhase(nullptr, false);

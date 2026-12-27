@@ -6,6 +6,7 @@
 #ifdef NEMC_HAS_DYNARMIC
 
 #include "jit/dynarmic/dynarmic_cas.hpp"
+#include "jit/dynarmic/pool/icache_invalidation.hpp"
 #include "jit/syscall/linux_syscall.hpp"
 #include "nemc/common/symbolizer.hpp"
 #include "nemc/common/types.hpp"
@@ -30,6 +31,10 @@ class IGraphicsBackend;
 
 namespace nemc::jit {
 
+namespace detail {
+class FaultReportSink;
+} // namespace detail
+
 inline constexpr std::uint32_t kMaxAdaptiveDirectIrThreads = 1U;
 inline constexpr std::uint64_t kAdaptiveReclaimedSegmentsThreshold = 2ULL;
 
@@ -48,7 +53,9 @@ public:
                      bool trace_thunks,
                      GuestAddr gl_shadow_guest_va = 0,
                      std::atomic<GuestAddr>* active_gl_tls = nullptr,
-                     const thunk::IGraphicsBackend* graphics_backend = nullptr);
+                     const thunk::IGraphicsBackend* graphics_backend = nullptr,
+                     detail::FaultReportSink* fault_sink = nullptr,
+                     const detail::CodeInvalidationSink* code_invalidation_sink = nullptr);
 
     void BindJit(Dynarmic::A64::Jit* jit) noexcept { jit_ = jit; }
     void SetUsingSharedCache(bool v) noexcept { using_shared_cache_ = v; }
@@ -123,6 +130,9 @@ public:
     void InterpreterFallback(Dynarmic::A64::VAddr pc, std::size_t num_instructions) override;
     void CallSVC(std::uint32_t swinum) override;
     void ExceptionRaised(Dynarmic::A64::VAddr pc, Dynarmic::A64::Exception exception) override;
+    void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op,
+                                         Dynarmic::A64::VAddr value) override;
+    void InstructionSynchronizationBarrierRaised() override;
 
     void AddTicks(std::uint64_t ticks) override;
     std::uint64_t GetTicksRemaining() override { return ticks_remaining_; }
@@ -222,6 +232,9 @@ private:
     GuestAddr gl_shadow_guest_va_ = 0;
     std::atomic<GuestAddr>* active_gl_tls_ = nullptr;
     const thunk::IGraphicsBackend* graphics_backend_ = nullptr;
+    detail::FaultReportSink* fault_sink_ = nullptr;
+    const detail::CodeInvalidationSink* code_invalidation_sink_ = nullptr;
+    detail::IcacheInvalidationCoalescer icache_coalescer_{};
     ThunkId egl_make_current_id_ = 0;
     ThunkId egl_release_thread_id_ = 0;
     ThunkId egl_swap_buffers_id_ = 0;
@@ -254,6 +267,7 @@ private:
     std::atomic<bool> timed_out_{false};
     std::uint64_t thread_exit_retval_ = 0;
     std::uint64_t svc_exit_code_ = 0;
+    GuestAddr last_fault_va_ = 0;
     std::string fault_message_;
     std::string last_trapped_symbol_;
 };

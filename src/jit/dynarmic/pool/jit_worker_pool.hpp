@@ -74,6 +74,20 @@ public:
         to_destroy.clear();
     }
 
+    void InvalidateRange(GuestAddr addr, std::size_t len) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& unit : idle_) {
+            if (unit && unit->jit) unit->jit->InvalidateCacheRange(addr, len);
+        }
+    }
+
+    void ClearAllCaches() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& unit : idle_) {
+            if (unit && unit->jit) unit->jit->ClearCache();
+        }
+    }
+
     [[nodiscard]] std::size_t IdleCount() const noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         return idle_.size();

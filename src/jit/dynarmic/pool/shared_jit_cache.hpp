@@ -117,6 +117,28 @@ inline void RegisterSharedCodeImage(const std::shared_ptr<Dynarmic::A64::SharedC
     }
 }
 
+inline void DisableSharedCodeCacheShutdownPersistence(
+    const std::shared_ptr<Dynarmic::A64::SharedCodeCache>& cache) noexcept {
+    if (!cache) return;
+    cache->DisableShutdownPersistence();
+}
+
+inline void FlushOrDisableSharedCodeCachePersistence(
+    const std::shared_ptr<Dynarmic::A64::SharedCodeCache>& cache,
+    const std::filesystem::path& jit_cache_dir,
+    bool& persistence_flushed,
+    bool clean_shutdown) noexcept {
+    if (!cache || jit_cache_dir.empty()) return;
+    if (!clean_shutdown) {
+        cache->DisableShutdownPersistence();
+        persistence_flushed = true;
+        return;
+    }
+    if (persistence_flushed) return;
+    persistence_flushed = true;
+    try { cache->FlushPersistence(); } catch (...) {}
+}
+
 inline SharedJitCacheStats ReadSharedCacheStats(
     const std::shared_ptr<Dynarmic::A64::SharedCodeCache>& cache) noexcept {
     SharedJitCacheStats out{};

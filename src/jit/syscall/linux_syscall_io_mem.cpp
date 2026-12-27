@@ -128,7 +128,11 @@ std::uint64_t LinuxSyscallDispatcher::HandleMprotect(std::uint64_t addr,
                                                      std::uint64_t len,
                                                      std::uint64_t prot) {
     if (len == 0) return 0;
-    return arena_.Protect(addr, len, DecodeLinuxProt(prot)) ? 0ULL : kErrInval;
+    if (!arena_.Protect(addr, len, DecodeLinuxProt(prot))) return kErrInval;
+    if ((prot & 0x4ULL) != 0 && invalidate_code_cb_) {
+        invalidate_code_cb_(addr, static_cast<std::size_t>(len));
+    }
+    return 0ULL;
 }
 
 std::uint64_t LinuxSyscallDispatcher::HandleGetRandom(std::uint64_t buf_va, std::uint64_t len) {
