@@ -295,7 +295,7 @@ void TestOfflineBattleUiAndRuntimeHookScripts() {
     EXPECT(has(hnw, "mWaterMark = False") && has(hnw, "waterMarkNode") &&
            has(hnw, "SetScreenVisible(False)") && has(hnw, "UiInitFinished"));
 
-    // 4. Plain-.py loader script staging: stateless loader, nested subpkg, InitServer-only, offline/proxy settings.
+    // 4. Plain-.py loader script staging: decoupled reflection hooks, zero foreign sentinels, LAN Safaia hint.
     EXPECT(nemc::runtime::StagePlainPyLoaderScript(paths, false, "", 0).empty());
     const std::string psrc = ReadFileText(nemc::runtime::StagePlainPyLoaderScript(paths, true, "", 0, false));
     EXPECT(has(psrc, "class _DevPlainPyModuleLoader") && has(psrc, "class _DevPlainPyImporter") &&
@@ -304,8 +304,12 @@ void TestOfflineBattleUiAndRuntimeHookScripts() {
            has(psrc, "LoadMoblieAddonPy(mod_main_path_list, 'InitServer')") && !has(psrc, "'InitClient'") &&
            has(psrc, "from mod.client.plugin.generalSetting import generalSettingsClientSystem") &&
            has(psrc, "_getItemId") && has(psrc, "DetectMcpName") && has(psrc, "GetIIDByMcp") &&
-           !has(psrc, "_hasCocos = False") && has(psrc, "sys._nemc_plain_py_patched = True") &&
-           has(psrc, "sys._nemc_plain_py_patch_ver = 4") && !has(psrc, "MCSSafaia"));
+           has(psrc, "traceback.extract_stack") && has(psrc, "extra_info.json") && has(psrc, "(\\d+)_") &&
+           has(psrc, "LoadClientAddonScripts") && has(psrc, "_nemc_detect_plain_item_id") &&
+           has(psrc, "._orig = _orig") && !has(psrc, "_hasCocos = False") &&
+           !has(psrc, "_nemc_plain_py_patched") && !has(psrc, "_nemc_plain_py_patch_ver") && !has(psrc, "MCSSafaia"));
+    const std::string lan_sf = ReadFileText(nemc::runtime::StagePlainPyLoaderScript(paths, false, "192.168.1.50", 26600, false));
+    EXPECT(has(lan_sf, "MCSSafaia") && has(lan_sf, "'192.168.1.50', 26600") && !has(lan_sf, "_DevPlainPyImporter"));
 
     const std::string osrc = ReadFileText(nemc::runtime::StagePlainPyLoaderScript(paths, true, "127.0.0.1", 26600, true));
     EXPECT(has(osrc, "self._hasCocos = False") && has(osrc, "self._RegisterProxy()") &&

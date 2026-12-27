@@ -109,12 +109,14 @@ inline bool IsAllowedPolicyTarget(LaunchMode mode,
     }
     if (!cfg.enabled || !ValidateMockProxyConfig(cfg).ok()) return false;
     if (IsAllowedSafaiaLoopbackOrLan(safaia, linux_af, ip_bytes, port)) return true;
-    if (port != cfg.port) return false;
     if (linux_af == 2) {
         std::array<std::uint8_t, 4> allowed{127, 0, 0, 1};
         if (cfg.host != "localhost" && cfg.host != "127.0.0.1" && !ParseIpv4Octets(cfg.host, allowed)) return false;
-        return std::memcmp(ip_bytes, allowed.data(), 4) == 0;
+        if (std::memcmp(ip_bytes, allowed.data(), 4) != 0) return false;
+        if (port == cfg.port) return true;
+        return !safaia.has_explicit_target && cfg.allow_lan && allowed[0] != 127U && port == kLoopbackSafaiaPort;
     }
+    if (port != cfg.port) return false;
     return (linux_af == 10) && (cfg.host == "::1" || cfg.host == "localhost") && IsLoopbackIpv6(ip_bytes);
 }
 

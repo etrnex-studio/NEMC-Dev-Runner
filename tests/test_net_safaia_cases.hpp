@@ -242,6 +242,53 @@ inline void TestUdpSendtoRecvfromAndSkipLobbySafaiaIsolation() {
     EXPECT(static_cast<std::int64_t>(te.Call("bind", static_cast<std::uint64_t>(c_sock), buf + 400, 16)) == -1LL && te.Errno() == 13);
     (void)te.Call("close", static_cast<std::uint64_t>(c_sock));
 
+    // Cross-machine LAN Proxy Safaia: --proxy <LAN_IP>:18888 --allow-lan allows <LAN_IP>:26600
+    // (fail-closed to other LAN hosts/ports), explicit --safaia overrides, and without --allow-lan fail-closes.
+    nemc::MockProxyConfig lan_cfg{};
+    lan_cfg.enabled = true; lan_cfg.host = "192.168.1.50"; lan_cfg.port = 18888; lan_cfg.allow_lan = true;
+    nemc::thunk::SetBionicNetMode(te.thunks, nemc::LaunchMode::Proxy);
+    nemc::thunk::SetBionicMockProxyConfig(te.thunks, lan_cfg);
+    nemc::thunk::SetBionicSafaiaTarget(te.thunks, "", 0, false, false);
+    EXPECT(te.arena.WriteBytes(buf + 320, "192.168.1.50", 13) && te.arena.WriteBytes(buf + 352, "26600", 6));
+    EXPECT(te.Call("getaddrinfo", buf + 320, buf + 352, 0, buf + 384) == 0ULL);
+    EXPECT(te.arena.ReadBytes(buf + 384, &ai_va, 8) && ai_va != 0);
+    (void)te.Call("freeaddrinfo", ai_va);
+    auto make_sa4 = [](std::uint8_t a, std::uint8_t b, std::uint8_t c, std::uint8_t d,
+                       std::uint16_t port, std::uint8_t out[16]) {
+        std::memset(out, 0, 16);
+        out[0] = 2; out[2] = static_cast<std::uint8_t>(port >> 8); out[3] = static_cast<std::uint8_t>(port & 0xFFU);
+        out[4] = a; out[5] = b; out[6] = c; out[7] = d;
+    };
+    auto try_nb_tcp = [&](std::uint8_t a, std::uint8_t b, std::uint8_t c, std::uint8_t d,
+                          std::uint16_t port, bool expect_allowed) {
+        const int fd = static_cast<int>(te.Call("socket", 2, 1 | 0x800, 6));
+        EXPECT(fd >= 500);
+        std::uint8_t sa[16]{}; make_sa4(a, b, c, d, port, sa);
+        EXPECT(te.arena.WriteBytes(buf + 448, sa, 16));
+        const auto rc = static_cast<std::int64_t>(te.Call("connect", static_cast<std::uint64_t>(fd), buf + 448, 16));
+        if (expect_allowed) { EXPECT(rc == 0LL || te.Errno() != 13); }
+        else { EXPECT(rc == -1LL && te.Errno() == 13); }
+        (void)te.Call("close", static_cast<std::uint64_t>(fd));
+    };
+    try_nb_tcp(192, 168, 1, 50, 26600, true);
+    try_nb_tcp(192, 168, 1, 50, 26601, false);
+    try_nb_tcp(192, 168, 1, 51, 26600, false);
+    try_nb_tcp(8, 8, 8, 8, 26600, false);
+    nemc::thunk::SetBionicSafaiaTarget(te.thunks, "192.168.1.99", 26605, true, true);
+    try_nb_tcp(192, 168, 1, 99, 26605, true);
+    try_nb_tcp(192, 168, 1, 50, 26600, false);
+    nemc::thunk::SetBionicSafaiaTarget(te.thunks, "", 0, false, false);
+    const int pre_fd = static_cast<int>(te.Call("socket", 2, 1 | 0x800, 6));
+    EXPECT(pre_fd >= 500);
+    lan_cfg.allow_lan = false;
+    nemc::thunk::SetBionicMockProxyConfig(te.thunks, lan_cfg);
+    EXPECT(static_cast<std::int64_t>(te.Call("socket", 2, 1, 6)) == -1LL && te.Errno() == 97);
+    EXPECT(static_cast<std::int64_t>(te.Call("getaddrinfo", buf + 320, buf + 352, 0, buf + 384)) == -2LL);
+    std::uint8_t lan_sf_sa[16]{}; make_sa4(192, 168, 1, 50, 26600, lan_sf_sa);
+    EXPECT(te.arena.WriteBytes(buf + 448, lan_sf_sa, 16));
+    EXPECT(static_cast<std::int64_t>(te.Call("connect", static_cast<std::uint64_t>(pre_fd), buf + 448, 16)) == -1LL && te.Errno() == 13);
+    (void)te.Call("close", static_cast<std::uint64_t>(pre_fd));
+
     // LaunchMode::Direct allows OS-level bind() (0.0.0.0 not clamped to 127.0.0.1; non-loopback never EACCES).
     nemc::thunk::SetBionicNetMode(te.thunks, nemc::LaunchMode::Direct);
     const int d_udp = static_cast<int>(te.Call("socket", 2, 2, 17));

@@ -155,16 +155,18 @@ inline void MaybeDispatchJsAndLaunchCommands(
     const bool ready_for_py = jvm.HasRuntimeMsgToken("mtl_level") ||
                               (now - engine_ready_tp >= std::chrono::milliseconds(150));
 
+    const auto eff_safaia = ResolveEffectiveSafaiaTarget(
+        run_opts.launch_mode, run_opts.mock_proxy, run_opts.safaia_host, run_opts.safaia_port);
     const bool want_plain_py = run_opts.plain_py_loader || offline_mod_settings ||
-                               (!run_opts.safaia_host.empty() && run_opts.safaia_port != 0U);
+                               (!eff_safaia.host.empty() && eff_safaia.port != 0U);
     if (summary.engine_ready && plan.native_js_call != 0 && ready_for_py) {
         if (want_plain_py) {
             MaybeDispatchDirectScriptSlot(
                 dismiss_ui.plain_py_slot, "MainActivity.nativeJsCall(plain_py_loader)",
                 [&]() {
                     return StagePlainPyLoaderScript(
-                        runtime_paths, run_opts.plain_py_loader, run_opts.safaia_host,
-                        run_opts.safaia_port, offline_mod_settings);
+                        runtime_paths, run_opts.plain_py_loader, eff_safaia.host,
+                        eff_safaia.port, offline_mod_settings);
                 },
                 runtime_paths, plan, session, jvm, env, now);
         }
@@ -251,12 +253,14 @@ inline void UpdateWorldProgressAndCapture(
                 tracker.ingame_hooks_refreshed = true;
             }
             const bool offline_mod_settings = (run_opts.launch_mode == LaunchMode::SkipLobby);
+            const auto eff_safaia = ResolveEffectiveSafaiaTarget(
+                run_opts.launch_mode, run_opts.mock_proxy, run_opts.safaia_host, run_opts.safaia_port);
             const bool want_plain_py = run_opts.plain_py_loader || offline_mod_settings ||
-                                       (!run_opts.safaia_host.empty() && run_opts.safaia_port != 0U);
+                                       (!eff_safaia.host.empty() && eff_safaia.port != 0U);
             if (want_plain_py) {
                 if (const auto py_ldr = StagePlainPyLoaderScript(
-                        runtime_paths, run_opts.plain_py_loader, run_opts.safaia_host,
-                        run_opts.safaia_port, offline_mod_settings);
+                        runtime_paths, run_opts.plain_py_loader, eff_safaia.host,
+                        eff_safaia.port, offline_mod_settings);
                     !py_ldr.empty()) {
                     jvm.EnqueueTickAction(jni::GuestTickAction{
                         .label = "MainActivity.nativeJsCall(ingame_plain_py)", .fn_ptr = plan.native_js_call,
@@ -281,6 +285,8 @@ inline void UpdateWorldProgressAndCapture(
         if (summary.reached_hud_screen && !tracker.hud_reveal_sent && allow_reveal && plan.native_js_call != 0) {
             tracker.hud_reveal_sent = EnqueuePostInGameReveal(runtime_paths, plan, session, jvm, env);
         }
+    } else {
+        tracker.ingame_hooks_refreshed = false;
     }
     if (summary.screenshot_requested && graphics) {
         const bool hud_settled = summary.reached_hud_screen &&
