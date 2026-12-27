@@ -141,7 +141,7 @@ inline void RegisterInlineHeap(ThunkTable& t) {
     // free / _ZdlPv / _ZdaPv / _ZdlPvm / _ZdaPvm: 0 SVC traps on hit (<=512B + exact 256B 768..4096B).
     if (const ThunkId slow_id = t.FindThunkId("free"); slow_id != 0) {
         Arm64Emitter e;
-        Label try_med, check_cap, done, slow;
+        Label try_med, check_cap, done, slow_clrex, slow;
         e.CbzX(0, done);
         e.CmpXImm(0, 16, true);   // reject tiny bogus pointers < 0x10000
         e.BCond(Cond::LO, slow);
@@ -181,8 +181,14 @@ inline void RegisterInlineHeap(ThunkTable& t) {
         e.LdrWRegLsl2(5, 6, 4);   // W5 = counts[cls]
         e.CmpWReg(5, 9);
         e.BCond(Cond::HS, slow);
-        e.OrrWBit1(2, 2);         // set kFlagCached (bit 1)
-        e.SturW(2, 0, -28);
+        // Atomically claim kFlagCached via ldaxr/stlxr; fall back to slow path on contention/double-free.
+        e.SubXImm(10, 0, 28);     // X10 = &hdr->flags (4-byte aligned)
+        e.LdaxrW(2, 10);
+        e.TstWImm7(2);            // re-check kFlagFree | kFlagCached | kFlagLarge
+        e.BCond(Cond::NE, slow_clrex);
+        e.OrrWBit1(11, 2);        // set kFlagCached (bit 1)
+        e.StlxrW(12, 11, 10);
+        e.CbnzW(12, slow);
         e.LdrXRegLsl3(8, 7, 4);   // old_head = heads[cls]
         e.StrXImm(8, 0, 0);       // *(uint64_t*)ptr = old_head
         e.StrXRegLsl3(0, 7, 4);   // heads[cls] = ptr
@@ -191,6 +197,8 @@ inline void RegisterInlineHeap(ThunkTable& t) {
         e.Bind(done);
         e.MovX(0, 31);
         e.Ret();
+        e.Bind(slow_clrex);
+        e.Clrex();
         e.Bind(slow);
         e.SvcThunk(slow_id);
         e.Ret();

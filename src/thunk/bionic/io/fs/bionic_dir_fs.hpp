@@ -180,7 +180,12 @@ inline void RegisterDirAndPosixFsThunks(const std::shared_ptr<BionicContext>& ct
         }
         if (old_ok && new_ok && !old_res.host_path.empty() && !new_res.host_path.empty() &&
             RenameHostFileAtomic(old_res.host_path, new_res.host_path)) {
-            hub->fs().enoent_cache().Clear();
+            if (StatHostPath(new_res.host_path).is_dir) {
+                hub->fs().enoent_cache().Clear();
+            } else {
+                hub->fs().enoent_cache().Invalidate(old_res.host_path);
+                hub->fs().InvalidateEnoentPath(new_res.host_path);
+            }
             st.x[0] = 0;
             return;
         }

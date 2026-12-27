@@ -304,7 +304,7 @@ inline void RegisterPosixFdAndPipeIo(const std::shared_ptr<BionicContext>& ctx) 
             const auto io_p = ToHostIoPath(res.host_path);
             if (std::filesystem::is_regular_file(io_p, ec) && !ec) { FailPosixInt(*ctx, st, 17); return; }
             std::filesystem::create_directories(io_p, ec);
-            hub->fs().enoent_cache().Clear();
+            hub->fs().InvalidateEnoentPath(res.host_path);
             st.x[0] = ec ? static_cast<std::uint64_t>(-1LL) : 0ULL;
             return;
         }

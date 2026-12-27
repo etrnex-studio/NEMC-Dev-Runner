@@ -9,6 +9,8 @@
 #include "nemc/common/log.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 
 namespace nemc::thunk::bionic {
@@ -19,7 +21,15 @@ mem::Prot PosixProtToArenaProt(std::uint64_t prot) noexcept {
     mem::Prot out = mem::Prot::None;
     if (prot & 0x1ULL) out = out | mem::Prot::Read;
     if ((prot & 0x2ULL) && (prot & 0x4ULL)) {
-        log::Warn("BionicMem", "W^X downgrade: mmap/mprotect requested RWX, clamping to RW");
+        static std::atomic<std::uint64_t> wx_downgrade_count{0};
+        const std::uint64_t n = wx_downgrade_count.fetch_add(1, std::memory_order_relaxed) + 1ULL;
+        if (n == 1ULL || (n >= 64ULL && ((n & (n - 1ULL)) == 0ULL))) {
+            char msg[96]{};
+            std::snprintf(msg, sizeof(msg),
+                          "W^X downgrade: mmap/mprotect requested RWX, clamping to RW (count=%llu)",
+                          static_cast<unsigned long long>(n));
+            log::Warn("BionicMem", msg);
+        }
         out = out | mem::Prot::Write;
     } else if (prot & 0x4ULL) {
         out = out | mem::Prot::Exec;
@@ -27,6 +37,13 @@ mem::Prot PosixProtToArenaProt(std::uint64_t prot) noexcept {
         out = out | mem::Prot::Write;
     }
     return out;
+}
+
+void InvalidateCodeIfBound(const BionicContext& ctx, GuestAddr addr, std::uint64_t len) noexcept {
+    if (addr == 0 || len == 0) return;
+    if (auto* spawner = ctx.thunks.thread_spawner()) {
+        spawner->InvalidateGuestCodeRange(addr, static_cast<std::size_t>(len));
+    }
 }
 
 } // namespace
@@ -269,27 +286,30 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
     (void)t.Register("mmap", "libc.so", [ctx, hub, shared_maps](GuestCpuState& st) {
         const GuestAddr hint = st.x[0];
         const std::uint64_t req_len = st.x[1];
-        const mem::Prot arena_prot = PosixProtToArenaProt(st.x[2]);
+        const std::uint64_t raw_prot = st.x[2];
+        const mem::Prot arena_prot = PosixProtToArenaProt(raw_prot);
         const std::uint64_t flags = st.x[3];
         const int fd = static_cast<int>(static_cast<std::int32_t>(st.x[4]));
         const std::int64_t file_off = static_cast<std::int64_t>(st.x[5]);
         if (req_len == 0) { ctx->SetGuestErrno(st, 22); st.x[0] = ~0ULL; return; }
         if ((flags & 0x10ULL) != 0 && hint != 0) {
+            const std::uint64_t fixed_len = AlignUp(req_len, kPageSize4K);
             if ((flags & 0x20ULL) != 0 && arena_prot == mem::Prot::None) {
-                if (!ctx->arena.DecommitRegion(hint, AlignUp(req_len, kPageSize4K))) {
+                if (!ctx->arena.DecommitRegion(hint, fixed_len)) {
                     ctx->SetGuestErrno(st, 12);
                     st.x[0] = ~0ULL;
                     return;
                 }
+                InvalidateCodeIfBound(*ctx, hint, fixed_len);
                 st.x[0] = hint;
                 return;
             }
             auto prot_res = ctx->arena.Protect(hint, req_len, arena_prot);
             if (!prot_res) { ctx->SetGuestErrno(st, 12); st.x[0] = ~0ULL; return; }
-            const std::uint64_t clear_len = AlignUp(req_len, kPageSize4K);
-            if (mem::HasProt(arena_prot, mem::Prot::Write) && ctx->arena.IsWritable(hint, clear_len)) {
-                std::memset(ctx->arena.HostPtr(hint), 0, static_cast<std::size_t>(clear_len));
+            if (mem::HasProt(arena_prot, mem::Prot::Write) && ctx->arena.IsWritable(hint, fixed_len)) {
+                std::memset(ctx->arena.HostPtr(hint), 0, static_cast<std::size_t>(fixed_len));
             }
+            InvalidateCodeIfBound(*ctx, hint, fixed_len);
             st.x[0] = hint;
             return;
         }
@@ -319,6 +339,7 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
             }
             if (arena_prot != mem::Prot::RW) (void)ctx->arena.Protect(va, aligned_len, arena_prot);
         }
+        if ((raw_prot & 0x4ULL) != 0) InvalidateCodeIfBound(*ctx, va, aligned_len);
         st.x[0] = va;
     }, false, 6);
     (void)t.Register("msync", "libc.so", [shared_maps](GuestCpuState& st) {
@@ -330,12 +351,22 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
         const std::uint64_t len = st.x[1];
         shared_maps->FlushRange(addr, len, true);
         if (addr != 0 && len > 0) {
-            (void)ctx->arena.DecommitRegion(addr, AlignUp(len, kPageSize4K));
+            const std::uint64_t aligned = AlignUp(len, kPageSize4K);
+            if (ctx->arena.DecommitRegion(addr, aligned).ok()) {
+                InvalidateCodeIfBound(*ctx, addr, aligned);
+            }
         }
         st.x[0] = 0;
     }, false, 2);
     (void)t.Register("mprotect", "libc.so", [ctx](GuestCpuState& st) {
-        st.x[0] = ctx->arena.Protect(st.x[0], st.x[1], PosixProtToArenaProt(st.x[2])) ? 0ULL : static_cast<std::uint64_t>(-1LL);
+        const std::uint64_t raw_prot = st.x[2];
+        const bool ok = ctx->arena.Protect(st.x[0], st.x[1], PosixProtToArenaProt(raw_prot)).ok();
+        if (ok && (raw_prot & 0x4ULL) != 0 && st.x[0] != 0 && st.x[1] > 0) {
+            const GuestAddr start = AlignDown(st.x[0], kPageSize4K);
+            const GuestAddr end = AlignUp(st.x[0] + st.x[1], kPageSize4K);
+            InvalidateCodeIfBound(*ctx, start, end - start);
+        }
+        st.x[0] = ok ? 0ULL : static_cast<std::uint64_t>(-1LL);
     }, false, 3);
     (void)t.Register("madvise", "libc.so", [ctx](GuestCpuState& st) {
         const int advice = static_cast<int>(st.x[2]);
@@ -356,7 +387,10 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
             std::memcpy(ctx->arena.HostPtr(res.value()), ctx->arena.HostPtr(old_va), static_cast<std::size_t>(copy_n));
         }
         if (old_va != 0 && old_len > 0) {
-            (void)ctx->arena.DecommitRegion(old_va, AlignUp(old_len, kPageSize4K));
+            const std::uint64_t aligned = AlignUp(old_len, kPageSize4K);
+            if (ctx->arena.DecommitRegion(old_va, aligned).ok()) {
+                InvalidateCodeIfBound(*ctx, old_va, aligned);
+            }
         }
         st.x[0] = res.value();
     }, false, 5);

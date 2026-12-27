@@ -22,8 +22,20 @@ struct TlsLocalCache {
     std::unordered_map<std::uint32_t, GuestAddr> overflow;
 };
 
-TlsLocalCache& ThreadTlsCache(BionicContext& c, std::uint64_t tid) {
+TlsLocalCache& LocalTlsCacheStorage() noexcept {
     thread_local TlsLocalCache cache{};
+    return cache;
+}
+
+void ResetLocalTlsCache() noexcept {
+    auto& cache = LocalTlsCacheStorage();
+    cache.tid = 0;
+    cache.fast.fill(0);
+    cache.overflow.clear();
+}
+
+TlsLocalCache& ThreadTlsCache(BionicContext& c, std::uint64_t tid) {
+    auto& cache = LocalTlsCacheStorage();
     const std::uint64_t ep = c.tls_epoch.load(std::memory_order_acquire);
     if (cache.context_id == c.context_id && cache.tid == tid && cache.epoch == ep) return cache;
     cache.context_id = c.context_id;
@@ -192,7 +204,6 @@ void RegisterBionicPthreadSubmodule(const std::shared_ptr<BionicContext>& ctx) {
         if (!res) { st.x[0] = 22; return; }
         if (st.x[1] != 0) (void)ctx->arena.WriteBytes(st.x[1], &res.value(), 8);
         { std::lock_guard lk(ctx->tls_mu); ctx->tls_keys.erase(st.x[0]); }
-        ctx->tls_epoch.fetch_add(1, std::memory_order_release);
         st.x[0] = 0;
     });
     (void)t.Register("pthread_detach", "libc.so", [ctx](GuestCpuState& st) {
@@ -204,7 +215,7 @@ void RegisterBionicPthreadSubmodule(const std::shared_ptr<BionicContext>& ctx) {
         detail::FlushGuestTlsHeapCache(*ctx, st.tpidr_el0);
         detail::FlushCurrentThreadHeapCache();
         { std::lock_guard lk(ctx->tls_mu); ctx->tls_keys.erase(detail::ThreadIdentity(st)); }
-        ctx->tls_epoch.fetch_add(1, std::memory_order_release);
+        ResetLocalTlsCache();
         if (auto* spawner = ctx->thunks.thread_spawner()) spawner->ExitCurrentThread(st.x[0]);
         st.x[0] = 0;
     });

@@ -394,20 +394,22 @@ void TestMemoryDietSnapshotReclaimAndVfdRecycling() {
     EXPECT(env.arena.snapshot_version() >= 66000ULL);
     EXPECT(env.arena.Protect(prot_reg.value(), nemc::kPageSize4K, nemc::mem::Prot::RW).ok());
 
-    // 2) M4 Guest heap empty-slab decommit & VA recycling + mremap old-region decommit.
+    // 2) M4 Guest heap empty-slab discard (zero-fill + MEM_RESET, committed RW) & VA recycling + mremap decommit.
     std::vector<nemc::GuestAddr> ptrs;
     for (int i = 0; i < 20; ++i) {
         const auto p = env.Call("malloc", 200ULL * 1024).x[0];
         EXPECT(p != 0 && env.arena.IsWritable(p, 200ULL * 1024));
+        std::memset(env.arena.HostPtr(p), 0x5A, 4096);
         ptrs.push_back(p);
     }
+    const auto used_before = env.arena.used_size();
     for (const auto p : ptrs) (void)env.Call("free", p);
-    int decommitted_count = 0;
-    for (const auto p : ptrs) { if (!env.arena.IsCommitted(p, 4096)) ++decommitted_count; }
-    EXPECT(decommitted_count > 0);
-    const auto reused = env.Call("malloc", 200ULL * 1024).x[0];
-    EXPECT(reused != 0 && env.arena.IsWritable(reused, 200ULL * 1024));
-    (void)env.Call("free", reused);
+    int discarded_count = 0;
+    for (const auto p : ptrs) { std::uint64_t s = 1ULL; EXPECT(env.arena.IsWritable(p, 4096) && env.arena.ReadBytes(p + 64ULL, &s, 8)); if (s == 0ULL) ++discarded_count; }
+    EXPECT(discarded_count > 0);
+    for (auto& p : ptrs) { p = env.Call("malloc", 200ULL * 1024).x[0]; EXPECT(p != 0 && env.arena.IsWritable(p, 200ULL * 1024)); }
+    EXPECT(env.arena.used_size() == used_before);
+    for (const auto p : ptrs) (void)env.Call("free", p);
 
     const auto old_map = env.Call("mmap", 0ULL, 32768ULL, 3ULL, 0x22ULL, ~0ULL, 0ULL).x[0];
     EXPECT(old_map != ~0ULL && env.arena.IsWritable(old_map, 32768ULL));

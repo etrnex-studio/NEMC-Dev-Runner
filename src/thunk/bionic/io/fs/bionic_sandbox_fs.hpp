@@ -55,6 +55,16 @@ public:
     EnoentCache& enoent_cache() noexcept { return enoent_; }
     const EnoentCache& enoent_cache() const noexcept { return enoent_; }
 
+    void InvalidateEnoentPath(const std::filesystem::path& host_path) {
+        std::filesystem::path cur = host_path;
+        while (!cur.empty()) {
+            enoent_.Invalidate(cur);
+            auto parent = cur.parent_path();
+            if (parent == cur) break;
+            cur = std::move(parent);
+        }
+    }
+
     bool ResolvePathDetailed(const std::string& guest_path,
                              ResolvedFsPath& out,
                              bool need_guest_posix = false) const {
@@ -289,7 +299,10 @@ public:
             files_.erase(it);
         }
         std::lock_guard iolk(entry->io_mu);
-        if (entry->fp && entry->owns_fp) { std::fclose(entry->fp); entry->fp = nullptr; }
+        if (entry->fp) {
+            if (entry->owns_fp) std::fclose(entry->fp);
+            entry->fp = nullptr;
+        }
         return true;
     }
 
@@ -331,7 +344,7 @@ private:
             out_errno = 2;
             return -1;
         }
-        if (create) enoent_.Clear();
+        if (create) InvalidateEnoentPath(host_path);
         if (acc != 0) (void)std::setvbuf(fp, nullptr, _IOFBF, 65536);
         auto entry = std::make_shared<HostFileEntry>();
         entry->fp = fp; entry->host_path = host_path; entry->guest_posix_path = guest_posix;

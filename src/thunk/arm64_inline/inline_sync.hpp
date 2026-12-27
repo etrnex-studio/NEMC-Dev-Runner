@@ -231,6 +231,10 @@ inline void RegisterInlineSync(ThunkTable& t) {
         e.MovkW(2, kSemMagicHi, 1);
         e.CmpWReg(1, 2);
         e.BCond(Cond::NE, slow);
+        // Waiter-aware Fair GIL direct-ticket handoff: if waiters > 0, trap to Host sem_post
+        // without exposing count > 0 to barging threads.
+        e.LdrWImm(2, 0, 8);         // W2 = sem->waiters
+        e.CbnzW(2, slow);
         e.AddXImm(4, 0, 4);         // X4 = &sem->count
         e.Bind(retry);
         e.LdaxrW(1, 4);
@@ -254,6 +258,157 @@ inline void RegisterInlineSync(ThunkTable& t) {
         e.SvcThunk(slow_id);
         e.Ret();
         (void)t.RegisterInlineArm64("sem_post", "libc.so", e.Code());
+    }
+
+    // POSIX pthread_rwlock_{rdlock,tryrdlock,wrlock,trywrlock,unlock}: zero-trap atomic fast-paths.
+    // Word 0 layout (0 == PTHREAD_RWLOCK_INITIALIZER): [0..29] readers, bit 30 writer, bit 31 waiters.
+    if (const ThunkId slow_id = t.FindThunkId("pthread_rwlock_rdlock"); slow_id != 0) {
+        Arm64Emitter e;
+        Label ret_einval, retry, slow_clrex, slow;
+        e.CbzX(0, ret_einval);
+        e.CmpXImm(0, 16, true);
+        e.BCond(Cond::LO, slow);
+        e.Tbnz(0, 0, slow);
+        e.Tbnz(0, 1, slow);
+        e.Bind(retry);
+        e.LdaxrW(1, 0);
+        e.Tbnz(1, 30, slow_clrex);
+        e.Tbnz(1, 31, slow_clrex);
+        e.AddWImm(2, 1, 1);
+        e.Tbnz(2, 30, slow_clrex);
+        e.StxrW(3, 2, 0);
+        e.CbnzW(3, retry);
+        e.MovX(0, 31);
+        e.Ret();
+        e.Bind(ret_einval);
+        e.MovzX(0, 22);
+        e.Ret();
+        e.Bind(slow_clrex);
+        e.Clrex();
+        e.Bind(slow);
+        e.SvcThunk(slow_id);
+        e.Ret();
+        (void)t.RegisterInlineArm64("pthread_rwlock_rdlock", "libc.so", e.Code());
+    }
+    if (const ThunkId slow_id = t.FindThunkId("pthread_rwlock_tryrdlock"); slow_id != 0) {
+        Arm64Emitter e;
+        Label ret_einval, retry, ret_ebusy_clrex, slow_clrex, slow;
+        e.CbzX(0, ret_einval);
+        e.CmpXImm(0, 16, true);
+        e.BCond(Cond::LO, slow);
+        e.Tbnz(0, 0, slow);
+        e.Tbnz(0, 1, slow);
+        e.Bind(retry);
+        e.LdaxrW(1, 0);
+        e.Tbnz(1, 30, ret_ebusy_clrex);
+        e.Tbnz(1, 31, slow_clrex);
+        e.AddWImm(2, 1, 1);
+        e.Tbnz(2, 30, slow_clrex);
+        e.StxrW(3, 2, 0);
+        e.CbnzW(3, retry);
+        e.MovX(0, 31);
+        e.Ret();
+        e.Bind(ret_ebusy_clrex);
+        e.Clrex();
+        e.MovzX(0, 16);
+        e.Ret();
+        e.Bind(ret_einval);
+        e.MovzX(0, 22);
+        e.Ret();
+        e.Bind(slow_clrex);
+        e.Clrex();
+        e.Bind(slow);
+        e.SvcThunk(slow_id);
+        e.Ret();
+        (void)t.RegisterInlineArm64("pthread_rwlock_tryrdlock", "libc.so", e.Code());
+    }
+    if (const ThunkId slow_id = t.FindThunkId("pthread_rwlock_wrlock"); slow_id != 0) {
+        Arm64Emitter e;
+        Label ret_einval, retry, slow_clrex, slow;
+        e.CbzX(0, ret_einval);
+        e.CmpXImm(0, 16, true);
+        e.BCond(Cond::LO, slow);
+        e.Tbnz(0, 0, slow);
+        e.Tbnz(0, 1, slow);
+        e.MovzW(2, 0x4000U, 1);
+        e.Bind(retry);
+        e.LdaxrW(1, 0);
+        e.CbnzW(1, slow_clrex);
+        e.StxrW(3, 2, 0);
+        e.CbnzW(3, retry);
+        e.MovX(0, 31);
+        e.Ret();
+        e.Bind(ret_einval);
+        e.MovzX(0, 22);
+        e.Ret();
+        e.Bind(slow_clrex);
+        e.Clrex();
+        e.Bind(slow);
+        e.SvcThunk(slow_id);
+        e.Ret();
+        (void)t.RegisterInlineArm64("pthread_rwlock_wrlock", "libc.so", e.Code());
+    }
+    if (const ThunkId slow_id = t.FindThunkId("pthread_rwlock_trywrlock"); slow_id != 0) {
+        Arm64Emitter e;
+        Label ret_einval, retry, not_free, slow;
+        e.CbzX(0, ret_einval);
+        e.CmpXImm(0, 16, true);
+        e.BCond(Cond::LO, slow);
+        e.Tbnz(0, 0, slow);
+        e.Tbnz(0, 1, slow);
+        e.MovzW(2, 0x4000U, 1);
+        e.Bind(retry);
+        e.LdaxrW(1, 0);
+        e.CbnzW(1, not_free);
+        e.StxrW(3, 2, 0);
+        e.CbnzW(3, retry);
+        e.MovX(0, 31);
+        e.Ret();
+        e.Bind(not_free);
+        e.Clrex();
+        e.Tbnz(1, 31, slow);
+        e.MovzX(0, 16);
+        e.Ret();
+        e.Bind(ret_einval);
+        e.MovzX(0, 22);
+        e.Ret();
+        e.Bind(slow);
+        e.SvcThunk(slow_id);
+        e.Ret();
+        (void)t.RegisterInlineArm64("pthread_rwlock_trywrlock", "libc.so", e.Code());
+    }
+    if (const ThunkId slow_id = t.FindThunkId("pthread_rwlock_unlock"); slow_id != 0) {
+        Arm64Emitter e;
+        Label ret_einval, retry, unlock_writer, slow_clrex, slow;
+        e.CbzX(0, ret_einval);
+        e.CmpXImm(0, 16, true);
+        e.BCond(Cond::LO, slow);
+        e.Tbnz(0, 0, slow);
+        e.Tbnz(0, 1, slow);
+        e.Bind(retry);
+        e.LdxrW(1, 0);
+        e.CbzW(1, slow_clrex);
+        e.Tbnz(1, 31, slow_clrex);
+        e.Tbnz(1, 30, unlock_writer);
+        e.SubWImm(2, 1, 1);
+        e.StlxrW(3, 2, 0);
+        e.CbnzW(3, retry);
+        e.MovX(0, 31);
+        e.Ret();
+        e.Bind(unlock_writer);
+        e.StlxrW(3, 31, 0);
+        e.CbnzW(3, retry);
+        e.MovX(0, 31);
+        e.Ret();
+        e.Bind(ret_einval);
+        e.MovzX(0, 22);
+        e.Ret();
+        e.Bind(slow_clrex);
+        e.Clrex();
+        e.Bind(slow);
+        e.SvcThunk(slow_id);
+        e.Ret();
+        (void)t.RegisterInlineArm64("pthread_rwlock_unlock", "libc.so", e.Code());
     }
 }
 

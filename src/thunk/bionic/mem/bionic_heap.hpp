@@ -239,9 +239,12 @@ inline GuestAddr AllocateFromNewSlab(mem::FastmemArena& arena,
         }
     }
 
-    // Recommit or allocate outside shard.mu so arena.mu_ and shard.mu are never nested.
+    // Ensure recycled slab is RW outside shard.mu so arena.mu_ and shard.mu are never nested.
     if (slab_base != 0) {
-        if (!arena.Protect(slab_base, slab_bytes, mem::Prot::RW)) slab_base = 0;
+        if (!arena.IsWritable(slab_base, slab_bytes) &&
+            !arena.Protect(slab_base, slab_bytes, mem::Prot::RW)) {
+            slab_base = 0;
+        }
     }
     if (slab_base == 0) {
         auto slab_res = arena.AllocateRegion(slab_bytes, kPageSize64K, mem::Prot::RW);
@@ -370,7 +373,8 @@ inline void CoalesceAndReleaseLocked(const mem::FastmemArena& arena, GuestHeapSh
         }
     }
     if (pending_decommit != nullptr && hdr->prev_block == 0 && hdr->next_block == 0 &&
-        shard.slab_count > 1U && HasSpareFullSlabLocked(arena, shard, shard_id)) {
+        shard.slab_count > 1U && shard.decommitted_slabs.size() < kMaxDecommittedSlabs &&
+        HasSpareFullSlabLocked(arena, shard, shard_id)) {
         const GuestAddr slab_base = AlignDown(cur_va, kPageSize64K);
         const GuestAddr slab_end = AlignUp(cur_va + kHeaderSize + hdr->size, kPageSize64K);
         const std::uint64_t slab_bytes = (slab_end > slab_base) ? (slab_end - slab_base) : 0ULL;
@@ -397,11 +401,11 @@ inline void FreeBlockInShardLocked(const mem::FastmemArena& arena, GuestHeapShar
 inline void ExecutePendingSlabDecommit(mem::FastmemArena& arena, GuestHeapShard& shard,
                                        const PendingSlabDecommit& pending) noexcept {
     if (pending.base == 0 || pending.size == 0) return;
-    if (arena.DecommitRegion(pending.base, pending.size).ok()) {
+    // Use DiscardPages (zero-fill + MEM_RESET/MADV_DONTNEED) instead of DecommitRegion so slab VA
+    // remains committed RW and unlocked ResolveOwnerShard readers can never fault on hdr->magic.
+    if (arena.DiscardPages(pending.base, pending.size).ok()) {
         std::lock_guard<std::mutex> lock(shard.mu);
-        if (shard.decommitted_slabs.size() < kMaxDecommittedSlabs) {
-            shard.decommitted_slabs.push_back(LargeSpanEntry{pending.base, pending.size});
-        }
+        shard.decommitted_slabs.push_back(LargeSpanEntry{pending.base, pending.size});
     }
 }
 

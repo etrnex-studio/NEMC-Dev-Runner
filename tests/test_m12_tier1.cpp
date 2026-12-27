@@ -2,6 +2,7 @@
 // Tests M12 Tier-1: Win32 Hybrid 3-tier QoS, Dynarmic cntfrq_el0=1GHz / RSB32 / pool=32,
 // flat FastThunkSlot dispatch, and RenderThread TLS+0x180 GlShadowState binding lifecycle.
 #include "test_harness.hpp"
+#include "test_m12_tier1_crash_sync_cases.hpp"
 #include "test_m12_tier1_inline_cases.hpp"
 #include "nemc/common/host_thread_qos.hpp"
 #include "nemc/jit/cpu_backend.hpp"
@@ -403,4 +404,8 @@ void RunM12Tier1Tests() {
     nemc::test_m12_inline::TestInlineStrdupAndTlsRecycling();
     nemc::test_m12_inline::TestInlineSemFastPathAndGilPingPong();
     nemc::test_m12_inline::TestGlFlushUniformRingCacheAndArrayUniforms();
+    nemc::test_m12_crash_sync::TestOsDiscardWritableRangeConcurrentReaders();
+    nemc::test_m12_crash_sync::TestGuestRwlockFastPathAndWriterPreference();
+    nemc::test_m12_crash_sync::TestFairSemPostGilConvoyHandoff();
+    nemc::test_m12_crash_sync::TestPerStreamStdioConcurrencyAndTargetedEnoent();
 }

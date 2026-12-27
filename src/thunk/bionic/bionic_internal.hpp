@@ -8,6 +8,7 @@
 #include "nemc/thunk/thunk_table.hpp"
 #include "thunk/bionic/mem/bionic_heap_types.hpp"
 #include "thunk/bionic/sync/bionic_mutex_fast.hpp"
+#include "thunk/bionic/sync/bionic_rwlock_fast.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,6 +29,8 @@ struct SemaphoreState {
     std::mutex mu;
     std::condition_variable cv;
     std::uint32_t count = 0;
+    std::uint32_t sleeping_waiters = 0;
+    std::uint32_t handoff_tickets = 0;
 };
 
 struct CondState {
@@ -36,13 +39,7 @@ struct CondState {
     std::uint64_t seq = 0;
 };
 
-struct RwlockState {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::uint32_t readers = 0;
-    bool writer = false;
-    std::uint64_t writer_tid = 0;
-};
+using RwlockState = GuestRwlock;
 
 struct OnceState {
     std::mutex mu;

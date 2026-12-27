@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #ifdef _WIN32
@@ -115,13 +116,11 @@ inline void OsReleaseArena(GuestAddr base, std::uint64_t reserve_bytes) noexcept
 
 [[nodiscard]] inline Result<void> OsDiscardWritableRange(GuestAddr start, std::uint64_t len) {
 #ifdef _WIN32
-    // Decommit + recommit drops physical WorkingSet pages and guarantees zero-fill on next touch.
-    if (::VirtualFree(reinterpret_cast<void*>(start), static_cast<SIZE_T>(len), MEM_DECOMMIT)) {
-        if (!::VirtualAlloc(reinterpret_cast<void*>(start), static_cast<SIZE_T>(len),
-                            MEM_COMMIT, PAGE_READWRITE)) {
-            return Result<void>::Err("VirtualAlloc(MEM_COMMIT) failed after DiscardPages");
-        }
-    }
+    // Keep live RW mappings permanently committed so concurrent readers can never fault on a
+    // transient PAGE_NOACCESS hole: zero-fill for MADV_DONTNEED semantics, then MEM_RESET.
+    std::memset(reinterpret_cast<void*>(start), 0, static_cast<std::size_t>(len));
+    (void)::VirtualAlloc(reinterpret_cast<void*>(start), static_cast<SIZE_T>(len),
+                         MEM_RESET, PAGE_READWRITE);
 #else
     (void)::madvise(reinterpret_cast<void*>(start), static_cast<std::size_t>(len), MADV_DONTNEED);
 #endif
