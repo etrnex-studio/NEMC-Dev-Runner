@@ -2,6 +2,7 @@
 // Registers JNINativeInterface field accessors and typed method call dispatch for FakeJvm.
 // Supplies realistic Android Configuration, DisplayMetrics, Locale, File, and AssetManager mocks.
 #include "jni/jvm/fake_jvm_internal.hpp"
+#include "jni/platform/jni_fmod.hpp"
 #include "jni/storage/shared_prefs_store.hpp"
 #include "nemc/common/log.hpp"
 
@@ -204,6 +205,11 @@ void FakeJvm::Impl::PopulateEnvFieldAndCallSlots(std::uint8_t* vtable) {
                 }
             }
 
+            std::uint64_t fmod_obj = 0;
+            if (TryHandleFmodObjectCallLocked(m, st, style, first_reg, fmod_obj)) {
+                st.x[0] = fmod_obj;
+                return;
+            }
             const std::size_t rp_pos = m.sig.find(')');
             if (rp_pos != std::string::npos && rp_pos + 1 < m.sig.size() && m.sig[rp_pos + 1] == '[') {
                 const bool is_byte = (rp_pos + 2 < m.sig.size() && m.sig[rp_pos + 2] == 'B');
@@ -283,6 +289,7 @@ void FakeJvm::Impl::PopulateEnvFieldAndCallSlots(std::uint8_t* vtable) {
             PendingCocosFontTask font_task{};
             PendingLobbyAction lobby_action{};
             PendingHttpAction http_action{};
+            PendingFmodAudioAction fmod_audio_action{};
             {
                 std::lock_guard<std::mutex> lock(mu);
                 ++stats.method_invocations;
@@ -319,7 +326,9 @@ void FakeJvm::Impl::PopulateEnvFieldAndCallSlots(std::uint8_t* vtable) {
                         return;
                     }
                     if (TryHandleInputEventGetterLocked(st.x[1], nm, st, style, first_reg)) return;
-                    if (TryHandleHttpClientPrimCallLocked(st.x[1], it->second, st, style, first_reg, http_action)) {
+                    if (TryHandleFmodPrimCallLocked(st.x[1], it->second, st, style, first_reg, fmod_audio_action)) {
+                        // Execute blocking audio output write/close outside mu below if pending.
+                    } else if (TryHandleHttpClientPrimCallLocked(st.x[1], it->second, st, style, first_reg, http_action)) {
                         // Execute blocking HTTP/stream callback outside mu below if pending.
                     } else if (TryHandleLobbyPrimCallLocked(it->second, st, style, first_reg, lobby_action)) {
                         // Execute blocking lobby HTTP action outside mu below if pending.
@@ -332,6 +341,9 @@ void FakeJvm::Impl::PopulateEnvFieldAndCallSlots(std::uint8_t* vtable) {
                 }
             }
 
+            if (fmod_audio_action.kind != PendingFmodAudioAction::Kind::None) {
+                ExecutePendingFmodAudioAction(fmod_audio_action, st);
+            }
             if (http_action.kind != PendingHttpAction::Kind::None) {
                 ExecutePendingHttpAction(http_action);
             }

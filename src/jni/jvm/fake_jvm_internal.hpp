@@ -169,6 +169,18 @@ struct PendingHttpAction {
     std::vector<std::uint8_t> response_body;
 };
 
+struct PendingFmodAudioAction {
+    enum class Kind : std::uint8_t { None = 0, Open = 1, WriteI16 = 2, Close = 3 };
+    Kind kind = Kind::None;
+    std::uint64_t receiver_id = 0;
+    std::uint64_t stream_id = 0;
+    std::uint64_t prev_stream_id = 0;
+    std::int32_t sample_rate = 48000;
+    std::int32_t channels = 2;
+    std::uint32_t frame_count = 0;
+    std::vector<std::int16_t> samples;
+};
+
 struct GuestBufRef {
     std::size_t alloc_size = 0;
     std::uint32_t ref_count = 0;
@@ -243,6 +255,12 @@ struct FakeJvm::Impl {
                                                             const std::string& ret_cls, std::uint64_t& out_obj);
     [[nodiscard]] bool TryHandleAppPlatformPrimCallLocked(std::uint64_t receiver_id, const JniMemberRecord& m,
                                                           thunk::GuestCpuState& st, JniCallStyle style, std::size_t first_reg);
+    [[nodiscard]] bool TryHandleFmodObjectCallLocked(const JniMemberRecord& m, const thunk::GuestCpuState& st,
+                                                     JniCallStyle style, std::size_t first_reg, std::uint64_t& out_obj);
+    [[nodiscard]] bool TryHandleFmodPrimCallLocked(std::uint64_t receiver_id, const JniMemberRecord& m,
+                                                   thunk::GuestCpuState& st, JniCallStyle style,
+                                                   std::size_t first_reg, PendingFmodAudioAction& out_audio);
+    void ExecutePendingFmodAudioAction(const PendingFmodAudioAction& act, thunk::GuestCpuState& st);
     [[nodiscard]] bool TryHandleBedrockTextboxPrimCallLocked(const JniMemberRecord& m, thunk::GuestCpuState& st,
                                                              JniCallStyle style, std::size_t first_reg);
     void SetHostClipboardLocked(std::string_view utf8);

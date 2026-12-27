@@ -35,7 +35,7 @@ bool ReadBinaryFile(const std::filesystem::path& p, std::vector<std::uint8_t>& o
 bool IsSystemThunkLibrary(std::string_view name) noexcept {
     static constexpr std::string_view kSysLibs[] = {
         "libc.so", "libm.so", "libdl.so", "liblog.so", "libz.so",
-        "libandroid.so", "libEGL.so", "libGLESv2.so", "libGLESv3.so", "libOpenSLES.so",
+        "libandroid.so", "libaaudio.so", "libEGL.so", "libGLESv2.so", "libGLESv3.so", "libOpenSLES.so",
     };
     for (auto s : kSysLibs) {
         if (name == s) return true;

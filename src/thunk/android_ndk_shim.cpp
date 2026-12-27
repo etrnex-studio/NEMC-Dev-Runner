@@ -4,6 +4,7 @@
 #include "nemc/common/log.hpp"
 #include "nemc/thunk/bionic_shim.hpp"
 #include "thunk/android/asset_manager_shim.hpp"
+#include "thunk/android/audio/aaudio_shim.hpp"
 #include "thunk/android/looper_shim.hpp"
 #include "thunk/arm64_inline/inline_gl.hpp"
 #include "thunk/graphics/thunks/egl_gles_thunk.hpp"
@@ -39,8 +40,34 @@ AssetManagerStats GetAssetManagerStats(const ThunkTable& thunks) noexcept {
     return android::QueryAssetManagerStats(thunks);
 }
 
+AudioStats GetAudioStats(const ThunkTable& thunks) noexcept {
+    return android::audio::QueryAudioStats(thunks);
+}
+
+void StopAllAndroidAudio(const ThunkTable& thunks) noexcept {
+    android::audio::StopAllAAudioStreamsForTable(thunks);
+}
+
+std::uint64_t OpenHostAudioOutput(ThunkTable& thunks,
+                                  std::int32_t sample_rate,
+                                  std::int32_t channel_count) {
+    return android::audio::OpenHostPcmStream(thunks, sample_rate, channel_count);
+}
+
+void WriteHostAudioOutputI16(ThunkTable& thunks,
+                             std::uint64_t stream_id,
+                             const std::int16_t* samples,
+                             std::uint32_t frame_count) {
+    android::audio::WriteHostPcmStreamI16(thunks, stream_id, samples, frame_count);
+}
+
+void CloseHostAudioOutput(ThunkTable& thunks, std::uint64_t stream_id) noexcept {
+    android::audio::CloseHostPcmStream(thunks, stream_id);
+}
+
 void WakeAllAndroidLoopers(const ThunkTable& thunks) noexcept {
     android::WakeAllLoopersForTable(thunks);
+    android::audio::StopAllAAudioStreamsForTable(thunks);
 }
 
 void SetAndroidWindowSize(ThunkTable& thunks, std::uint32_t width, std::uint32_t height) noexcept {
@@ -154,7 +181,10 @@ void RegisterAndroidAndGraphicsShims(ThunkTable& thunks, const AndroidShimConfig
         }, false, 4);
     }
 
-    // 6. Modular stateful EGL 1.5 + GLESv2/ES 3.0 Host Thunk bridge + PIC ARM64 shadow fast-paths.
+    // 6. Real libaaudio.so NDK audio shims (WASAPI shared event-driven or silent null-sink).
+    android::audio::RegisterAAudioShims(thunks, cfg);
+
+    // 7. Modular stateful EGL 1.5 + GLESv2/ES 3.0 Host Thunk bridge + PIC ARM64 shadow fast-paths.
     graphics::RegisterGraphicsShims(thunks, cfg);
     arm64_inline::RegisterInlineGl(thunks);
 }

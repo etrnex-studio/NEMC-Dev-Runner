@@ -42,3 +42,4 @@ void RunNetBionicTests();
 void RunUxInputCliTests();
 void RunServerJitTests();
 void RunModMountTests();
+void RunAudioAAudioTests();

@@ -47,6 +47,7 @@ add_library(nemc_runtime STATIC
     src/thunk/bionic/sys/bionic_math_zlib.cpp
     src/thunk/android_ndk_shim.cpp
     src/thunk/android/asset_manager_shim.cpp
+    src/thunk/android/audio/aaudio_shim.cpp
     src/thunk/graphics/headless/headless_graphics_backend.cpp
     src/thunk/graphics/font/win32_dwrite_font_rasterizer.cpp
     src/thunk/graphics/font/win32_font_rasterizer.cpp
@@ -96,7 +97,7 @@ else()
     target_compile_options(nemc_runtime PUBLIC -Wall -Wextra -Wpedantic)
 endif()
 if(WIN32)
-    target_link_libraries(nemc_runtime PRIVATE bcrypt ws2_32 winmm)
+    target_link_libraries(nemc_runtime PRIVATE bcrypt ws2_32 winmm ole32)
 endif()
 
 # ---------- Optional Permissive Backends (0BSD / BSL-1.0 / zlib) ----------

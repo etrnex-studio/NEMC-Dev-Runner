@@ -23,6 +23,18 @@ struct AssetManagerStats {
     std::uint64_t open_dir_calls = 0;
 };
 
+struct AudioStats {
+    std::uint64_t streams_opened = 0;
+    std::uint64_t streams_started = 0;
+    std::uint64_t callbacks_invoked = 0;
+    std::uint64_t non_zero_callbacks = 0;
+    std::uint64_t frames_rendered = 0;
+    std::uint64_t wasapi_streams_started = 0;
+    std::uint64_t xruns = 0;
+    bool silent_sink = true;
+    float peak_amplitude = 0.0f;
+};
+
 struct AndroidShimConfig {
     RuntimePaths paths;
     std::filesystem::path extracted_assets_dir;
@@ -31,17 +43,34 @@ struct AndroidShimConfig {
     IGraphicsBackend* graphics_backend = nullptr;
     std::uint32_t window_width = 1280;
     std::uint32_t window_height = 720;
+    bool audio_silent_sink = true;
 };
 
-// Registers libandroid.so NDK shims (AAssetManager, ANativeWindow, ALooper, ASensor) and
-// modular stateful libEGL.so + libGLESv2.so Host Thunk stubs.
+// Registers libandroid.so NDK shims (AAssetManager, ANativeWindow, ALooper, ASensor),
+// libaaudio.so audio shims (WASAPI / null-sink), and modular stateful EGL/GLESv2 Host Thunks.
 void RegisterAndroidAndGraphicsShims(ThunkTable& thunks, const AndroidShimConfig& cfg);
 
 // Returns live AAssetManager telemetry counters for the given ThunkTable.
 [[nodiscard]] AssetManagerStats GetAssetManagerStats(const ThunkTable& thunks) noexcept;
 
-// Wakes all blocking ALooper_pollOnce waiters associated with this ThunkTable (for clean shutdown).
+// Returns live libaaudio.so / WASAPI audio telemetry counters for the given ThunkTable.
+[[nodiscard]] AudioStats GetAudioStats(const ThunkTable& thunks) noexcept;
+
+// Wakes all blocking ALooper_pollOnce waiters and signals active AAudio streams to stop.
 void WakeAllAndroidLoopers(const ThunkTable& thunks) noexcept;
+
+// Signals all active AAudio/WASAPI audio streams associated with this ThunkTable to stop cleanly.
+void StopAllAndroidAudio(const ThunkTable& thunks) noexcept;
+
+// Opens/writes/closes push-mode PCM_I16 audio streams (for org/fmod/AudioDevice AudioTrack output).
+[[nodiscard]] std::uint64_t OpenHostAudioOutput(ThunkTable& thunks,
+                                                std::int32_t sample_rate,
+                                                std::int32_t channel_count);
+void WriteHostAudioOutputI16(ThunkTable& thunks,
+                             std::uint64_t stream_id,
+                             const std::int16_t* samples,
+                             std::uint32_t frame_count);
+void CloseHostAudioOutput(ThunkTable& thunks, std::uint64_t stream_id) noexcept;
 
 // Dynamically updates ANativeWindow_getWidth/getHeight (and bound graphics backend) on window resize.
 void SetAndroidWindowSize(ThunkTable& thunks, std::uint32_t width, std::uint32_t height) noexcept;

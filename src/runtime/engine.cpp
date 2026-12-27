@@ -43,10 +43,16 @@ void RuntimeEngine::ResetState() noexcept {
     if (asset_store_) asset_store_->StopBackgroundPrewarm();
     if (cpu_) cpu_->RequestStopAllThreads();
     if (thunks_) {
+        thunk::StopAllAndroidAudio(*thunks_);
         thunk::WakeAllAndroidLoopers(*thunks_);
         thunk::WakeAllBionicSync(*thunks_);
     }
     if (cpu_) cpu_->JoinAllThreads();
+    if (thunks_) {
+        thunk::StopAllAndroidAudio(*thunks_);
+        thunks_->SetCallbackInvoker(nullptr);
+        thunks_->SetThreadSpawner(nullptr);
+    }
     cpu_.reset();
     linker_.reset();
     if (jvm_) jvm_->SetLauncherBridge(nullptr);
@@ -156,6 +162,7 @@ Result<DryLoadSummary> RuntimeEngine::PrepareAndLoad(const EngineOptions& opts) 
         .user_data_dir = runtime_paths_.userdata_root,
         .asset_provider = asset_store_->is_open() ? asset_store_.get() : nullptr,
         .graphics_backend = graphics_.get(), .window_width = win_w, .window_height = win_h,
+        .audio_silent_sink = opts.silent_audio || !opts.windowed,
     });
     if (!mod_mounts.value().mounts.empty()) thunk::SetBionicVirtualMounts(*thunks_, std::move(mod_mounts.value().mounts));
 

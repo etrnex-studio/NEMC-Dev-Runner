@@ -137,6 +137,9 @@ NEMC-Dev-Runner/
 │  │  │     │                     bionic_syscall.hpp（统一防溢出可中断休眠）、bionic_time.hpp、bionic_zlib_codec.hpp、bionic_zlib_stream.hpp
 │  │  │     └─ zlib/              zlib_huff.hpp
 │  │  ├─ android/                 asset_manager_shim.cpp、asset_manager_shim.hpp、asset_manager_state.hpp、looper_shim.hpp
+│  │  │  └─ audio/                aaudio_types.hpp、wasapi_sink.hpp（零依赖 Win32 WASAPI 共享事件驱动输出与静默回退）、
+│  │  │                           host_pcm_output.hpp（推流 PCM_I16 环形缓冲）、aaudio_registry.hpp（独立 Guest 音频线程泵）、
+│  │  │                           aaudio_shim.hpp、aaudio_shim.cpp（libaaudio.so 桩与 AudioDevice 宿主输出）
 │  │  └─ graphics/                frame_interval_tracker.hpp（加载与大厅 FPS 限频）及子域：
 │  │     ├─ astc/                 astc_bise.hpp、astc_cache.hpp、astc_cem.hpp、astc_decoder.hpp
 │  │     ├─ cache/                shader_binary_cache.hpp、win32_shader_cache_bridge.hpp
@@ -162,6 +165,7 @@ NEMC-Dev-Runner/
 │  │  │                           jni_env_arrays_strings.cpp（UTF-8↔UTF-16 JNI 字符串）、jni_input_events.cpp、jni_security.cpp、jni_rsa_verify.hpp
 │  │  ├─ storage/                 shared_prefs_store.hpp、shared_prefs_store.cpp、shared_prefs_jni.cpp（原子 JSON SharedPreferences 与 SecureStorageKey）
 │  │  ├─ platform/                jni_app_platform.cpp（纯 POSIX AppPlatform、lockCursor/unlockCursor、top_screen 追踪与 tick 队列）、
+│  │  │                           jni_fmod.hpp（org/fmod/FMOD 与 org/fmod/AudioDevice JNI 桥接）、
 │  │  │                           jni_textbox_clipboard.hpp、jni_textbox_clipboard.cpp（Bedrock 文本框状态与 Win32 Unicode 剪贴板辅助）
 │  │  ├─ cocos/                   jni_cocos_bridge.cpp、jni_cocos_media_stub.hpp（CCLive/CocosWebView 温和桩与主线程回调）
 │  │  ├─ lobby/                   jni_lobby_bridge.cpp、jni_http_client.cpp、unisdk_props_helper.hpp
