@@ -102,6 +102,7 @@ inline void WriteFallbackRunCrashReport(const std::filesystem::path& cache_root,
 inline void FinalizeRunTelemetry(
     RunSummary& summary, thunk::IGraphicsBackend* graphics, jit::ICpuBackend* cpu,
     thunk::ThunkTable* thunks, byob::ApkAssetStore* asset_store, jni::FakeJvm* jvm,
+    LobbyMockBridge* lobby_bridge,
     std::uint64_t js_cb_handle, std::uint64_t boot_ticks_before_run,
     std::uint64_t boot_thunks_before_run, std::chrono::steady_clock::time_point run_wall_start,
     const std::filesystem::path& cache_root, std::filesystem::file_time_type run_fs_start) {
@@ -119,6 +120,7 @@ inline void FinalizeRunTelemetry(
             std::chrono::steady_clock::now() - run_wall_start);
         summary.run_elapsed_ms = static_cast<std::uint64_t>(std::max<std::int64_t>(1, elapsed.count()));
     }
+    if (lobby_bridge) lobby_bridge->RequestShutdown();
     if (cpu) {
         const std::string werr = cpu->LastWorkerError();
         if (!werr.empty() && summary.run_stop_reason.empty()) summary.run_stop_reason = werr;

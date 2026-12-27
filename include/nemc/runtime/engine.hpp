@@ -255,6 +255,7 @@ public:
     [[nodiscard]] Result<DryLoadSummary> PrepareAndLoad(const EngineOptions& opts);
     [[nodiscard]] Result<BootProbeSummary> BootProbe(const EngineOptions& opts);
     [[nodiscard]] Result<RunSummary> Run(const EngineOptions& opts);
+    void CleanupEphemeralProfileOnly() noexcept;
 
 private:
     void ResetState() noexcept;

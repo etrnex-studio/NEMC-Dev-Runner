@@ -179,6 +179,10 @@ struct Win32SurfaceWindow {
             ::SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
             return TRUE;
         }
+        if (!self && msg == WM_CLOSE) {
+            ::DestroyWindow(h);
+            return 0;
+        }
         if (self) {
             if (msg == WM_SYSCOMMAND && (wp & 0xFFF0U) == SC_KEYMENU) {
                 if (lp == static_cast<LPARAM>(VK_SPACE)) {
@@ -199,8 +203,22 @@ struct Win32SurfaceWindow {
             }
             if (msg == WM_CHAR && handled) return 0;
             if (msg == WM_ERASEBKGND) return 1;
-            if (msg == WM_CLOSE) { self->pointer_capture.ForceReleaseOnUiThread(); self->open.store(false); ::DestroyWindow(h); return 0; }
-            if (msg == WM_DESTROY) { self->pointer_capture.ForceReleaseOnUiThread(); self->open.store(false); return 0; }
+            if (msg == WM_CLOSE) {
+                self->pointer_capture.ForceReleaseOnUiThread();
+                self->open.store(false, std::memory_order_release);
+                // Hide immediately for responsive UX, but keep HWND/HDC valid until GPU threads stop.
+                (void)::ShowWindow(h, SW_HIDE);
+                return 0;
+            }
+            if (msg == WM_DESTROY) {
+                self->pointer_capture.ForceReleaseOnUiThread();
+                self->open.store(false, std::memory_order_release);
+                if (self->hwnd == h) {
+                    self->hwnd = nullptr;
+                    self->hdc = nullptr;
+                }
+                return 0;
+            }
             if (msg == WM_SIZE) {
                 const std::uint32_t w = LOWORD(lp), hgt = HIWORD(lp);
                 if (w > 0 && hgt > 0) {
@@ -301,14 +319,26 @@ struct Win32SurfaceWindow {
 
     void Destroy() noexcept {
         if (hwnd && !IsUiThread()) {
+            const HWND h = hwnd;
             pointer_capture.SetDesiredCapture(false);
             open.store(false, std::memory_order_release);
-            (void)::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            // Detach GWLP_USERDATA before posting WM_CLOSE so WndProc destroys h without touching self.
+            ::SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            hwnd = nullptr;
+            hdc = nullptr;
+            ui_thread_id = 0;
+            (void)::ShowWindowAsync(h, SW_HIDE);
+            (void)::PostMessageW(h, WM_CLOSE, 0, 0);
             return;
         }
         pointer_capture.ForceReleaseOnUiThread();
-        if (hdc && hwnd) { ::ReleaseDC(hwnd, hdc); hdc = nullptr; }
-        if (hwnd) { ::DestroyWindow(hwnd); hwnd = nullptr; }
+        if (hdc && hwnd) ::ReleaseDC(hwnd, hdc);
+        hdc = nullptr;
+        if (hwnd) {
+            const HWND h = hwnd;
+            hwnd = nullptr;
+            ::DestroyWindow(h);
+        }
         ui_thread_id = 0;
         open.store(false, std::memory_order_release);
     }

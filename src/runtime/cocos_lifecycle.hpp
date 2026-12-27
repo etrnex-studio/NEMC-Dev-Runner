@@ -261,17 +261,17 @@ inline void TeardownSingleRnglSlot(const jni::MainActivityBootPlan& plan,
                                    GuestAddr env,
                                    std::int32_t slot,
                                    bool active) {
-    if (slot < 0) return;
+    if (slot < 0 || cpu.IsStopRequested()) return;
     const auto slot_u = static_cast<std::uint64_t>(static_cast<std::uint32_t>(slot));
-    if (active && plan.on_rngl_surface_enable != 0) {
+    if (active && plan.on_rngl_surface_enable != 0 && !cpu.IsStopRequested()) {
         (void)cpu.CallGuestFunction(plan.on_rngl_surface_enable, stack_top, tls,
                                     env, session.activity_obj, slot_u, 0ULL);
     }
-    if (active && plan.on_rngl_surface_destroyed != 0) {
+    if (active && plan.on_rngl_surface_destroyed != 0 && !cpu.IsStopRequested()) {
         (void)cpu.CallGuestFunction(plan.on_rngl_surface_destroyed, stack_top, tls,
                                     env, session.activity_obj, slot_u);
     }
-    if (plan.on_rngl_surface_release != 0) {
+    if (plan.on_rngl_surface_release != 0 && !cpu.IsStopRequested()) {
         (void)cpu.CallGuestFunction(plan.on_rngl_surface_release, stack_top, tls,
                                     env, session.activity_obj, slot_u);
     }
@@ -285,10 +285,13 @@ inline void TeardownCocosRnglSurface(const jni::MainActivityBootPlan& plan,
                                      GuestAddr env,
                                      CocosLifecycleState& state) {
     for (auto it = state.secondary_slots.rbegin(); it != state.secondary_slots.rend(); ++it) {
+        if (cpu.IsStopRequested()) break;
         TeardownSingleRnglSlot(plan, session, cpu, stack_top, tls, env, it->slot, it->active);
     }
     state.secondary_slots.clear();
-    TeardownSingleRnglSlot(plan, session, cpu, stack_top, tls, env, state.surface_slot, state.surface_active);
+    if (!cpu.IsStopRequested()) {
+        TeardownSingleRnglSlot(plan, session, cpu, stack_top, tls, env, state.surface_slot, state.surface_active);
+    }
     state.surface_active = false;
     state.surface_slot = -1;
 }
@@ -301,19 +304,19 @@ inline void TeardownGameActivityLifecycle(const jni::MainActivityBootPlan& plan,
                                           GuestAddr env,
                                           CocosLifecycleState& cocos_state) {
     TeardownCocosRnglSurface(plan, session, cpu, stack_top, tls, env, cocos_state);
-    if (session.on_window_focus_native != 0) {
+    if (session.on_window_focus_native != 0 && !cpu.IsStopRequested()) {
         (void)cpu.CallGuestFunction(session.on_window_focus_native, stack_top, tls,
                                     env, session.activity_obj, session.native_handle, 0ULL);
     }
-    if (session.on_pause_native != 0) {
+    if (session.on_pause_native != 0 && !cpu.IsStopRequested()) {
         (void)cpu.CallGuestFunction(session.on_pause_native, stack_top, tls,
                                     env, session.activity_obj, session.native_handle);
     }
-    if (session.on_surface_destroyed_native != 0) {
+    if (session.on_surface_destroyed_native != 0 && !cpu.IsStopRequested()) {
         (void)cpu.CallGuestFunction(session.on_surface_destroyed_native, stack_top, tls,
                                     env, session.activity_obj, session.native_handle);
     }
-    if (session.on_stop_native != 0) {
+    if (session.on_stop_native != 0 && !cpu.IsStopRequested()) {
         (void)cpu.CallGuestFunction(session.on_stop_native, stack_top, tls,
                                     env, session.activity_obj, session.native_handle);
     }

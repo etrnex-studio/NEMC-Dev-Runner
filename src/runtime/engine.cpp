@@ -30,7 +30,16 @@ RuntimeEngine::~RuntimeEngine() {
     ResetState();
 }
 
+void RuntimeEngine::CleanupEphemeralProfileOnly() noexcept {
+    if (!ephemeral_profile_dir_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(ToExtendedHostPath(ephemeral_profile_dir_), ec);
+        ephemeral_profile_dir_.clear();
+    }
+}
+
 void RuntimeEngine::ResetState() noexcept {
+    if (lobby_bridge_) lobby_bridge_->RequestShutdown();
     if (asset_store_) asset_store_->StopBackgroundPrewarm();
     if (cpu_) cpu_->RequestStopAllThreads();
     if (thunks_) {
@@ -53,11 +62,7 @@ void RuntimeEngine::ResetState() noexcept {
     active_world_config_ = WorldCreationConfig{};
     gl_shadow_va_ = 0;
     arena_.Shutdown();
-    if (!ephemeral_profile_dir_.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(ToExtendedHostPath(ephemeral_profile_dir_), ec);
-        ephemeral_profile_dir_.clear();
-    }
+    CleanupEphemeralProfileOnly();
 }
 
 Result<DryLoadSummary> RuntimeEngine::PrepareAndLoad(const EngineOptions& opts) {

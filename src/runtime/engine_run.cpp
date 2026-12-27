@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -116,6 +118,7 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
     const auto finalize_telemetry = [&]() {
         detail::FinalizeRunTelemetry(
             summary, graphics_.get(), cpu_.get(), thunks_.get(), asset_store_.get(), jvm_.get(),
+            lobby_bridge_.get(),
             js_cb_handle, boot_ticks_before_run, boot_thunks_before_run, run_wall_start,
             runtime_paths_.cache_root, run_fs_start);
     };
@@ -355,6 +358,38 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
     }
 
     if (ok && !cpu_->IsStopRequested()) {
+        // Bound graceful Activity teardown so a guest wait inside onPause/onSurfaceDestroyed/onStop
+        // can never hang the process after the user closes the desktop window.
+        std::mutex td_mu;
+        std::condition_variable td_cv;
+        bool td_done = false;
+        struct TeardownGuardScope {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& done;
+            std::thread worker;
+            ~TeardownGuardScope() {
+                {
+                    std::lock_guard lk(mu);
+                    done = true;
+                }
+                cv.notify_all();
+                if (worker.joinable()) worker.join();
+            }
+        } td_scope{td_mu, td_cv, td_done, std::thread([&]() {
+            try {
+                std::unique_lock lk(td_mu);
+                if (!td_cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return td_done; })) {
+                    log::Warn("Run", "Graceful Activity teardown exceeded 2000 ms; forcing guest stop");
+                    if (lobby_bridge_) lobby_bridge_->RequestShutdown();
+                    if (cpu_) cpu_->RequestStopAllThreads();
+                    if (thunks_) {
+                        thunk::WakeAllAndroidLoopers(*thunks_);
+                        thunk::WakeAllBionicSync(*thunks_);
+                    }
+                }
+            } catch (...) {}
+        })};
         detail::TeardownGameActivityLifecycle(plan, session, *cpu_, stack_top, tls, env, cocos_state);
     }
 

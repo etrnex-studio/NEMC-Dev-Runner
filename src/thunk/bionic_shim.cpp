@@ -260,6 +260,8 @@ void WakeAllBionicSync(ThunkTable& thunks) {
     hub->RequestShutdown();
     auto ep = bionic::detail::GetOrCreateEpollHub(thunks);
     ep->RequestShutdown();
+    auto socks = bionic::detail::GetOrCreateSocketTable(thunks);
+    socks->RequestShutdown();
 }
 
 void FlushBionicThreadHeapCache(ThunkTable& thunks, GuestAddr tpidr_el0) noexcept {

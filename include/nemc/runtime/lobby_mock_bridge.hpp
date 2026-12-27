@@ -19,6 +19,8 @@
 
 namespace nemc::runtime {
 
+namespace detail { struct HttpCancelState; }
+
 // Enforces Fail-Closed validation on MockProxyConfig before opening any local socket.
 [[nodiscard]] Result<MockProxyConfig> GuardMockEndpoint(const MockProxyConfig& cfg);
 
@@ -45,6 +47,10 @@ public:
                     DeviceProfile profile,
                     jni::FakeJvm* jvm = nullptr,
                     std::uint32_t timeout_ms = 15000);
+    ~LobbyMockBridge() override;
+
+    // Immediately aborts any in-flight HTTP requests and rejects new ones during shutdown.
+    void RequestShutdown() noexcept;
 
     [[nodiscard]] static std::unique_ptr<LobbyMockBridge> CreateDirect(
         DeviceProfile profile,
@@ -69,6 +75,7 @@ private:
     std::uint32_t timeout_ms_ = 15000;
     mutable std::mutex mu_;
     jni::LobbySdkSession last_session_{};
+    std::shared_ptr<detail::HttpCancelState> cancel_;
 };
 
 } // namespace nemc::runtime

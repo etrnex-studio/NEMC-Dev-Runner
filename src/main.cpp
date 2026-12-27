@@ -11,6 +11,7 @@
 #include "nemc/runtime/engine.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -116,10 +117,21 @@ int CmdRun(const nemc::runtime::EngineOptions& opts) {
     auto res = engine.Run(opts);
     if (!res) { nemc::log::Error("CLI", res.error()); return 1; }
     PrintRunSummary(res.value());
-    if (!res.value().run_stop_reason.empty() && !res.value().interactive_closed_by_user) {
-        return 1;
+    const int exit_code = (!res.value().run_stop_reason.empty() && !res.value().interactive_closed_by_user) ? 1 : 0;
+    if (res.value().thread_stats.threads_detached_on_shutdown > 0) {
+        // Avoid tearing down FastmemArena / Bionic sync tables underneath detached guest threads
+        // or hanging on Windows DLL/WGL loader locks during process exit.
+        std::cout.flush();
+        std::cerr.flush();
+        std::fflush(nullptr);
+        engine.CleanupEphemeralProfileOnly();
+#ifdef _WIN32
+        ::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(exit_code));
+#else
+        std::_Exit(exit_code);
+#endif
     }
-    return 0;
+    return exit_code;
 }
 
 } // namespace

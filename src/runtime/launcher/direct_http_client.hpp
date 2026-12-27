@@ -36,7 +36,11 @@ struct ScopedWinHttpHandle {
 };
 
 inline Result<jni::HttpResponseData> ExecuteDirectOsHttpRequest(const jni::HttpRequestSpec& spec,
-                                                                std::uint32_t timeout_ms = 15000) {
+                                                                std::uint32_t timeout_ms = 15000,
+                                                                std::shared_ptr<HttpCancelState> cancel = {}) {
+    if (cancel && cancel->IsCancelled()) {
+        return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
+    }
     if (spec.url.empty()) return Result<jni::HttpResponseData>::Err("Direct HTTP URL is empty");
     const std::wstring wurl = Utf8ToWide(spec.url);
     URL_COMPONENTS uc{};
@@ -74,11 +78,41 @@ inline Result<jni::HttpResponseData> ExecuteDirectOsHttpRequest(const jni::HttpR
 
     const std::wstring method = Utf8ToWide(spec.method.empty() ? "GET" : spec.method);
     const DWORD flags = is_https ? WINHTTP_FLAG_SECURE : 0U;
-    ScopedWinHttpHandle req(::WinHttpOpenRequest(
+    HINTERNET raw_req = ::WinHttpOpenRequest(
         conn.h, method.c_str(), path.c_str(), nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
-    if (!req) {
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!raw_req) {
         return Result<jni::HttpResponseData>::Err("WinHttpOpenRequest failed: " + std::to_string(::GetLastError()));
+    }
+    // Synchronize WinHttpCloseHandle with parent conn/session teardown so cancel never races parent close.
+    struct WinHttpReqHolder {
+        std::mutex close_mu;
+        HINTERNET handle = nullptr;
+        explicit WinHttpReqHolder(HINTERNET h) noexcept : handle(h) {}
+        void CloseOnce() noexcept {
+            std::lock_guard lk(close_mu);
+            if (handle) {
+                HINTERNET h = handle;
+                handle = nullptr;
+                ::WinHttpCloseHandle(h);
+            }
+        }
+    };
+    auto req_holder = std::make_shared<WinHttpReqHolder>(raw_req);
+    const std::uint64_t abort_id = cancel
+        ? cancel->RegisterAborter([req_holder]() noexcept { req_holder->CloseOnce(); })
+        : 0ULL;
+    struct ReqCleanup {
+        std::shared_ptr<HttpCancelState> c;
+        std::uint64_t id = 0;
+        std::shared_ptr<WinHttpReqHolder> holder;
+        ~ReqCleanup() {
+            if (c && id != 0) c->UnregisterAborter(id);
+            if (holder) holder->CloseOnce();
+        }
+    } req_cleanup{cancel, abort_id, req_holder};
+    if (cancel && cancel->IsCancelled()) {
+        return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
     }
 
     bool has_ct = false;
@@ -94,15 +128,25 @@ inline Result<jni::HttpResponseData> ExecuteDirectOsHttpRequest(const jni::HttpR
     }
     if (!hdrs.empty()) {
         const std::wstring whdrs = Utf8ToWide(hdrs);
+        if (cancel && cancel->IsCancelled()) {
+            return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
+        }
         (void)::WinHttpAddRequestHeaders(
-            req.h, whdrs.c_str(), static_cast<DWORD>(whdrs.size()), WINHTTP_ADDREQ_FLAG_ADD);
+            raw_req, whdrs.c_str(), static_cast<DWORD>(whdrs.size()), WINHTTP_ADDREQ_FLAG_ADD);
     }
 
     void* body_ptr = spec.body.empty() ? WINHTTP_NO_REQUEST_DATA
                                        : const_cast<std::uint8_t*>(spec.body.data());
     const DWORD body_len = static_cast<DWORD>(spec.body.size());
-    if (!::WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, body_ptr, body_len, body_len, 0) ||
-        !::WinHttpReceiveResponse(req.h, nullptr)) {
+    if (cancel && cancel->IsCancelled()) {
+        return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
+    }
+    if (!::WinHttpSendRequest(raw_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, body_ptr, body_len, body_len, 0) ||
+        (cancel && cancel->IsCancelled()) ||
+        !::WinHttpReceiveResponse(raw_req, nullptr)) {
+        if (cancel && cancel->IsCancelled()) {
+            return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
+        }
         return Result<jni::HttpResponseData>::Err(
             "Direct WinHTTP request failed (err=" + std::to_string(::GetLastError()) + "): " + spec.url);
     }
@@ -110,17 +154,20 @@ inline Result<jni::HttpResponseData> ExecuteDirectOsHttpRequest(const jni::HttpR
     jni::HttpResponseData out{};
     DWORD status_code = 0;
     DWORD status_sz = sizeof(status_code);
-    if (::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+    if (!(cancel && cancel->IsCancelled()) &&
+        ::WinHttpQueryHeaders(raw_req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                               WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_sz, WINHTTP_NO_HEADER_INDEX)) {
         out.status_code = static_cast<int>(status_code);
     }
 
     DWORD raw_hdr_bytes = 0;
-    (void)::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_RAW_HEADERS_CRLF,
-                                WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &raw_hdr_bytes, WINHTTP_NO_HEADER_INDEX);
-    if (raw_hdr_bytes > 0 && raw_hdr_bytes <= 256U * 1024U) {
+    if (!(cancel && cancel->IsCancelled())) {
+        (void)::WinHttpQueryHeaders(raw_req, WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &raw_hdr_bytes, WINHTTP_NO_HEADER_INDEX);
+    }
+    if (!(cancel && cancel->IsCancelled()) && raw_hdr_bytes > 0 && raw_hdr_bytes <= 256U * 1024U) {
         std::wstring raw_hdrs(raw_hdr_bytes / sizeof(wchar_t), L'\0');
-        if (::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_RAW_HEADERS_CRLF,
+        if (::WinHttpQueryHeaders(raw_req, WINHTTP_QUERY_RAW_HEADERS_CRLF,
                                   WINHTTP_HEADER_NAME_BY_INDEX, raw_hdrs.data(), &raw_hdr_bytes,
                                   WINHTTP_NO_HEADER_INDEX)) {
             const std::string utf8_hdrs = WideToUtf8(raw_hdrs);
@@ -143,24 +190,34 @@ inline Result<jni::HttpResponseData> ExecuteDirectOsHttpRequest(const jni::HttpR
 
     constexpr std::size_t kMaxRespBytes = 64U * 1024U * 1024U;
     while (out.body.size() < kMaxRespBytes) {
+        if (cancel && cancel->IsCancelled()) {
+            return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
+        }
         DWORD avail = 0;
-        if (!::WinHttpQueryDataAvailable(req.h, &avail) || avail == 0) break;
+        if (!::WinHttpQueryDataAvailable(raw_req, &avail) || avail == 0) break;
+        if (cancel && cancel->IsCancelled()) {
+            return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
+        }
         const std::size_t to_read = std::min<std::size_t>(avail, kMaxRespBytes - out.body.size());
         const std::size_t prev = out.body.size();
         out.body.resize(prev + to_read);
         DWORD got = 0;
-        if (!::WinHttpReadData(req.h, out.body.data() + prev, static_cast<DWORD>(to_read), &got) || got == 0) {
+        if (!::WinHttpReadData(raw_req, out.body.data() + prev, static_cast<DWORD>(to_read), &got) || got == 0) {
             out.body.resize(prev);
             break;
         }
         out.body.resize(prev + got);
     }
+    if (cancel && cancel->IsCancelled()) {
+        return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
+    }
     return Result<jni::HttpResponseData>::Ok(std::move(out));
 }
 #else
 inline Result<jni::HttpResponseData> ExecuteDirectOsHttpRequest(const jni::HttpRequestSpec& spec,
-                                                                std::uint32_t timeout_ms = 15000) {
-    (void)spec; (void)timeout_ms;
+                                                                std::uint32_t timeout_ms = 15000,
+                                                                std::shared_ptr<HttpCancelState> cancel = {}) {
+    (void)spec; (void)timeout_ms; (void)cancel;
     return Result<jni::HttpResponseData>::Err("Direct WinHTTP client requires Windows");
 }
 #endif

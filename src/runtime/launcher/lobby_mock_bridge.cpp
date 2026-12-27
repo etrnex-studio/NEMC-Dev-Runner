@@ -122,7 +122,16 @@ LobbyMockBridge::LobbyMockBridge(LaunchMode mode,
       proxy_cfg_(std::move(proxy_cfg)),
       profile_(std::move(profile)),
       jvm_(jvm),
-      timeout_ms_(timeout_ms > 0 ? timeout_ms : 15000U) {}
+      timeout_ms_(timeout_ms > 0 ? timeout_ms : 15000U),
+      cancel_(std::make_shared<detail::HttpCancelState>()) {}
+
+LobbyMockBridge::~LobbyMockBridge() {
+    RequestShutdown();
+}
+
+void LobbyMockBridge::RequestShutdown() noexcept {
+    if (cancel_) cancel_->CancelAll();
+}
 
 std::unique_ptr<LobbyMockBridge> LobbyMockBridge::CreateDirect(DeviceProfile profile,
                                                                jni::FakeJvm* jvm,
@@ -196,7 +205,7 @@ Result<jni::LobbySdkSession> LobbyMockBridge::PerformGuestLogin() {
     // Step 1: Discover local serverlist routes via RFC 7230 forward proxy (non-fatal).
     if (auto sl = detail::SendProxiedHttpRequest(
             proxy, "GET", "g79.update.netease.com", "/serverlist/adr_release.0.17.json",
-            {}, "application/json", timeout_ms_); sl && sl.value().status_code == 200) {
+            {}, "application/json", timeout_ms_, cancel_); sl && sl.value().status_code == 200) {
         sess.core_server_url = ExtractJsonField(sl.value().body, "CoreServerUrl");
         sess.web_server_url = ExtractJsonField(sl.value().body, "WebServerUrl");
         sess.api_gateway_url = ExtractJsonField(sl.value().body, "ApiGatewayUrl");
@@ -206,7 +215,7 @@ Result<jni::LobbySdkSession> LobbyMockBridge::PerformGuestLogin() {
     // Step 2: Query mpay guest config (non-fatal).
     (void)detail::SendProxiedHttpRequest(
         proxy, "GET", "service.mkey.163.com", "/mpay/games/x19/config",
-        {}, "application/json", timeout_ms_);
+        {}, "application/json", timeout_ms_, cancel_);
 
     // Step 3: Bind deterministic sandbox device to local mock proxy.
     const std::string dev_body =
@@ -217,7 +226,7 @@ Result<jni::LobbySdkSession> LobbyMockBridge::PerformGuestLogin() {
         "\",\"os_ver\":\"" + JsonEscapeString(profile_.os_release) + "\"}";
     auto dev_res = detail::SendProxiedHttpRequest(
         proxy, "POST", "service.mkey.163.com", "/mpay/games/x19/devices",
-        dev_body, "application/json", timeout_ms_);
+        dev_body, "application/json", timeout_ms_, cancel_);
     if (!dev_res) {
         return Result<jni::LobbySdkSession>::Err(dev_res.error());
     }
@@ -240,7 +249,7 @@ Result<jni::LobbySdkSession> LobbyMockBridge::PerformGuestLogin() {
     const std::string user_path = "/mpay/games/x19/devices/" + sess.device_id + "/users";
     auto usr_res = detail::SendProxiedHttpRequest(
         proxy, "POST", "service.mkey.163.com", user_path,
-        "{\"login_type\":2}", "application/json", timeout_ms_);
+        "{\"login_type\":2}", "application/json", timeout_ms_, cancel_);
     if (!usr_res) return Result<jni::LobbySdkSession>::Err(usr_res.error());
     if (usr_res.value().status_code < 200 || usr_res.value().status_code >= 300) {
         return Result<jni::LobbySdkSession>::Err(
@@ -258,7 +267,7 @@ Result<jni::LobbySdkSession> LobbyMockBridge::PerformGuestLogin() {
         "\",\"sessionid\":\"" + JsonEscapeString(sess.mpay_token) + "\"}";
     auto sauth_res = detail::SendProxiedHttpRequest(
         proxy, "POST", "mgbsdktest.matrix.netease.com", "/x19/sdk/uni_sauth",
-        sauth_body, "application/json", timeout_ms_);
+        sauth_body, "application/json", timeout_ms_, cancel_);
     if (sauth_res && sauth_res.value().status_code >= 200 && sauth_res.value().status_code < 300) {
         sess.aid = ExtractJsonField(sauth_res.value().body, "aid");
         sess.sdkuid = ExtractJsonField(sauth_res.value().body, "sdkuid");
@@ -273,7 +282,7 @@ Result<jni::LobbySdkSession> LobbyMockBridge::PerformGuestLogin() {
         "\",\"sauth_json\":\"" + JsonEscapeString(sess.unisdk_login_json) + "\"}";
     if (auto core_res = detail::SendProxiedHttpRequest(
             proxy, "POST", "g79expr1core.nie.netease.com", "/pe-authentication",
-            auth_body, "application/json", timeout_ms_);
+            auth_body, "application/json", timeout_ms_, cancel_);
         core_res && core_res.value().status_code >= 200 && core_res.value().status_code < 300) {
         if (const auto eid = ExtractJsonField(core_res.value().body, "entity_id"); !eid.empty()) {
             sess.entity_id = eid;
@@ -320,12 +329,12 @@ std::string LobbyMockBridge::HandleExtendFunc(std::string_view req_json) {
 
 Result<jni::HttpResponseData> LobbyMockBridge::ExecuteHttpRequest(const jni::HttpRequestSpec& req) {
     if (mode_ == LaunchMode::Direct) {
-        return detail::ExecuteDirectOsHttpRequest(req, timeout_ms_);
+        return detail::ExecuteDirectOsHttpRequest(req, timeout_ms_, cancel_);
     }
     if (mode_ == LaunchMode::SkipLobby) {
         return Result<jni::HttpResponseData>::Err("HTTP requests are blocked in offline skip-lobby mode");
     }
-    return detail::ExecuteProxiedHttpRequest(proxy_cfg_, req, timeout_ms_);
+    return detail::ExecuteProxiedHttpRequest(proxy_cfg_, req, timeout_ms_, cancel_);
 }
 
 jni::LobbySdkSession LobbyMockBridge::LastSession() const {
