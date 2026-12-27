@@ -42,32 +42,22 @@ std::string ReadFileText(const std::filesystem::path& p) {
 }
 
 void TestDirectDefaultAndSmartCliModes() {
-    auto ok = [](const std::vector<std::string_view>& a) {
-        auto r = ParseCliArgs(a);
-        EXPECT(r.ok());
-        return r.value();
-    };
+    auto ok = [](const std::vector<std::string_view>& a) { auto r = ParseCliArgs(a); EXPECT(r.ok()); return r.value(); };
     const auto bare = ok({"nemc-dev-runner", "dev.apk"});
-    EXPECT(bare.command == CliCommand::Run && bare.options.launch_mode == LaunchMode::Direct);
-    EXPECT(!bare.options.hide_launcher_update_ui && !bare.options.hide_dev_watermark);
-
+    EXPECT(bare.command == CliCommand::Run && bare.options.launch_mode == LaunchMode::Direct &&
+           !bare.options.hide_launcher_update_ui && !bare.options.hide_dev_watermark);
     const auto direct_expl = ok({"nemc-dev-runner", "dev.apk", "--mode", "direct"});
     EXPECT(direct_expl.options.launch_mode == LaunchMode::Direct && !direct_expl.options.hide_launcher_update_ui);
     EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--mode", "official"}).ok());
-
     const auto w = ok({"nemc-dev-runner", "dev.apk", "--world", "sandbox"});
-    EXPECT(w.options.launch_mode == LaunchMode::SkipLobby && w.options.hide_launcher_update_ui &&
-           w.options.world_id == "sandbox");
+    EXPECT(w.options.launch_mode == LaunchMode::SkipLobby && w.options.hide_launcher_update_ui && w.options.world_id == "sandbox");
     EXPECT(ok({"nemc-dev-runner", "dev.apk", "--world"}).options.launch_mode == LaunchMode::SkipLobby);
     const auto nw = ok({"nemc-dev-runner", "dev.apk", "--new-world", "slot_a"});
     EXPECT(nw.options.launch_mode == LaunchMode::SkipLobby && nw.options.world_id.empty());
-
     const auto dw = ok({"nemc-dev-runner", "dev.apk", "--mode", "direct", "--world", "s"});
     EXPECT(dw.options.launch_mode == LaunchMode::Direct && !dw.options.hide_launcher_update_ui);
-
     const auto sl = ok({"nemc-dev-runner", "dev.apk", "--skip-lobby"});
-    EXPECT(sl.options.launch_mode == LaunchMode::SkipLobby && sl.options.hide_launcher_update_ui &&
-           !sl.options.offline_cocos_gui &&
+    EXPECT(sl.options.launch_mode == LaunchMode::SkipLobby && sl.options.hide_launcher_update_ui && !sl.options.offline_cocos_gui &&
            !nemc::runtime::ShouldBootstrapOfflineCocosGui(LaunchMode::SkipLobby, sl.options.offline_cocos_gui));
     const auto sl_ui = ok({"nemc-dev-runner", "dev.apk", "--skip-lobby", "--ingame-ui"});
     EXPECT(sl_ui.options.offline_cocos_gui &&
@@ -75,12 +65,10 @@ void TestDirectDefaultAndSmartCliModes() {
     EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--skip-lobby", "--no-ingame-ui"}).ok());
     const auto sl_show = ok({"nemc-dev-runner", "dev.apk", "--skip-lobby", "--show-update-ui"});
     EXPECT(sl_show.options.launch_mode == LaunchMode::SkipLobby && !sl_show.options.hide_launcher_update_ui);
-
     const auto nw_d = ok({"nemc-dev-runner", "dev.apk", "--no-watermark"});
     EXPECT(nw_d.options.launch_mode == LaunchMode::Direct && nw_d.options.hide_dev_watermark);
     const auto nw_p = ok({"nemc-dev-runner", "dev.apk", "--proxy", "--no-watermark"});
-    EXPECT(nw_p.options.launch_mode == LaunchMode::Proxy && nw_p.options.hide_dev_watermark &&
-           !nw_p.options.hide_launcher_update_ui);
+    EXPECT(nw_p.options.launch_mode == LaunchMode::Proxy && nw_p.options.hide_dev_watermark && !nw_p.options.hide_launcher_update_ui);
 }
 
 void TestMinimalistWindowTitleFormatting() {
@@ -187,7 +175,7 @@ void TestHybridMouseProtocolAndFlush() {
     };
     const auto mid_src = me_mid("getSource", "()I"), mid_tool = me_mid("getToolType", "(I)I");
     const auto mid_act = me_mid("getAction", "()I"), mid_btn = me_mid("getButtonState", "()I");
-    const auto mid_axis = me_mid("getAxisValue", "(I)F");
+    const auto mid_act_btn = me_mid("getActionButton", "()I"), mid_axis = me_mid("getAxisValue", "(I)F");
 
     nemc::jni::MainActivityBridge bridge(jvm);
     nemc::jni::GameActivitySession sess{};
@@ -203,12 +191,13 @@ void TestHybridMouseProtocolAndFlush() {
         EXPECT(call_jni(49, c.temp_jni_ref, mid_src).x[0] == src &&
                call_jni(49, c.temp_jni_ref, mid_tool, 0).x[0] == tool &&
                call_jni(49, c.temp_jni_ref, mid_act).x[0] == uact &&
-               call_jni(49, c.temp_jni_ref, mid_btn).x[0] == btn);
+               call_jni(49, c.temp_jni_ref, mid_btn).x[0] == btn &&
+               call_jni(49, c.temp_jni_ref, mid_act_btn).x[0] == act_btn);
         if (vscroll) *vscroll = call_jni(55, c.temp_jni_ref, mid_axis, 9ULL).GetS(0);
         jvm.DeleteLocalRef(c.temp_jni_ref);
     };
 
-    // 1. FreeDesktopMouse: hover -> ACTION_HOVER_MOVE(7), wheel -> ACTION_SCROLL(8), MMB/RMB & zero-btn purity -> 0x2002.
+    // 1. FreeDesktopMouse: hover, wheel, MMB/Back/Forward side buttons & zero-btn purity -> 0x2002.
     check({.kind = nemc::DesktopInputKind::PointerMove, .x = 400.0f, .y = 300.0f},
           nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionHoverMove, 3ULL, 0ULL, 0ULL);
     float vs = 0.0f;
@@ -217,13 +206,44 @@ void TestHybridMouseProtocolAndFlush() {
     EXPECT(std::fabs(vs + 1.0f) < 0.01f);
     check({.kind = nemc::DesktopInputKind::PointerDown, .x = 10.0f, .y = 20.0f},
           nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionDown, 3ULL, 0ULL, 0ULL);
-    check({.kind = nemc::DesktopInputKind::PointerDown, .button_mask = nemc::kPointerButtonMiddle,
-           .action_button = nemc::kPointerButtonMiddle},
-          nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionDown, 3ULL, nemc::kPointerButtonMiddle, nemc::kPointerButtonMiddle);
-    check({.kind = nemc::DesktopInputKind::PointerUp, .button_mask = 0, .action_button = nemc::kPointerButtonMiddle},
-          nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionUp, 3ULL, 0ULL, nemc::kPointerButtonMiddle);
+    for (const std::uint32_t btn : {nemc::kPointerButtonMiddle, nemc::kPointerButtonBack, nemc::kPointerButtonForward}) {
+        check({.kind = nemc::DesktopInputKind::PointerDown, .button_mask = btn, .action_button = btn},
+              nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionDown, 3ULL, btn, btn);
+        check({.kind = nemc::DesktopInputKind::PointerUp, .button_mask = 0, .action_button = btn},
+              nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionUp, 3ULL, 0ULL, btn);
+    }
+    check({.kind = nemc::DesktopInputKind::PointerDown, .button_mask = nemc::kPointerButtonBack,
+           .action_button = nemc::kPointerButtonBack, .is_relative = true},
+          nemc::kAndroidSourceMouseRelative, nemc::kAndroidMotionActionDown, 3ULL,
+          nemc::kPointerButtonBack, nemc::kPointerButtonBack);
+    check({.kind = nemc::DesktopInputKind::PointerUp, .button_mask = 0,
+           .action_button = nemc::kPointerButtonBack, .is_relative = true},
+          nemc::kAndroidSourceMouseRelative, nemc::kAndroidMotionActionUp, 3ULL, 0ULL, nemc::kPointerButtonBack);
 
-    // 2. Captured -> Free flush while LMB held emits SOURCE_MOUSE_RELATIVE ACTION_UP with buttonState=0.
+    // 2. Numpad / CapsLock / Insert / NumLock VK -> Android AKEYCODE translation & host JNI metrics.
+    for (std::uint32_t d = 0; d <= 9U; ++d) {
+        EXPECT(nemc::TranslateWin32VkToAndroidKeyCode(0x60U + d) == 144 + static_cast<std::int32_t>(d));
+    }
+    EXPECT(nemc::TranslateWin32VkToAndroidKeyCode(0x6FU) == 154 && nemc::TranslateWin32VkToAndroidKeyCode(0x6AU) == 155 &&
+           nemc::TranslateWin32VkToAndroidKeyCode(0x6DU) == 156 && nemc::TranslateWin32VkToAndroidKeyCode(0x6BU) == 157 &&
+           nemc::TranslateWin32VkToAndroidKeyCode(0x6EU) == 158 && nemc::TranslateWin32VkToAndroidKeyCode(0x14U) == 115 &&
+           nemc::TranslateWin32VkToAndroidKeyCode(0x2DU) == 124 && nemc::TranslateWin32VkToAndroidKeyCode(0x90U) == 143);
+    const auto act_cls = jvm.FindOrCreateClass("com/mojang/minecraftpe/MainActivity");
+    auto act_mid = [&](const char* nm, const char* sig) {
+        EXPECT(arena.WriteBytes(scratch.value(), nm, std::strlen(nm) + 1) &&
+               arena.WriteBytes(scratch.value() + 64, sig, std::strlen(sig) + 1));
+        return call_jni(33, act_cls, scratch.value(), scratch.value() + 64).x[0];
+    };
+    const float hz = call_jni(55, sess.activity_obj, act_mid("getRefreshRate", "()F")).GetS(0);
+    const auto dl_ns = call_jni(52, sess.activity_obj, act_mid("getPresentationDeadlineNanos", "()J")).x[0];
+    const auto tz_h = call_jni(34, sess.activity_obj, act_mid("getTimeZone", "()Ljava/lang/String;")).x[0];
+    const auto tz_str = jvm.ReadStringHandle(tz_h);
+    const auto tz_off = static_cast<std::int32_t>(call_jni(49, sess.activity_obj, act_mid("getTimezoneOffset", "()I")).x[0]);
+    EXPECT(hz >= 30.0f && hz <= 360.0f && dl_ns >= 2'500'000ULL && dl_ns <= 34'000'000ULL &&
+           (tz_str == "UTC" || tz_str.rfind("GMT", 0) == 0) && tz_off >= -840 && tz_off <= 720);
+    jvm.DeleteLocalRef(tz_h);
+
+    // 3. Captured -> Free flush while LMB held emits SOURCE_MOUSE_RELATIVE ACTION_UP with buttonState=0.
     check({.kind = nemc::DesktopInputKind::PointerDown, .button_mask = nemc::kPointerButtonPrimary,
            .action_button = nemc::kPointerButtonPrimary, .is_relative = true},
           nemc::kAndroidSourceMouseRelative, nemc::kAndroidMotionActionDown, 3ULL, nemc::kPointerButtonPrimary, nemc::kPointerButtonPrimary);
@@ -231,7 +251,7 @@ void TestHybridMouseProtocolAndFlush() {
            .button_mask = nemc::kPointerButtonPrimary, .is_relative = false},
           nemc::kAndroidSourceMouseRelative, nemc::kAndroidMotionActionUp, 3ULL, 0ULL, nemc::kPointerButtonPrimary);
 
-    // 3. Mouse -> Touch flush while RMB held emits SOURCE_MOUSE ACTION_UP buttonState=0 even on PointerDown.
+    // 4. Mouse -> Touch flush while RMB held emits SOURCE_MOUSE ACTION_UP buttonState=0; Touch ignores side buttons.
     check({.kind = nemc::DesktopInputKind::PointerDown, .x = 80.0f, .y = 90.0f,
            .button_mask = nemc::kPointerButtonSecondary, .action_button = nemc::kPointerButtonSecondary},
           nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionDown, 3ULL, nemc::kPointerButtonSecondary, nemc::kPointerButtonSecondary);
@@ -239,8 +259,10 @@ void TestHybridMouseProtocolAndFlush() {
     check({.kind = nemc::DesktopInputKind::PointerDown, .x = 85.0f, .y = 95.0f,
            .button_mask = nemc::kPointerButtonPrimary, .action_button = nemc::kPointerButtonPrimary},
           nemc::kAndroidSourceMouse, nemc::kAndroidMotionActionUp, 3ULL, 0ULL, nemc::kPointerButtonSecondary);
+    EXPECT(bridge.PrepareInputDispatch(sess, {.kind = nemc::DesktopInputKind::PointerDown,
+           .button_mask = nemc::kPointerButtonForward, .action_button = nemc::kPointerButtonForward}).fn_ptr == 0);
 
-    // 4. Touch -> Mouse flush while finger down emits SOURCE_TOUCHSCREEN ACTION_CANCEL(3) even on PointerDown, then resumes hover.
+    // 5. Touch -> Mouse flush while finger down emits SOURCE_TOUCHSCREEN ACTION_CANCEL(3), then resumes hover.
     check({.kind = nemc::DesktopInputKind::PointerDown, .x = 120.0f, .y = 140.0f,
            .button_mask = nemc::kPointerButtonPrimary, .action_button = nemc::kPointerButtonPrimary},
           nemc::kAndroidSourceTouchscreen, nemc::kAndroidMotionActionDown, 1ULL, 0ULL, 0ULL);
@@ -255,42 +277,28 @@ void TestHybridMouseProtocolAndFlush() {
 
 void TestOfflineBattleUiAndRuntimeHookScripts() {
     const auto tmp_dir = std::filesystem::temp_directory_path() / "nemc_test_ux_input_cli";
-    struct Cleanup {
-        std::filesystem::path d;
-        ~Cleanup() { std::error_code ec; std::filesystem::remove_all(d, ec); }
-    } cleanup{tmp_dir};
+    struct Cleanup { std::filesystem::path d; ~Cleanup() { std::error_code ec; std::filesystem::remove_all(d, ec); } } cleanup{tmp_dir};
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
-
     const auto paths = nemc::RuntimePaths::FromUserdataRoot(tmp_dir / "profile", tmp_dir);
     auto has = [](const std::string& s, std::string_view k) { return s.find(k) != std::string::npos; };
-
-    // 1. Offline skip-lobby enter-world script sets battle state, single-game info, and UID fallback.
-    const std::string esrc = ReadFileText(nemc::runtime::StageEnterWorldScript(
-        "DevMap", nemc::WorldType::Flat, paths, true, true, "DevMap"));
+    const std::string esrc = ReadFileText(nemc::runtime::StageEnterWorldScript("DevMap", nemc::WorldType::Flat, paths, true, true, "DevMap"));
     EXPECT(has(esrc, "get_login_uid") && has(esrc, "USER_INFO_WATER_MARK") &&
            has(esrc, "_nemc_hide_wm = False") && has(esrc, "_nemc_q2_slim_offline_net"));
     const auto pos_st = esrc.find("'server-time'"), pos_lo = esrc.find("'127.0.0.1'");
-    EXPECT(has(esrc, "'drpf'") && pos_st != std::string::npos && pos_lo != std::string::npos && pos_st < pos_lo);
-    EXPECT(has(esrc, "'setting.json'") && has(esrc, "_nemc_notify_safaia_play_world") &&
-           has(esrc, "on_play_world") && has(esrc, "is_in_single_game = True") &&
-           has(esrc, "switch_to_battle()") && has(esrc, "set_ui_visible(False)"));
-
-    const std::string enw = ReadFileText(nemc::runtime::StageEnterWorldScript(
-        "DevMap", nemc::WorldType::Flat, paths, true, true, "DevMap", {}, {}, /*hide_dev_watermark=*/true));
+    EXPECT(has(esrc, "'drpf'") && pos_st != std::string::npos && pos_lo != std::string::npos && pos_st < pos_lo &&
+           has(esrc, "'setting.json'") && has(esrc, "_nemc_notify_safaia_play_world") && has(esrc, "on_play_world") &&
+           has(esrc, "is_in_single_game = True") && has(esrc, "switch_to_battle()") && has(esrc, "set_ui_visible(False)"));
+    const std::string enw = ReadFileText(nemc::runtime::StageEnterWorldScript("DevMap", nemc::WorldType::Flat, paths, true, true, "DevMap", {}, {}, true));
     EXPECT(has(enw, "_nemc_hide_wm = True") && has(enw, "hide_gui(_uic.USER_INFO_WATER_MARK)"));
-
-    // 2. Default runtime hook filters passive toasts, omits broken switch_game_mouse_mode & dead SetCocosUIHasFocus.
     const std::string hdef = ReadFileText(nemc::runtime::StageRuntimeHookScript(paths, false));
     EXPECT(!has(hdef, "DeviceInputManager") && !has(hdef, "switch_game_mouse_mode") &&
-           !has(hdef, "SetCocosUIHasFocus") && !has(hdef, "SWALLOW") && !has(hdef, "destroy_gui"));
-    EXPECT(has(hdef, "ingame_ui_stack") && has(hdef, "cocos_overlay") && has(hdef, "CommonToast") &&
+           !has(hdef, "SetCocosUIHasFocus") && !has(hdef, "SWALLOW") && !has(hdef, "destroy_gui") &&
+           has(hdef, "ingame_ui_stack") && has(hdef, "cocos_overlay") && has(hdef, "CommonToast") &&
            has(hdef, "'Toast'") && has(hdef, "'WaterMark'") && has(hdef, "'CommonUserInfo'") &&
            has(hdef, "is_valid") && has(hdef, "isVisible") && has(hdef, "'hide_gui'") &&
            has(hdef, "'close_all_ingame_ui_stack'") && has(hdef, "'set_ui_visible'") &&
            !has(hdef, "mWaterMark") && !has(hdef, "waterMarkNode"));
-
-    // 3. Opt-in --no-watermark script adds zero-binary-patch ClientApp watermark suppression.
     const std::string hnw = ReadFileText(nemc::runtime::StageRuntimeHookScript(paths, true));
     EXPECT(has(hnw, "mWaterMark = False") && has(hnw, "waterMarkNode") &&
            has(hnw, "SetScreenVisible(False)") && has(hnw, "UiInitFinished"));
@@ -337,22 +345,17 @@ void TestOfflineBattleUiAndRuntimeHookScripts() {
 void TestPlainPyAndSafaiaCliFlags() {
     auto p1 = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--plain-py"});
     EXPECT(p1.ok() && p1.value().options.plain_py_loader && !p1.value().options.enable_safaia_loopback);
-    EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--plain-py-loader"}).ok());
-    EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--plain-redirect"}).ok());
-
+    EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--plain-py-loader"}).ok() &&
+           !ParseCliArgs({"nemc-dev-runner", "dev.apk", "--plain-redirect"}).ok());
     auto s_bare = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--skip-lobby", "--safaia"});
     EXPECT(s_bare.ok() && s_bare.value().options.launch_mode == LaunchMode::SkipLobby &&
            s_bare.value().options.enable_safaia_loopback && s_bare.value().options.safaia_target.empty());
-
     auto s_lo = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--world", "dev_flat", "--safaia", "127.0.0.1:26600"});
     EXPECT(s_lo.ok() && s_lo.value().options.launch_mode == LaunchMode::SkipLobby &&
            s_lo.value().options.enable_safaia_loopback && s_lo.value().options.safaia_host == "127.0.0.1" &&
            s_lo.value().options.safaia_port == 26600U && s_lo.value().options.safaia_target == "127.0.0.1:26600");
-
     auto s_v6 = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", "[::1]:26601"});
     EXPECT(s_v6.ok() && s_v6.value().options.safaia_host == "::1" && s_v6.value().options.safaia_port == 26601U);
-
-    // Fail-Closed validation: LAN blocked by default, allowed with --allow-lan; public/malformed blocked.
     for (const char* bad : {"192.168.1.20:26600", "8.8.8.8:26600", "127.254.0.1:26600",
                             "api.netease.com:26600", "127.0.0.1", "http://127.0.0.1:26600"}) {
         EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", bad}).ok());
@@ -362,42 +365,35 @@ void TestPlainPyAndSafaiaCliFlags() {
 }
 
 void TestDynamicCoreScalingAndFastLibm() {
-    EXPECT(nemc::ClampGuestCpuCoresForHost(0U) == 6U && nemc::ClampGuestCpuCoresForHost(2U) == 6U &&
-           nemc::ClampGuestCpuCoresForHost(6U) == 6U && nemc::ClampGuestCpuCoresForHost(7U) == 7U &&
-           nemc::ClampGuestCpuCoresForHost(8U) == 8U && nemc::ClampGuestCpuCoresForHost(10U) == 8U &&
-           nemc::ClampGuestCpuCoresForHost(12U) == 8U && nemc::ClampGuestCpuCoresForHost(64U) == 8U);
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(4U, 8U) == 6U &&
-           nemc::SelectGuestCpuCoresForTopology(6U, 12U) == 8U &&
-           nemc::SelectGuestCpuCoresForTopology(8U, 16U) == 8U);
+    EXPECT(nemc::ClampGuestCpuCoresForHost(0U) == 4U && nemc::ClampGuestCpuCoresForHost(2U) == 4U &&
+           nemc::ClampGuestCpuCoresForHost(6U) == 6U && nemc::ClampGuestCpuCoresForHost(10U) == 10U &&
+           nemc::ClampGuestCpuCoresForHost(12U) == 12U && nemc::ClampGuestCpuCoresForHost(64U) == 12U &&
+           nemc::SelectGuestCpuCoresForTopology(2U, 4U) == 4U && nemc::SelectGuestCpuCoresForTopology(4U, 8U) == 6U &&
+           nemc::SelectGuestCpuCoresForTopology(6U, 12U) == 8U && nemc::SelectGuestCpuCoresForTopology(8U, 16U) == 10U &&
+           nemc::SelectGuestCpuCoresForTopology(12U, 24U) == 12U && nemc::SelectGuestCpuCoresForTopology(16U, 32U) == 12U);
     const std::uint32_t detected = nemc::DetectOptimalGuestCoreCount();
     EXPECT(detected >= nemc::kMinDynamicGuestCores && detected <= nemc::kMaxDynamicGuestCores);
-
     nemc::mem::FastmemArena arena;
     EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
     nemc::thunk::ThunkTable thunks(arena);
     EXPECT(thunks.Initialize().ok());
     nemc::thunk::RegisterBionicShims(thunks);
     EXPECT(thunks.Seal().ok());
-
     auto check_fast = [&](const char* sym, double x, double y, double expected) {
         const auto id = thunks.FindThunkId(sym);
-        EXPECT(id != 0);
         const auto* slot = thunks.LookupFastSlot(id);
-        EXPECT(slot != nullptr && slot->fn != nullptr && slot->uses_fp && slot->arg_count == 0);
+        EXPECT(id != 0 && slot != nullptr && slot->fn != nullptr && slot->uses_fp && slot->arg_count == 0);
         nemc::thunk::GuestCpuState st{};
         st.SetD(0, x); st.SetD(1, y);
         slot->fn(slot->user, st);
         EXPECT(std::fabs(st.GetD(0) - expected) < 1e-12);
     };
-    check_fast("sin", 1.25, 0.0, std::sin(1.25));
-    check_fast("cos", 1.25, 0.0, std::cos(1.25));
-    check_fast("exp", 0.5, 0.0, std::exp(0.5));
-    check_fast("log", 2.5, 0.0, std::log(2.5));
-    check_fast("atan2", 1.5, -2.0, std::atan2(1.5, -2.0));
-    check_fast("pow", 2.5, 3.0, std::pow(2.5, 3.0));
+    check_fast("sin", 1.25, 0.0, std::sin(1.25)); check_fast("cos", 1.25, 0.0, std::cos(1.25));
+    check_fast("exp", 0.5, 0.0, std::exp(0.5));   check_fast("log", 2.5, 0.0, std::log(2.5));
+    check_fast("atan2", 1.5, -2.0, std::atan2(1.5, -2.0)); check_fast("pow", 2.5, 3.0, std::pow(2.5, 3.0));
     check_fast("fmod", 1000.75, 16.0, std::fmod(1000.75, 16.0));
-    EXPECT(thunks.FindStubAddr("fmod") != thunks.FindHltStubAddr("fmod"));
-    EXPECT(thunks.FindStubAddr("fmodf") != thunks.FindHltStubAddr("fmodf"));
+    EXPECT(thunks.FindStubAddr("fmod") != thunks.FindHltStubAddr("fmod") &&
+           thunks.FindStubAddr("fmodf") != thunks.FindHltStubAddr("fmodf"));
 
 #ifdef NEMC_HAS_DYNARMIC
     // Verify native inline ARM64 fmod/fmodf bit-exactness on live Dynarmic JIT (normal + edge cases).

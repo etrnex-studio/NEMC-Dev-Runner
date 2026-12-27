@@ -19,30 +19,17 @@
 namespace nemc::thunk::graphics::detail {
 
 inline std::int32_t TranslateWin32VkToAndroidKeyCode(WPARAM vk, LPARAM lp = 0) noexcept {
+    static_assert(VK_NUMPAD0 == 0x60 && VK_NUMPAD9 == 0x69 && VK_DIVIDE == 0x6F &&
+                  VK_MULTIPLY == 0x6A && VK_SUBTRACT == 0x6D && VK_ADD == 0x6B &&
+                  VK_DECIMAL == 0x6E && VK_CAPITAL == 0x14 && VK_INSERT == 0x2D &&
+                  VK_NUMLOCK == 0x90, "Win32 VK_* constants mismatch");
     if (vk == VK_SHIFT) {
         const UINT sc = static_cast<UINT>((lp >> 16) & 0xFFU);
         const UINT ex = (sc != 0) ? ::MapVirtualKeyW(sc, MAPVK_VSC_TO_VK_EX) : 0U;
         return (ex == VK_RSHIFT) ? 60 : 59;
     }
-    if (vk == VK_CONTROL) return ((lp & (1LL << 24)) != 0) ? 114 : 113;
-    if (vk == VK_MENU)    return ((lp & (1LL << 24)) != 0) ? 58 : 57;
-    if (vk >= 'A' && vk <= 'Z') return 29 + static_cast<std::int32_t>(vk - 'A');
-    if (vk >= '0' && vk <= '9') return 7 + static_cast<std::int32_t>(vk - '0');
-    if (vk >= VK_F1 && vk <= VK_F12) return 131 + static_cast<std::int32_t>(vk - VK_F1);
-    switch (vk) {
-        case VK_SPACE: return 62;      case VK_RETURN: return 66;     case VK_ESCAPE: return 111;
-        case VK_BACK: return 67;       case VK_TAB: return 61;        case VK_DELETE: return 112;
-        case VK_UP: return 19;         case VK_DOWN: return 20;       case VK_LEFT: return 21;
-        case VK_RIGHT: return 22;      case VK_HOME: return 122;      case VK_END: return 123;
-        case VK_PRIOR: return 92;      case VK_NEXT: return 93;       case VK_LSHIFT: return 59;
-        case VK_RSHIFT: return 60;     case VK_LCONTROL: return 113;  case VK_RCONTROL: return 114;
-        case VK_LMENU: return 57;      case VK_RMENU: return 58;      case VK_OEM_MINUS: return 69;
-        case VK_OEM_PLUS: return 70;   case VK_OEM_4: return 71;      case VK_OEM_6: return 72;
-        case VK_OEM_5: return 73;      case VK_OEM_1: return 74;      case VK_OEM_7: return 75;
-        case VK_OEM_2: return 76;      case VK_OEM_COMMA: return 55;  case VK_OEM_PERIOD: return 56;
-        case VK_OEM_3: return 68;
-        default: return 0;
-    }
+    return nemc::TranslateWin32VkToAndroidKeyCode(
+        static_cast<std::uint32_t>(vk), (lp & (1LL << 24)) != 0);
 }
 
 class Win32InputQueue {
@@ -179,6 +166,17 @@ public:
             case WM_LBUTTONDOWN:
             case WM_RBUTTONDOWN:
             case WM_MBUTTONDOWN:
+            case WM_XBUTTONDOWN: {
+                std::uint32_t btn = 0;
+                if (msg == WM_LBUTTONDOWN) btn = kPointerButtonPrimary;
+                else if (msg == WM_RBUTTONDOWN) btn = kPointerButtonSecondary;
+                else if (msg == WM_MBUTTONDOWN) btn = kPointerButtonMiddle;
+                else {
+                    const WORD xb = GET_XBUTTON_WPARAM(wp);
+                    if (xb == XBUTTON1) btn = kPointerButtonBack;
+                    else if (xb == XBUTTON2) btn = kPointerButtonForward;
+                    else return false;
+                }
                 if (msg == WM_LBUTTONDOWN && capture && !is_captured && capture->GuestWantsCapture()) {
                     FlushHeldButtons(hwnd, false, ev.timestamp_ns);
                     capture->ApplyCaptureOnUiThread(hwnd, true);
@@ -186,26 +184,37 @@ public:
                 ev.kind = DesktopInputKind::PointerDown;
                 set_pointer_xy();
                 ev.is_relative = (capture != nullptr && capture->IsCaptured());
-                if (msg == WM_LBUTTONDOWN) { ev.action_button = kPointerButtonPrimary; ev.button_mask |= kPointerButtonPrimary; }
-                if (msg == WM_RBUTTONDOWN) { ev.action_button = kPointerButtonSecondary; ev.button_mask |= kPointerButtonSecondary; }
-                if (msg == WM_MBUTTONDOWN) { ev.action_button = kPointerButtonMiddle; ev.button_mask |= kPointerButtonMiddle; }
+                ev.action_button = btn;
+                ev.button_mask |= btn;
                 if (held_buttons_ == 0 && hwnd) ::SetCapture(hwnd);
                 held_buttons_ = ev.button_mask;
                 Push(ev);
                 return true;
+            }
             case WM_LBUTTONUP:
             case WM_RBUTTONUP:
             case WM_MBUTTONUP:
+            case WM_XBUTTONUP: {
+                std::uint32_t btn = 0;
+                if (msg == WM_LBUTTONUP) btn = kPointerButtonPrimary;
+                else if (msg == WM_RBUTTONUP) btn = kPointerButtonSecondary;
+                else if (msg == WM_MBUTTONUP) btn = kPointerButtonMiddle;
+                else {
+                    const WORD xb = GET_XBUTTON_WPARAM(wp);
+                    if (xb == XBUTTON1) btn = kPointerButtonBack;
+                    else if (xb == XBUTTON2) btn = kPointerButtonForward;
+                    else return false;
+                }
                 ev.kind = DesktopInputKind::PointerUp;
                 set_pointer_xy();
                 ev.is_relative = is_captured;
-                ev.action_button = (msg == WM_LBUTTONUP) ? kPointerButtonPrimary
-                                 : (msg == WM_RBUTTONUP) ? kPointerButtonSecondary : kPointerButtonMiddle;
-                ev.button_mask &= ~ev.action_button;
+                ev.action_button = btn;
+                ev.button_mask &= ~btn;
                 held_buttons_ = ev.button_mask;
                 if (held_buttons_ == 0 && hwnd && ::GetCapture() == hwnd) ::ReleaseCapture();
                 Push(ev);
                 return true;
+            }
             case WM_MOUSEMOVE:
                 if (is_captured) return true; // Captured look uses WM_INPUT relative deltas exclusively.
                 set_pointer_xy();

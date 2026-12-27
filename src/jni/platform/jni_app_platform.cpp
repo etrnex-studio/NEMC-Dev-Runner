@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <string_view>
 
 #ifdef _WIN32
@@ -23,6 +24,52 @@ struct DirMethodEntry {
     std::string_view target;
 };
 
+float QueryHostDisplayRefreshRateHz() noexcept {
+    static const float cached_hz = []() noexcept -> float {
+#ifdef _WIN32
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (::EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) != FALSE &&
+            dm.dmDisplayFrequency > 1U) {
+            return std::clamp(static_cast<float>(dm.dmDisplayFrequency), 30.0f, 360.0f);
+        }
+#endif
+        return 60.0f;
+    }();
+    return cached_hz;
+}
+
+std::uint64_t QueryHostFramePeriodNanos() noexcept {
+    return static_cast<std::uint64_t>(1'000'000'000.0 / static_cast<double>(QueryHostDisplayRefreshRateHz()));
+}
+
+std::int32_t QueryHostUtcOffsetMinutes() noexcept {
+    static const std::int32_t cached_min = []() noexcept -> std::int32_t {
+#ifdef _WIN32
+        TIME_ZONE_INFORMATION tzi{};
+        const DWORD state = ::GetTimeZoneInformation(&tzi);
+        if (state != TIME_ZONE_ID_INVALID) {
+            LONG bias = tzi.Bias;
+            if (state == TIME_ZONE_ID_DAYLIGHT) bias += tzi.DaylightBias;
+            else if (state == TIME_ZONE_ID_STANDARD) bias += tzi.StandardBias;
+            return static_cast<std::int32_t>(-bias); // local - UTC in minutes
+        }
+#endif
+        return 0;
+    }();
+    return cached_min;
+}
+
+std::string FormatHostTimeZoneId() {
+    const std::int32_t off = QueryHostUtcOffsetMinutes();
+    if (off == 0) return "UTC";
+    const char sign = (off >= 0) ? '+' : '-';
+    const std::int32_t abs_min = (off >= 0) ? off : -off;
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "GMT%c%02d:%02d", sign, abs_min / 60, abs_min % 60);
+    return std::string(buf);
+}
+
 constexpr std::array<DirMethodEntry, 5> kDirMethodTable = {{
     {"getCacheDir",         kGuestCacheDir},
     {"getExternalCacheDir", kGuestExternalCacheDir},
@@ -33,26 +80,10 @@ constexpr std::array<DirMethodEntry, 5> kDirMethodTable = {{
 static_assert(IsSortedDispatchTable(kDirMethodTable), "kDirMethodTable must stay sorted");
 
 enum class StrPlatAction : std::uint8_t {
-    TextBoxBackend,
-    ReadClipboard,
-    LegacyExternalDir,
-    InternalDir,
-    ExternalDir,
-    SharingDir,
-    GalleryDir,
-    PackageName,
-    ConstStr,
-    UuidV4,
-    AndroidIdHex16,
-    DeviceId,
-    MacAddress,
-    Board,
-    Model,
-    Brand,
-    OsVersion,
-    Abi,
-    FilePath,
-    ReceiverClassName,
+    TextBoxBackend, ReadClipboard, LegacyExternalDir, InternalDir, ExternalDir,
+    SharingDir, GalleryDir, PackageName, ConstStr, UuidV4, AndroidIdHex16,
+    DeviceId, MacAddress, Board, Model, Brand, OsVersion, Abi, FilePath,
+    ReceiverClassName, LocalTimeZone,
 };
 
 struct StrPlatEntry {
@@ -105,7 +136,7 @@ constexpr std::array<StrPlatEntry, 47> kStrPlatTable = {{
     {"getSoCName",                   StrPlatAction::ConstStr, "Qualcomm Snapdragon 8 Gen 2"},
     {"getSysLanguage",               StrPlatAction::ConstStr, "en_US"},
     {"getTextBoxBackend",            StrPlatAction::TextBoxBackend},
-    {"getTimeZone",                  StrPlatAction::ConstStr, "UTC"},
+    {"getTimeZone",                  StrPlatAction::LocalTimeZone},
     {"getUserLanguage",              StrPlatAction::ConstStr, "en_US"},
     {"readFromClipboard",            StrPlatAction::ReadClipboard},
     {"toLanguageTag",                StrPlatAction::ConstStr, "en-US"},
@@ -113,23 +144,10 @@ constexpr std::array<StrPlatEntry, 47> kStrPlatTable = {{
 static_assert(IsSortedDispatchTable(kStrPlatTable), "kStrPlatTable must stay sorted");
 
 enum class PrimPlatAction : std::uint8_t {
-    ConstU64,
-    ConstF32,
-    WindowWidth,
-    WindowHeight,
-    HideLogo,
-    LockCursor,
-    UnlockCursor,
-    HasHardwareKeyboard,
-    SdkInt,
-    NumCores,
-    TotalMemory,
-    MemoryLimit,
-    FreeMemory,
-    SignaturesHashCode,
-    TimeFromProcessStart,
-    IsRootedOrEmulator,
-    DensityDpi,
+    ConstU64, ConstF32, WindowWidth, WindowHeight, HideLogo, LockCursor, UnlockCursor,
+    HasHardwareKeyboard, SdkInt, NumCores, PerfCoreCount, TotalMemory, MemoryLimit, FreeMemory,
+    SignaturesHashCode, TimeFromProcessStart, IsRootedOrEmulator, DensityDpi,
+    RefreshRate, PresentationDeadlineNanos, TimezoneOffsetMinutes, TimezoneOffsetMs,
 };
 
 struct PrimPlatEntry {
@@ -139,7 +157,7 @@ struct PrimPlatEntry {
     float imm_f32 = 0.0f;
 };
 
-constexpr std::array<PrimPlatEntry, 53> kPrimPlatTable = {{
+constexpr std::array<PrimPlatEntry, 55> kPrimPlatTable = {{
     {"captionBar",                        PrimPlatAction::ConstU64, 4ULL},
     {"checkKeepStartSize",                PrimPlatAction::IsRootedOrEmulator},
     {"copyInnerAssetDir",                 PrimPlatAction::ConstU64, 1ULL},
@@ -166,14 +184,16 @@ constexpr std::array<PrimPlatEntry, 53> kPrimPlatTable = {{
     {"getNumCores",                       PrimPlatAction::NumCores},
     {"getOrientation",                    PrimPlatAction::ConstU64, 2ULL},
     {"getPSSMemory",                      PrimPlatAction::ConstU64, 512ULL * 1024 * 1024},
-    {"getPerformanceCoreCount",           PrimPlatAction::ConstU64, kDefaultGuestPerfCoreCount},
+    {"getPerformanceCoreCount",           PrimPlatAction::PerfCoreCount},
     {"getPlatformDpi",                    PrimPlatAction::DensityDpi},
-    {"getPresentationDeadlineNanos",      PrimPlatAction::ConstU64, 16'666'666ULL},
-    {"getRefreshRate",                    PrimPlatAction::ConstF32, 0ULL, 60.0f},
+    {"getPresentationDeadlineNanos",      PrimPlatAction::PresentationDeadlineNanos},
+    {"getRawOffset",                      PrimPlatAction::TimezoneOffsetMs},
+    {"getRefreshRate",                    PrimPlatAction::RefreshRate},
     {"getScreenHeight",                   PrimPlatAction::WindowHeight},
     {"getScreenWidth",                    PrimPlatAction::WindowWidth},
     {"getSignaturesHashCode",             PrimPlatAction::SignaturesHashCode},
     {"getTimeFromProcessStart",           PrimPlatAction::TimeFromProcessStart},
+    {"getTimezoneOffset",                 PrimPlatAction::TimezoneOffsetMinutes},
     {"getTotalMemory",                    PrimPlatAction::TotalMemory},
     {"getUsedMemory",                     PrimPlatAction::ConstU64, 512ULL * 1024 * 1024},
     {"getWidth",                          PrimPlatAction::WindowWidth},
@@ -367,6 +387,9 @@ bool FakeJvm::Impl::TryHandleAppPlatformObjectCallLocked(std::uint64_t receiver_
                     std::replace(val.begin(), val.end(), '/', '.');
                 }
                 break;
+            case StrPlatAction::LocalTimeZone:
+                val = FormatHostTimeZoneId();
+                break;
         }
     } else if (m.name.find("Path") != std::string::npos ||
                m.name.find("Dir") != std::string::npos ||
@@ -478,6 +501,9 @@ bool FakeJvm::Impl::TryHandleAppPlatformPrimCallLocked(std::uint64_t receiver_id
             break;
         case PrimPlatAction::SdkInt:             st.x[0] = cfg.device_profile.sdk_int; break;
         case PrimPlatAction::NumCores:           st.x[0] = cfg.device_profile.cpu_cores; break;
+        case PrimPlatAction::PerfCoreCount:
+            st.x[0] = DetectGuestPerformanceCoreCount(cfg.device_profile.cpu_cores);
+            break;
         case PrimPlatAction::TotalMemory:        st.x[0] = cfg.device_profile.total_memory_bytes; break;
         case PrimPlatAction::MemoryLimit:        st.x[0] = cfg.device_profile.total_memory_bytes - (128ULL * 1024 * 1024); break;
         case PrimPlatAction::FreeMemory:         st.x[0] = (cfg.device_profile.total_memory_bytes * 3ULL) / 4ULL; break;
@@ -488,7 +514,15 @@ bool FakeJvm::Impl::TryHandleAppPlatformPrimCallLocked(std::uint64_t receiver_id
         case PrimPlatAction::IsRootedOrEmulator:
             st.x[0] = (cfg.device_profile.is_rooted || cfg.device_profile.is_emulator) ? 1ULL : 0ULL;
             break;
-        case PrimPlatAction::DensityDpi:         st.x[0] = cfg.device_profile.density_dpi; break;
+        case PrimPlatAction::DensityDpi:                st.x[0] = cfg.device_profile.density_dpi; break;
+        case PrimPlatAction::RefreshRate:               st.SetS(0, QueryHostDisplayRefreshRateHz()); break;
+        case PrimPlatAction::PresentationDeadlineNanos: st.x[0] = QueryHostFramePeriodNanos(); break;
+        case PrimPlatAction::TimezoneOffsetMinutes:
+            st.x[0] = static_cast<std::uint64_t>(static_cast<std::int64_t>(-QueryHostUtcOffsetMinutes()));
+            break;
+        case PrimPlatAction::TimezoneOffsetMs:
+            st.x[0] = static_cast<std::uint64_t>(static_cast<std::int64_t>(QueryHostUtcOffsetMinutes()) * 60'000LL);
+            break;
     }
     return true;
 }

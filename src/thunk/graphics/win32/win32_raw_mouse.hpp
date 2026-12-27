@@ -33,6 +33,8 @@ inline std::uint32_t QueryWin32ButtonMask(WPARAM wp) noexcept {
     if ((wp & MK_LBUTTON) != 0) mask |= kPointerButtonPrimary;
     if ((wp & MK_RBUTTON) != 0) mask |= kPointerButtonSecondary;
     if ((wp & MK_MBUTTON) != 0) mask |= kPointerButtonMiddle;
+    if ((wp & MK_XBUTTON1) != 0) mask |= kPointerButtonBack;
+    if ((wp & MK_XBUTTON2) != 0) mask |= kPointerButtonForward;
     return mask;
 }
 
