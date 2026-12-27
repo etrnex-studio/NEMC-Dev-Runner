@@ -6,9 +6,13 @@
 #include "thunk/graphics/astc/astc_decoder.hpp"
 #include "thunk/graphics/cache/shader_binary_cache.hpp"
 #include "thunk/graphics/cache/shader_recipe_cache.hpp"
+#include "thunk/graphics/frame_interval_tracker.hpp"
+#include "thunk/graphics/spike_counters.hpp"
 #ifdef _WIN32
 #include "thunk/graphics/cache/win32_shader_cache_bridge.hpp"
+#include "thunk/graphics/win32/gl/atlas/ui_font_mipmap.hpp"
 #include "thunk/graphics/win32/gl/win32_dense_handles.hpp"
+#include "thunk/graphics/win32/gl/win32_tex_compat.hpp"
 #endif
 
 #include <algorithm>
@@ -24,12 +28,13 @@
 
 namespace nemc::thunk::graphics::detail {
 
-inline bool VerifyEncodeRgba8ToBc7(std::int32_t width, std::int32_t height,
-                                   const std::uint8_t* rgba8, std::vector<std::uint8_t>& out_bc7,
-                                   Bc7EncodeMetrics* out_metrics) {
+inline bool VerifyEncodeRgba8ToBc7Impl(std::int32_t width, std::int32_t height,
+                                       const std::uint8_t* rgba8, std::vector<std::uint8_t>& out_bc7,
+                                       Bc7EncodeMetrics* out_metrics, bool fast_mode6_only) {
     out_bc7.clear();
     if (!rgba8 || width <= 0 || height <= 0) return false;
-    astc::EncodeRgba8ToBc7(rgba8, width, height, out_bc7);
+    if (fast_mode6_only) astc::EncodeRgba8ToBc7Fast(rgba8, width, height, out_bc7);
+    else astc::EncodeRgba8ToBc7(rgba8, width, height, out_bc7);
     if (out_bc7.size() != astc::ComputeBc7ImageBytes(width, height)) return false;
 
     const std::size_t w = static_cast<std::size_t>(width);
@@ -41,7 +46,9 @@ inline bool VerifyEncodeRgba8ToBc7(std::int32_t width, std::int32_t height,
     std::uint8_t dec[16][4]{};
     for (std::size_t by = 0; by < by_cnt; ++by) {
         for (std::size_t bx = 0; bx < bx_cnt; ++bx) {
-            if (!astc::DecodeBc7Block(out_bc7.data() + (by * bx_cnt + bx) * 16ULL, dec)) return false;
+            const std::uint8_t* blk = out_bc7.data() + (by * bx_cnt + bx) * 16ULL;
+            if (fast_mode6_only && (blk[0] & 0x7FU) != 0x40U) return false; // Mode 6 header = 0b1000000
+            if (!astc::DecodeBc7Block(blk, dec)) return false;
             for (std::size_t py = 0; py < 4; ++py) {
                 const std::size_t sy = by * 4ULL + py;
                 if (sy >= h) continue;
@@ -71,6 +78,18 @@ inline bool VerifyEncodeRgba8ToBc7(std::int32_t width, std::int32_t height,
         out_metrics->max_abs_err = max_err;
     }
     return true;
+}
+
+inline bool VerifyEncodeRgba8ToBc7(std::int32_t width, std::int32_t height,
+                                   const std::uint8_t* rgba8, std::vector<std::uint8_t>& out_bc7,
+                                   Bc7EncodeMetrics* out_metrics) {
+    return VerifyEncodeRgba8ToBc7Impl(width, height, rgba8, out_bc7, out_metrics, false);
+}
+
+inline bool VerifyEncodeRgba8ToBc7Fast(std::int32_t width, std::int32_t height,
+                                       const std::uint8_t* rgba8, std::vector<std::uint8_t>& out_bc7,
+                                       Bc7EncodeMetrics* out_metrics) {
+    return VerifyEncodeRgba8ToBc7Impl(width, height, rgba8, out_bc7, out_metrics, true);
 }
 
 inline bool VerifyAstcDiskCacheV2Store(const std::filesystem::path& cache_dir,
@@ -196,31 +215,185 @@ inline bool VerifyShaderRecipeLoad(const std::filesystem::path& file_path,
     return true;
 }
 
+#ifdef _WIN32
+struct VerifyMockGlProcs {
+    static inline std::uint32_t mip_gens = 0;
+    static inline std::int32_t last_max_lvl = -1;
+    static inline std::int32_t last_min_filter = -1;
+    static inline std::uint32_t ready_prog = 0;
+    static inline std::uint32_t link_status_calls = 0;
+    static void __stdcall BindTex(std::uint32_t, std::uint32_t) noexcept {}
+    static void __stdcall TexParamI(std::uint32_t, std::uint32_t pn, std::int32_t v) noexcept {
+        if (pn == 0x813DU) last_max_lvl = v;
+        else if (pn == 0x2801U) last_min_filter = v;
+    }
+    static void __stdcall GenMip(std::uint32_t) noexcept { ++mip_gens; }
+    static void __stdcall GetProgIv(std::uint32_t prog, std::uint32_t pname, std::int32_t* out) noexcept {
+        if (!out) return;
+        if (pname == 0x91B1U) *out = (prog == ready_prog) ? 1 : 0;
+        else if (pname == 0x8B82U) { ++link_status_calls; *out = 1; }
+    }
+};
+#endif
+
 // Verifies #3 (explicit glGetShaderiv never returns synthetic GL_TRUE after GPU compile) &
 // #4 (3-state Unknown/Rgba8/Bc7 ASTC texture format lock across reverse mips, cubemaps & sub-uploads).
 inline bool VerifyDeferredShaderStatusAndAstcTexLock() {
+    static_assert(astc::AstcDiskCache::kMinPixelsToCache == 16ULL);
+    static_assert(astc::AstcDiskCache::kMaxQueuedWrites == 256U);
+    static_assert(astc::AstcDiskCache::kMaxDiskEntries == 4096U);
+    static_assert(ShaderBinaryCache::kMaxQueuedWrites == 512U);
 #ifdef _WIN32
     Win32GlesForwarder mock_fwd{};
     Win32ShaderBinaryBridge bridge;
     Win32ShaderCompileCounters ctrs{};
     bridge.OnShaderSource(mock_fwd, 10U, 100U, 0x8B31U, "void main(){}", false);
-    bridge.OnCompileShader(mock_fwd, 10U, 100U, ctrs); // Cold: compiled_on_gpu=true, NOT deferred
+    bridge.OnCompileShader(mock_fwd, 10U, 100U, ctrs);
     std::int32_t out_status = -1;
-    // Must return false so explicit guest glGetShaderiv queries the real GPU driver!
     if (bridge.TryGetShaderivDeferred(10U, 0x8B81U, &out_status)) return false;
 
-    // Verify 3-state AstcTexMode lock table (0=Unknown, 1=Rgba8, 2=Bc7).
+    // Verify level == 0 astc_tex_mode reset on reused 2D texture IDs; cubemap faces preserve shared lock.
     DenseHandleTable mode_tbl;
-    // Case A: reverse-order mip (level>0 first) locks tex 1 to Rgba8 (1U); level 0 stays Rgba8.
-    mode_tbl.Set(1U, 1U);
-    if (mode_tbl.Find(1U) != 1U) return false;
-    // Case B: cubemap face 0 BC7 hit locks tex 2 to Bc7 (2U); faces 1..5 see locked_bc7==true.
-    mode_tbl.Set(2U, 2U);
-    if (mode_tbl.Find(2U) != 2U) return false;
-    mode_tbl.Erase(2U);
-    if (mode_tbl.Find(2U) != 0U) return false;
+    mode_tbl.Set(1U, 2U); // stale BC7 lock on reused 2D texture ID
+    if (ResolveAstcTexModeForUpload(mode_tbl, 0x0DE1U, 0, 1U) != 0U || mode_tbl.Find(1U) != 0U) return false;
+    mode_tbl.Set(1U, 2U);
+    if (ResolveAstcTexModeForUpload(mode_tbl, 0x0DE1U, 1, 1U) != 2U) return false; // mip > 0 keeps lock
+    mode_tbl.Set(2U, 2U); // cubemap locked BC7 (faces may upload in any order)
+    if (ResolveAstcTexModeForUpload(mode_tbl, 0x8516U, 0, 2U) != 2U) return false;
+    if (ResolveAstcTexModeForUpload(mode_tbl, 0x8515U, 0, 2U) != 2U) return false;
+
+    // Verify UiFontMipmapTracker max_mip_level <= 3 cap, 6-frame cooldown level-0 fallback & resize reset.
+    UiFontMipmapTracker mip;
+    if (mip.OnTexStorage2D(0x0DE1U, 5U, 1, 0x8058U, 1024, 1024) != 4) return false;
+    static_assert(UiFontMipmapTracker::kMaxAutoMipLevel == 3);
+    static_assert(UiFontMipmapTracker::kRegenCooldownFrames == 6ULL);
+    VerifyMockGlProcs::mip_gens = 0;
+    VerifyMockGlProcs::last_max_lvl = -1;
+    VerifyMockGlProcs::last_min_filter = -1;
+    VerifyMockGlProcs::ready_prog = 0;
+    VerifyMockGlProcs::link_status_calls = 0;
+    Win32GlesForwarder mip_fwd{};
+    mip_fwd.glBindTexture = &VerifyMockGlProcs::BindTex;
+    mip_fwd.glTexParameteri = &VerifyMockGlProcs::TexParamI;
+    mip_fwd.glGenerateMipmap = &VerifyMockGlProcs::GenMip;
+    Win32GlStateCache sc{};
+    DenseHandleTable tex_tbl;
+    tex_tbl.Set(5U, 50U);
+    (void)mip.FilterTexParameteri(0x0DE1U, 5U, 0x2801U, 0x2601U);
+    mip.FlushBeforeDraw(mip_fwd, sc, tex_tbl);
+    if (VerifyMockGlProcs::mip_gens != 1U || VerifyMockGlProcs::last_max_lvl != 3) return false;
+    for (int f = 0; f < 5; ++f) {
+        mip.OnFrameEnd();
+        mip.OnTexSubImage2D(0x0DE1U, 5U, 0);
+        mip.FlushBeforeDraw(mip_fwd, sc, tex_tbl);
+    }
+    // During cooldown: regen suppressed AND min filter temporarily falls back to GL_LINEAR / MAX_LEVEL=0.
+    if (VerifyMockGlProcs::mip_gens != 1U || VerifyMockGlProcs::last_max_lvl != 0 ||
+        VerifyMockGlProcs::last_min_filter != 0x2601) return false;
+    mip.OnFrameEnd();
+    mip.FlushBeforeDraw(mip_fwd, sc, tex_tbl);
+    if (VerifyMockGlProcs::mip_gens != 2U || VerifyMockGlProcs::last_max_lvl != 3 ||
+        VerifyMockGlProcs::last_min_filter != 0x2703) return false;
+    // Level-0 reallocation during cooldown must reset cooldown and regen immediately (no black mips).
+    mip.OnFrameEnd();
+    mip.OnTexImage2D(0x0DE1U, 5U, 0, 0x8058U, 512, 512);
+    mip.FlushBeforeDraw(mip_fwd, sc, tex_tbl);
+    if (VerifyMockGlProcs::mip_gens != 3U || VerifyMockGlProcs::last_max_lvl != 3) return false;
+
+    // Verify non-blocking ARB_parallel_shader_compile deferred harvest (max 1 ready per swap).
+    mock_fwd.glGetProgramiv = &VerifyMockGlProcs::GetProgIv;
+    bridge.SetParallelCompileForTest(true);
+    bridge.OnAttachShader(20U, 10U);
+    bridge.OnLinkProgram(mock_fwd, 20U, 200U, ctrs);
+    bridge.OnAttachShader(21U, 10U);
+    bridge.OnLinkProgram(mock_fwd, 21U, 201U, ctrs);
+    if (VerifyMockGlProcs::link_status_calls != 0U || bridge.PendingHarvestCount() != 2U) return false;
+    bridge.HarvestOnePending(mock_fwd, ctrs); // neither ready -> zero blocking
+    if (VerifyMockGlProcs::link_status_calls != 0U || bridge.PendingHarvestCount() != 2U) return false;
+    VerifyMockGlProcs::ready_prog = 200U;
+    bridge.HarvestOnePending(mock_fwd, ctrs); // harvests exactly 1 ready program
+    if (VerifyMockGlProcs::link_status_calls != 1U || bridge.PendingHarvestCount() != 1U || ctrs.programs_linked.load() != 1U) return false;
+    bridge.OnDeleteProgram(21U); // deleting pending program removes it cleanly
+    if (bridge.PendingHarvestCount() != 0U) return false;
 #endif
     return true;
+}
+
+inline bool VerifyFrameIntervalSpikeTelemetry() {
+    FrameIntervalTracker tracker;
+    // Lobby pacing transition (e.g. --lobby-fps-cap 0 / shutdown) and pre-HUD spikes must not trigger post-HUD stats.
+    tracker.SetLobbyPacing(true, 120);
+    tracker.SetLobbyPacing(false, 0);
+    tracker.RecordSwapIntervalUs(500'000ULL);
+    GraphicsStats pre_st{};
+    tracker.FillStats(pre_st);
+    if (pre_st.spikes_gt_200ms != 0ULL || pre_st.max_frame_ms > 0.0) return false;
+    tracker.NotifyHudReached();
+    // Feed 100 post-HUD frames: 95x 3ms, 2x 20ms, 2x 80ms, 1x 250ms.
+    for (int i = 0; i < 95; ++i) tracker.RecordSwapIntervalUs(3'000ULL);
+    tracker.RecordSwapIntervalUs(20'000ULL);
+    tracker.RecordSwapIntervalUs(20'000ULL);
+    tracker.RecordSwapIntervalUs(80'000ULL);
+    tracker.RecordSwapIntervalUs(80'000ULL);
+    tracker.RecordSwapIntervalUs(250'000ULL);
+
+    GraphicsStats st{};
+    tracker.FillStats(st);
+    if (st.max_frame_ms < 249.9 || st.max_frame_ms > 250.1) return false;
+    if (st.p99_frame_ms < 79.9 || st.p99_frame_ms > 100.1) return false;
+    if (st.spikes_gt_16ms != 5ULL || st.spikes_gt_50ms != 3ULL || st.spikes_gt_200ms != 1ULL) return false;
+
+    auto& sc = RenderFrameSpikeCounters::Current();
+    sc.Reset();
+    { ScopedSpikeTimer t(sc.astc_bc7_ns); }
+    ++sc.inline_bc7_encodes;
+    if (sc.inline_bc7_encodes != 1U) return false;
+    sc.Reset();
+    return sc.astc_bc7_ns == 0ULL && sc.inline_bc7_encodes == 0U;
+}
+
+inline bool VerifyShaderBinaryCachePreloadSkipStat(const std::filesystem::path& cache_dir) {
+    const std::string k1 = "11111111111111111111111111111111";
+    const std::string k2 = "22222222222222222222222222222222";
+    const std::string k3 = "33333333333333333333333333333333";
+    const std::vector<std::uint8_t> blob = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};
+    {
+        ShaderBinaryCache writer;
+        writer.SetCacheDir(cache_dir);
+        if (!writer.Store(k1, 0x92A0U, blob.data(), blob.size())) return false;
+        if (!writer.Store(k2, 0x92A0U, blob.data(), blob.size())) return false;
+        writer.Flush();
+        writer.Shutdown();
+    }
+    ShaderBinaryCache reader;
+    reader.SetCacheDir(cache_dir);
+    reader.PreloadAllSync();
+    if (!reader.IsPreloadComplete() || reader.RamCachedCount() != 2U) return false;
+
+    // Write k3 directly behind reader's back; because preload_complete_ is true, Load(k3) must skip disk stat!
+    {
+        ShaderBinaryCache side;
+        side.SetCacheDir(cache_dir);
+        (void)side.Store(k3, 0x92A0U, blob.data(), blob.size());
+        side.Flush();
+        side.Shutdown();
+    }
+    std::uint32_t fmt = 0;
+    std::vector<std::uint8_t> out;
+    if (!reader.Load(k1, fmt, out) || out != blob) return false;
+    if (reader.Load(k3, fmt, out)) return false; // skipped NTFS stat because preload covered full cache
+    if (reader.DiskFallbackReads() != 0ULL) return false;
+
+    // Also verify ShaderRecipeCache async checkpoint writes dirty recipes without blocking RenderThread.
+    const auto rpath = cache_dir / "shader_recipes_async.bin";
+    ShaderRecipeCache rcache;
+    (void)rcache.Record({{0x8B31U, "void main(){gl_Position=vec4(0.0);}"}}, {{0U, "aPos"}});
+    if (!rcache.IsDirty()) return false;
+    rcache.RequestAsyncCheckpoint(rpath);
+    rcache.ShutdownAsync();
+    if (rcache.IsDirty()) return false;
+    ShaderRecipeCache rverify;
+    return rverify.LoadFromFile(rpath) && rverify.Count() == 1U;
 }
 
 } // namespace nemc::thunk::graphics::detail

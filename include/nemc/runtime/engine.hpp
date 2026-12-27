@@ -152,6 +152,11 @@ struct RunSummary {
     std::uint64_t run_elapsed_ms = 0;
     double avg_fps = 0.0;
     double p95_frame_ms = 0.0;
+    double p99_frame_ms = 0.0;
+    double max_frame_ms = 0.0;
+    std::uint64_t spikes_gt_16ms = 0;
+    std::uint64_t spikes_gt_50ms = 0;
+    std::uint64_t spikes_gt_200ms = 0;
     double ticks_per_sec = 0.0;
     double thunks_per_sec = 0.0;
     bool interactive_closed_by_user = false;

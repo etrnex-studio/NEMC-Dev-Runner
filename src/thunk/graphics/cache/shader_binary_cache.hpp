@@ -34,7 +34,7 @@ class ShaderBinaryCache {
 public:
     static constexpr std::uint32_t kFormatVersion = 1;
     static constexpr std::size_t kMaxBinaryBytes = 32ULL * 1024 * 1024;
-    static constexpr std::size_t kMaxQueuedWrites = 64U;
+    static constexpr std::size_t kMaxQueuedWrites = 512U;
     static constexpr std::size_t kMaxRamPreloadBytes = 32ULL * 1024 * 1024;
 
     ShaderBinaryCache() = default;
@@ -48,8 +48,10 @@ public:
         std::lock_guard lk(mu_);
         cache_dir_ = dir;
         has_warm_entries_ = false;
-        ram_cache_.clear();
-        ram_bytes_ = 0;
+        preload_complete_ = false;
+        ram_cache_overflowed_ = false;
+        ram_cache_.clear(); ram_bytes_ = 0;
+        disk_fallback_reads_.store(0, std::memory_order_relaxed);
         if (cache_dir_.empty()) return;
         std::error_code ec;
         std::filesystem::create_directories(cache_dir_, ec);
@@ -116,12 +118,15 @@ public:
             std::lock_guard lk(mu_);
             stopping_ = false;
             preload_started_ = false;
+            preload_complete_ = false;
             preload_cancel_.store(false, std::memory_order_release);
         }
     }
 
     [[nodiscard]] bool IsEnabled() const noexcept { std::lock_guard lk(mu_); return !cache_dir_.empty(); }
     [[nodiscard]] bool IsWarm() const noexcept { std::lock_guard lk(mu_); return !cache_dir_.empty() && has_warm_entries_; }
+    [[nodiscard]] bool IsPreloadComplete() const noexcept { std::lock_guard lk(mu_); return preload_complete_; }
+    [[nodiscard]] std::uint64_t DiskFallbackReads() const noexcept { return disk_fallback_reads_.load(std::memory_order_relaxed); }
     [[nodiscard]] std::filesystem::path CacheDir() const { std::lock_guard lk(mu_); return cache_dir_; }
     [[nodiscard]] std::size_t RamCachedCount() const noexcept { std::lock_guard lk(mu_); return ram_cache_.size(); }
 
@@ -131,7 +136,7 @@ public:
         {
             std::lock_guard lk(mu_);
             if (ram_cache_.find(std::string(key)) != ram_cache_.end()) return true;
-            if (cache_dir_.empty()) return false;
+            if (preload_complete_ || cache_dir_.empty()) return false;
             dir = cache_dir_;
         }
         std::error_code ec;
@@ -192,9 +197,10 @@ public:
                 out_binary = it->second.bytes;
                 return true;
             }
-            if (cache_dir_.empty()) return false;
+            if (preload_complete_ || cache_dir_.empty()) return false;
             dir = cache_dir_;
         }
+        disk_fallback_reads_.fetch_add(1, std::memory_order_relaxed);
         return ReadBinaryFile(dir / (std::string(key) + ".bin"), out_format, out_binary);
     }
 
@@ -291,7 +297,9 @@ private:
             ram_bytes_ += it->second.bytes.size();
             return;
         }
-        if (ram_bytes_ + bytes.size() > kMaxRamPreloadBytes) return;
+        if (ram_bytes_ + bytes.size() > kMaxRamPreloadBytes) {
+            ram_cache_overflowed_ = true; preload_complete_ = false; return;
+        }
         ram_bytes_ += bytes.size();
         ram_cache_.emplace(key, RamBlob{fmt, bytes});
     }
@@ -299,24 +307,26 @@ private:
     void PreloadDirectory(const std::filesystem::path& dir) {
         try {
             std::error_code ec;
+            bool full_scan = true;
             for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-                if (ec || preload_cancel_.load(std::memory_order_acquire)) break;
+                if (ec || preload_cancel_.load(std::memory_order_acquire)) { full_scan = false; break; }
                 if (!entry.is_regular_file(ec) || entry.path().extension() != ".bin") continue;
                 const std::string stem = entry.path().stem().string();
                 if (stem.size() != 32) continue;
-
-                std::uint32_t fmt = 0;
-                std::vector<std::uint8_t> bytes;
+                std::uint32_t fmt = 0; std::vector<std::uint8_t> bytes;
                 if (!ReadBinaryFile(entry.path(), fmt, bytes)) continue;
-
                 std::lock_guard lk(mu_);
-                if (preload_cancel_.load(std::memory_order_acquire)) break;
-                if (ram_bytes_ + bytes.size() > kMaxRamPreloadBytes) break;
+                if (preload_cancel_.load(std::memory_order_acquire)) { full_scan = false; break; }
+                if (ram_bytes_ + bytes.size() > kMaxRamPreloadBytes) { ram_cache_overflowed_ = true; full_scan = false; break; }
                 if (ram_cache_.find(stem) == ram_cache_.end()) {
                     ram_bytes_ += bytes.size();
                     ram_cache_.emplace(stem, RamBlob{fmt, std::move(bytes)});
                     has_warm_entries_ = true;
                 }
+            }
+            if (full_scan && !ec && !preload_cancel_.load(std::memory_order_acquire)) {
+                std::lock_guard lk(mu_);
+                if (cache_dir_ == dir && !stopping_ && !ram_cache_overflowed_) preload_complete_ = true;
             }
         } catch (...) {}
     }
@@ -425,7 +435,10 @@ private:
     bool stopping_ = false;
     bool writing_active_ = false;
     bool preload_started_ = false;
+    bool preload_complete_ = false;
+    bool ram_cache_overflowed_ = false;
     std::atomic<bool> preload_cancel_{false};
+    mutable std::atomic<std::uint64_t> disk_fallback_reads_{0};
     std::deque<WriteJob> pending_;
     std::thread writer_;
     std::thread preloader_;

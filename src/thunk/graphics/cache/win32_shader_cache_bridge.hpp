@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Win32 GL program binary cache controller with parallel shader compile, deferred glGetShaderiv
-// sync points, async disk persistence & generic shader_recipes.bin recording.
+// Win32 GL program binary cache controller with non-blocking ARB_parallel_shader_compile,
+// deferred glGetShaderiv/harvest sync points, async disk persistence & shader_recipes.bin.
 #pragma once
 
 #ifdef _WIN32
@@ -11,10 +11,11 @@
 #include "thunk/graphics/astc/astc_cache.hpp"
 #include "thunk/graphics/cache/shader_binary_cache.hpp"
 #include "thunk/graphics/cache/shader_recipe_cache.hpp"
+#include "thunk/graphics/cache/win32_shader_harvest.hpp"
+#include "thunk/graphics/spike_counters.hpp"
 #include "thunk/graphics/win32/gl/win32_gles_forwarder.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -26,20 +27,12 @@
 
 namespace nemc::thunk::graphics::detail {
 
-struct Win32ShaderCompileCounters {
-    std::atomic<std::uint64_t> shaders_compiled{0};
-    std::atomic<std::uint64_t> shaders_failed{0};
-    std::atomic<std::uint64_t> programs_linked{0};
-    std::atomic<std::uint64_t> programs_failed{0};
-    std::atomic<std::uint64_t> cache_hits{0};
-    std::atomic<std::uint64_t> cache_misses{0};
-};
-
 class Win32ShaderBinaryBridge {
 public:
     ~Win32ShaderBinaryBridge() { Shutdown(); }
 
     void SetCacheDir(const std::filesystem::path& dir) {
+        recipe_cache_.ShutdownAsync();
         SaveRecipesIfDirty();
         disk_cache_.SetCacheDir(dir);
         recipe_cache_.Clear();
@@ -59,9 +52,15 @@ public:
     void PreloadBinariesSync() { disk_cache_.PreloadAllSync(); }
 
     void Shutdown() noexcept {
+        recipe_cache_.ShutdownAsync();
         SaveRecipesIfDirty();
         disk_cache_.Shutdown();
+        harvest_queue_.Clear();
     }
+
+    void ClearPendingHarvests() noexcept { harvest_queue_.Clear(); }
+    void SetParallelCompileForTest(bool enabled) noexcept { parallel_compile_supported_ = enabled; }
+    [[nodiscard]] std::size_t PendingHarvestCount() const noexcept { return harvest_queue_.Size(); }
 
     [[nodiscard]] ShaderBinaryCache* DiskCache() noexcept { return &disk_cache_; }
     [[nodiscard]] std::vector<ShaderRecipeEntry> SnapshotRecipes() const { return recipe_cache_.Snapshot(); }
@@ -109,7 +108,6 @@ public:
             it->second.compile_deferred = true;
             return;
         }
-        // Defer glGetShaderiv(GL_COMPILE_STATUS) sync until glLinkProgram so VS+FS compile in parallel.
         if (fwd.glCompileShader) fwd.glCompileShader(host_id);
         if (it != shaders_.end()) {
             it->second.compiled_on_gpu = true;
@@ -122,17 +120,12 @@ public:
         if (!out) return false;
         auto it = shaders_.find(guest_id);
         if (it == shaders_.end()) return false;
-        // Only synthesize GL_TRUE when compile is genuinely deferred (warm binary cache hit).
-        // Once submitted to the GPU (compiled_on_gpu), forward explicit guest glGetShaderiv
-        // to the real driver so feature probes and error checks get exact results.
         if (it->second.compile_deferred && !it->second.compiled_on_gpu) {
             if (pname == 0x8B81U) { *out = 1; return true; } // GL_COMPILE_STATUS
             if (pname == 0x8B84U) { *out = 0; return true; } // GL_INFO_LOG_LENGTH
             return false;
         }
-        if (it->second.compiled_on_gpu && pname == 0x8B81U) {
-            it->second.status_checked = true;
-        }
+        if (it->second.compiled_on_gpu && pname == 0x8B81U) it->second.status_checked = true;
         return false;
     }
 
@@ -171,17 +164,28 @@ public:
         attribs.emplace_back(idx, std::string(name));
     }
 
-    void OnDeleteProgram(std::uint32_t prog_id) { programs_.erase(prog_id); }
+    void OnDeleteProgram(std::uint32_t prog_id) {
+        programs_.erase(prog_id);
+        harvest_queue_.EraseGuestProgram(prog_id);
+    }
+
+    void HarvestOnePending(const Win32GlesForwarder& fwd, Win32ShaderCompileCounters& counters) noexcept {
+        if (!recipes_path_.empty() && recipe_cache_.IsDirty()) {
+            recipe_cache_.RequestAsyncCheckpoint(recipes_path_);
+        }
+        (void)harvest_queue_.HarvestOne(fwd, disk_cache_, program_binary_supported_, counters);
+    }
+
+    void HarvestAllReadyAndClear(const Win32GlesForwarder& fwd, Win32ShaderCompileCounters& counters) noexcept {
+        harvest_queue_.HarvestAllReady(fwd, disk_cache_, program_binary_supported_, counters);
+    }
 
     void OnLinkProgram(const Win32GlesForwarder& fwd, std::uint32_t prog_id,
                        std::uint32_t host_prog, Win32ShaderCompileCounters& counters) {
         std::string cache_key;
         auto pit = programs_.find(prog_id);
         const bool can_cache = program_binary_supported_ && disk_cache_.IsEnabled() && pit != programs_.end();
-
-        if (pit != programs_.end() && !recipes_path_.empty()) {
-            RecordProgramRecipe(pit->second);
-        }
+        if (pit != programs_.end() && !recipes_path_.empty()) RecordProgramRecipe(pit->second);
 
         if (can_cache) {
             cache_key = BuildProgramKey(pit->second);
@@ -194,6 +198,7 @@ public:
                     std::int32_t ok = 0;
                     if (fwd.glGetProgramiv) fwd.glGetProgramiv(host_prog, 0x8B82U, &ok);
                     if (ok != 0) {
+                        harvest_queue_.EraseGuestProgram(prog_id);
                         counters.programs_linked.fetch_add(1, std::memory_order_relaxed);
                         counters.cache_hits.fetch_add(1, std::memory_order_relaxed);
                         CreditAttachedShaders(pit->second, counters);
@@ -207,32 +212,28 @@ public:
             counters.cache_misses.fetch_add(1, std::memory_order_relaxed);
         }
 
-        // Submit all deferred VS+FS compiles in a batch without intermediate glGetShaderiv stalls.
-        if (pit != programs_.end()) {
-            SubmitDeferredShadersParallel(fwd, pit->second);
-        }
-
+        auto& sc = RenderFrameSpikeCounters::Current();
+        ScopedSpikeTimer link_timer(sc.shader_link_ns);
+        ++sc.shader_misses;
+        if (pit != programs_.end()) SubmitDeferredShadersParallel(fwd, pit->second);
         if (can_cache && fwd.ext.glProgramParameteri) {
             fwd.ext.glProgramParameteri(host_prog, 0x8257U /*GL_PROGRAM_BINARY_RETRIEVABLE_HINT*/, 1);
         }
-        fwd.glLinkProgram(host_prog);
+        if (fwd.glLinkProgram) fwd.glLinkProgram(host_prog);
 
-        if (fwd.glGetProgramiv) {
+        if (parallel_compile_supported_ && fwd.glGetProgramiv) {
+            const std::uint32_t sh_cnt = (pit != programs_.end()) ? ClaimUncountedShaders(pit->second) : 0U;
+            harvest_queue_.Enqueue(prog_id, host_prog, sh_cnt, can_cache ? std::move(cache_key) : std::string{});
+        } else if (fwd.glGetProgramiv) {
             std::int32_t ok = 0;
             fwd.glGetProgramiv(host_prog, 0x8B82U, &ok);
             if (ok != 0) {
                 counters.programs_linked.fetch_add(1, std::memory_order_relaxed);
                 if (pit != programs_.end()) CreditAttachedShaders(pit->second, counters);
-                if (can_cache && !cache_key.empty()) StoreProgramBinary(fwd, host_prog, cache_key);
+                if (can_cache && !cache_key.empty()) StoreProgramBinaryToCache(fwd, disk_cache_, host_prog, cache_key);
             } else {
                 if (pit != programs_.end()) VerifyShaderStatusesOnFailure(fwd, pit->second, counters);
-                const std::uint64_t fails = counters.programs_failed.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (fails <= 5 && fwd.glGetProgramInfoLog) {
-                    char buf[512]{};
-                    std::int32_t len = 0;
-                    fwd.glGetProgramInfoLog(host_prog, static_cast<std::int32_t>(sizeof(buf) - 1), &len, buf);
-                    log::Warn("DesktopGfx", "GPU program link failed (guest=" + std::to_string(prog_id) + "): " + std::string(buf));
-                }
+                LogProgramLinkFailure(fwd, prog_id, host_prog, counters);
             }
         }
         if (pit != programs_.end()) ReleaseProgramSourcesAfterLink(pit->second);
@@ -262,7 +263,8 @@ private:
         try { (void)recipe_cache_.SaveToFile(recipes_path_, true); } catch (...) {}
     }
 
-    static void ConfigureParallelShaderCompile(const Win32GlesForwarder& fwd) noexcept {
+    void ConfigureParallelShaderCompile(const Win32GlesForwarder& fwd) noexcept {
+        parallel_compile_supported_ = false;
         if (!fwd.ext.glMaxShaderCompilerThreadsARB) return;
         bool supported = false;
         if (fwd.glGetIntegerv && fwd.glGetStringi) {
@@ -279,6 +281,7 @@ private:
             }
         }
         if (!supported) return;
+        parallel_compile_supported_ = true;
         const std::uint32_t hw = static_cast<std::uint32_t>(std::thread::hardware_concurrency());
         const std::uint32_t threads = std::clamp<std::uint32_t>(hw / 2U, 2U, 4U);
         fwd.ext.glMaxShaderCompilerThreadsARB(threads);
@@ -351,16 +354,21 @@ private:
         return nullptr;
     }
 
-    void CreditAttachedShaders(ProgramRec& pr, Win32ShaderCompileCounters& counters) noexcept {
+    std::uint32_t ClaimUncountedShaders(ProgramRec& pr) noexcept {
+        std::uint32_t cnt = 0;
         for (std::uint32_t sh_id : pr.attached) {
-            if (auto* rec = FindMutableShaderRec(pr, sh_id)) {
+            if (auto* rec = FindMutableShaderRec(pr, sh_id); rec && !rec->counted_on_hit) {
                 rec->status_checked = true;
-                if (!rec->counted_on_hit) {
-                    rec->counted_on_hit = true;
-                    counters.shaders_compiled.fetch_add(1, std::memory_order_relaxed);
-                }
+                rec->counted_on_hit = true;
+                ++cnt;
             }
         }
+        return cnt;
+    }
+
+    void CreditAttachedShaders(ProgramRec& pr, Win32ShaderCompileCounters& counters) noexcept {
+        const std::uint32_t n = ClaimUncountedShaders(pr);
+        if (n > 0U) counters.shaders_compiled.fetch_add(n, std::memory_order_relaxed);
     }
 
     void SubmitDeferredShadersParallel(const Win32GlesForwarder& fwd, ProgramRec& pr) {
@@ -399,24 +407,13 @@ private:
         }
     }
 
-    void StoreProgramBinary(const Win32GlesForwarder& fwd, std::uint32_t host_prog, std::string_view key) {
-        std::int32_t bin_len = 0;
-        fwd.glGetProgramiv(host_prog, 0x8741U /*GL_PROGRAM_BINARY_LENGTH*/, &bin_len);
-        if (bin_len <= 0 || static_cast<std::size_t>(bin_len) > ShaderBinaryCache::kMaxBinaryBytes) return;
-        std::vector<std::uint8_t> buf(static_cast<std::size_t>(bin_len));
-        std::int32_t actual_len = 0;
-        std::uint32_t bin_fmt = 0;
-        fwd.ext.glGetProgramBinary(host_prog, bin_len, &actual_len, &bin_fmt, buf.data());
-        if (actual_len > 0 && static_cast<std::size_t>(actual_len) <= buf.size()) {
-            (void)disk_cache_.Store(key, bin_fmt, buf.data(), static_cast<std::size_t>(actual_len));
-        }
-    }
-
     ShaderBinaryCache disk_cache_;
     ShaderRecipeCache recipe_cache_;
+    Win32ShaderHarvestQueue harvest_queue_;
     std::filesystem::path recipes_path_;
     bool driver_probed_ = false;
     bool program_binary_supported_ = false;
+    bool parallel_compile_supported_ = false;
     std::string driver_fingerprint_;
     std::unordered_map<std::uint32_t, ShaderRec> shaders_;
     std::unordered_map<std::uint32_t, ProgramRec> programs_;

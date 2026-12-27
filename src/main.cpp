@@ -2,9 +2,11 @@
 // L5 CLI entrypoint supporting default run, inspect, load, and boot-probe subcommands.
 // Uses only public L0..L4 headers and returns non-zero exit codes on fatal or flag errors.
 #include "app/cli_print.hpp"
+#include "app/crash_dump_win32.hpp"
 #include "nemc/byob/apk_extractor.hpp"
 #include "nemc/common/atomic_file.hpp"
 #include "nemc/common/log.hpp"
+#include "nemc/common/runtime_paths.hpp"
 #include "nemc/runtime/cli_options.hpp"
 #include "nemc/runtime/engine.hpp"
 
@@ -74,7 +76,13 @@ int CmdInspect(const std::filesystem::path& apk) {
     return info.has_arm64_libminecraftpe ? 0 : 2;
 }
 
+std::filesystem::path ResolveCrashCacheDir(const nemc::runtime::EngineOptions& opts) {
+    return nemc::RuntimePaths::Canonicalize(
+        opts.cache_dir.empty() ? std::filesystem::path("./cache") : opts.cache_dir);
+}
+
 int CmdLoad(const nemc::runtime::EngineOptions& opts) {
+    nemc::app::InstallHostCrashHandler(ResolveCrashCacheDir(opts));
     nemc::runtime::RuntimeEngine engine;
     auto res = engine.PrepareAndLoad(opts);
     if (!res) { nemc::log::Error("CLI", res.error()); return 1; }
@@ -83,6 +91,7 @@ int CmdLoad(const nemc::runtime::EngineOptions& opts) {
 }
 
 int CmdBootProbe(const nemc::runtime::EngineOptions& opts) {
+    nemc::app::InstallHostCrashHandler(ResolveCrashCacheDir(opts));
     nemc::runtime::RuntimeEngine engine;
     auto res = engine.BootProbe(opts);
     if (!res) { nemc::log::Error("CLI", res.error()); return 1; }
@@ -92,6 +101,7 @@ int CmdBootProbe(const nemc::runtime::EngineOptions& opts) {
 }
 
 int CmdRun(const nemc::runtime::EngineOptions& opts) {
+    nemc::app::InstallHostCrashHandler(ResolveCrashCacheDir(opts));
 #ifdef _WIN32
     if (opts.windowed) {
         using SetDpiCtxFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
@@ -106,6 +116,9 @@ int CmdRun(const nemc::runtime::EngineOptions& opts) {
     auto res = engine.Run(opts);
     if (!res) { nemc::log::Error("CLI", res.error()); return 1; }
     PrintRunSummary(res.value());
+    if (!res.value().run_stop_reason.empty() && !res.value().interactive_closed_by_user) {
+        return 1;
+    }
     return 0;
 }
 

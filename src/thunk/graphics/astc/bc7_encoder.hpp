@@ -370,6 +370,30 @@ inline void EncodeBc7Block(const std::uint8_t px[16][4], std::uint8_t out_blk[16
     (void)detail::TryEncodeMode1Opaque(px, m6_err, out_blk);
 }
 
+inline void EncodeBc7BlockFast(const std::uint8_t px[16][4], std::uint8_t out_blk[16]) noexcept {
+    (void)detail::EncodeMode6(px, out_blk);
+}
+
+inline void EncodeRgba8ToBc7Rows(const std::uint8_t* rgba, std::size_t w, std::size_t h,
+                                 std::size_t bx_cnt, std::size_t row_begin, std::size_t row_end,
+                                 std::uint8_t* out_bc7, bool fast_mode6_only) noexcept {
+    std::uint8_t blk_px[16][4]{};
+    for (std::size_t by = row_begin; by < row_end; ++by) {
+        for (std::size_t bx = 0; bx < bx_cnt; ++bx) {
+            for (std::size_t py = 0; py < 4; ++py) {
+                const std::size_t sy = std::min<std::size_t>(by * 4ULL + py, h - 1ULL);
+                for (std::size_t px_x = 0; px_x < 4; ++px_x) {
+                    const std::size_t sx = std::min<std::size_t>(bx * 4ULL + px_x, w - 1ULL);
+                    std::memcpy(blk_px[py * 4ULL + px_x], rgba + (sy * w + sx) * 4ULL, 4);
+                }
+            }
+            std::uint8_t* dst = out_bc7 + (by * bx_cnt + bx) * 16ULL;
+            if (fast_mode6_only) EncodeBc7BlockFast(blk_px, dst);
+            else EncodeBc7Block(blk_px, dst);
+        }
+    }
+}
+
 inline void EncodeRgba8ToBc7(const std::uint8_t* rgba, std::int32_t width, std::int32_t height,
                              std::vector<std::uint8_t>& out_bc7) {
     out_bc7.clear();
@@ -379,20 +403,20 @@ inline void EncodeRgba8ToBc7(const std::uint8_t* rgba, std::int32_t width, std::
     const std::size_t bx_cnt = (w + 3ULL) >> 2;
     const std::size_t by_cnt = (h + 3ULL) >> 2;
     out_bc7.resize(bx_cnt * by_cnt * 16ULL);
+    EncodeRgba8ToBc7Rows(rgba, w, h, bx_cnt, 0, by_cnt, out_bc7.data(), false);
+}
 
-    std::uint8_t blk_px[16][4]{};
-    for (std::size_t by = 0; by < by_cnt; ++by) {
-        for (std::size_t bx = 0; bx < bx_cnt; ++bx) {
-            for (std::size_t py = 0; py < 4; ++py) {
-                const std::size_t sy = std::min<std::size_t>(by * 4ULL + py, h - 1ULL);
-                for (std::size_t px_x = 0; px_x < 4; ++px_x) {
-                    const std::size_t sx = std::min<std::size_t>(bx * 4ULL + px_x, w - 1ULL);
-                    std::memcpy(blk_px[py * 4ULL + px_x], rgba + (sy * w + sx) * 4ULL, 4);
-                }
-            }
-            EncodeBc7Block(blk_px, out_bc7.data() + (by * bx_cnt + bx) * 16ULL);
-        }
-    }
+// Fast Mode-6-only encoder (skips 64-partition Mode 1 search -> 20-40x faster for inline fallback).
+inline void EncodeRgba8ToBc7Fast(const std::uint8_t* rgba, std::int32_t width, std::int32_t height,
+                                 std::vector<std::uint8_t>& out_bc7) {
+    out_bc7.clear();
+    if (!rgba || width <= 0 || height <= 0) return;
+    const std::size_t w = static_cast<std::size_t>(width);
+    const std::size_t h = static_cast<std::size_t>(height);
+    const std::size_t bx_cnt = (w + 3ULL) >> 2;
+    const std::size_t by_cnt = (h + 3ULL) >> 2;
+    out_bc7.resize(bx_cnt * by_cnt * 16ULL);
+    EncodeRgba8ToBc7Rows(rgba, w, h, bx_cnt, 0, by_cnt, out_bc7.data(), true);
 }
 
 } // namespace nemc::thunk::graphics::astc

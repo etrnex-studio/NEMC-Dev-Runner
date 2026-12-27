@@ -5,6 +5,7 @@
 #include "thunk/graphics/astc/astc_bise.hpp"
 #include "thunk/graphics/astc/astc_cache.hpp"
 #include "thunk/graphics/astc/astc_cem.hpp"
+#include "thunk/graphics/spike_counters.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -250,12 +251,15 @@ inline std::shared_ptr<const std::vector<std::uint8_t>> DecodeAstcToRgba8Cached(
     }
 
     auto buf = std::make_shared<std::vector<std::uint8_t>>(sw * sh * 4ULL);
-    if (sw * sh >= 256ULL * 256ULL && by_cnt >= 8ULL) {
-        rt.pool.ParallelForRows(by_cnt, 2U, [&](std::size_t r0, std::size_t r1) {
-            DecodeAstcBlockRows(src, bw, bh, sw, sh, bx_cnt, r0, r1, buf->data());
-        });
-    } else {
-        DecodeAstcBlockRows(src, bw, bh, sw, sh, bx_cnt, 0, by_cnt, buf->data());
+    {
+        graphics::detail::ScopedSpikeTimer timer(graphics::detail::RenderFrameSpikeCounters::Current().astc_bc7_ns);
+        if (sw * sh >= 256ULL * 256ULL && by_cnt >= 8ULL) {
+            rt.pool.ParallelForRows(by_cnt, 2U, [&](std::size_t r0, std::size_t r1) {
+                DecodeAstcBlockRows(src, bw, bh, sw, sh, bx_cnt, r0, r1, buf->data());
+            });
+        } else {
+            DecodeAstcBlockRows(src, bw, bh, sw, sh, bx_cnt, 0, by_cnt, buf->data());
+        }
     }
     std::shared_ptr<const std::vector<std::uint8_t>> shared_buf = std::move(buf);
     if (prefer_bc7_async) {
@@ -315,11 +319,7 @@ inline AstcUploadPayload ResolveAstcUploadPayload(std::uint32_t ifmt, std::int32
         }
         if (auto mapped = rt.disk_cache.LoadBc7Mapped(key.hash1, key.hash2, ifmt, w, h, image_size, bc7_gl_fmt);
             mapped.valid()) {
-            // Retain in 64 MiB BC7 RAM LRU while using zero-copy mapped pointer for this immediate GL upload.
-            if (mapped.size() <= AstcRgbaLruCache::kMaxSingleEntryBytes) {
-                auto copy = std::make_shared<std::vector<std::uint8_t>>(mapped.data(), mapped.data() + mapped.size());
-                rt.cache.Put(key, std::move(copy), mapped.host_gl_fmt(), true);
-            }
+            // Upload straight from MapViewOfFile without copying the BC7 payload into RAM on RenderThread.
             out.host_gl_fmt = mapped.host_gl_fmt();
             out.mapped_bc7 = std::move(mapped);
             out.is_bc7 = true;
@@ -330,8 +330,19 @@ inline AstcUploadPayload ResolveAstcUploadPayload(std::uint32_t ifmt, std::int32
     auto rgba = DecodeAstcToRgba8Cached(ifmt, w, h, data, image_size, bptc_supported);
     if (!rgba) return out;
     if (bptc_supported && force_bc7) {
-        auto bc7 = std::make_shared<std::vector<std::uint8_t>>();
-        EncodeRgba8ToBc7(rgba->data(), w, h, *bc7);
+        auto& sc = graphics::detail::RenderFrameSpikeCounters::Current();
+        graphics::detail::ScopedSpikeTimer timer(sc.astc_bc7_ns);
+        ++sc.inline_bc7_encodes;
+        const std::size_t bc7_bx = (sw + 3ULL) >> 2;
+        const std::size_t bc7_by = (sh + 3ULL) >> 2;
+        auto bc7 = std::make_shared<std::vector<std::uint8_t>>(bc7_bx * bc7_by * 16ULL);
+        if (sw * sh >= 128ULL * 128ULL && bc7_by >= 8ULL) {
+            rt.pool.ParallelForRows(bc7_by, 2U, [&](std::size_t r0, std::size_t r1) {
+                EncodeRgba8ToBc7Rows(rgba->data(), sw, sh, bc7_bx, r0, r1, bc7->data(), true);
+            });
+        } else {
+            EncodeRgba8ToBc7Fast(rgba->data(), w, h, *bc7);
+        }
         if (!bc7->empty()) {
             rt.cache.Put(key, bc7, bc7_gl_fmt, true);
             out.owned_bytes = std::move(bc7);

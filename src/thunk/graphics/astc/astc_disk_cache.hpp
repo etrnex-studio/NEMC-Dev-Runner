@@ -8,6 +8,7 @@
 #include "thunk/graphics/astc/astc_mmap_view.hpp"
 #include "thunk/graphics/astc/bc7_encoder.hpp"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -30,10 +31,11 @@ class AstcDiskCache {
 public:
     static constexpr std::uint32_t kFormatVersion = 1U;
     static constexpr std::uint32_t kFormatVersionV2 = 2U;
-    static constexpr std::size_t kMinPixelsToCache = 64ULL * 64ULL;
+    static constexpr std::size_t kMinPixelsToCache = 16ULL;
     static constexpr std::size_t kMaxEntryBytes = 16ULL * 1024 * 1024;
-    static constexpr std::uint32_t kMaxDiskEntries = 1024U;
-    static constexpr std::size_t kMaxQueuedWrites = 32U;
+    static constexpr std::uint32_t kMaxDiskEntries = 4096U;
+    static constexpr std::size_t kMaxQueuedWrites = 256U;
+    static constexpr std::size_t kWriterCount = 2U;
 
     using Bc7EncodedCallback = std::function<void(std::vector<std::uint8_t>&&, std::uint32_t)>;
 
@@ -65,21 +67,23 @@ public:
 
     void Flush() noexcept {
         std::unique_lock lk(mu_);
-        cv_idle_.wait(lk, [this]() { return stopping_ || (pending_.empty() && !writing_active_); });
+        cv_idle_.wait(lk, [this]() { return stopping_ || (pending_.empty() && active_writers_ == 0U); });
     }
 
     void Shutdown() noexcept {
         std::lock_guard lifecycle_lk(lifecycle_mu_);
-        std::thread to_join;
+        std::array<std::thread, kWriterCount> to_join{};
         {
             std::lock_guard lk(mu_);
             stopping_ = true;
             pending_.clear();
-            to_join = std::move(writer_);
+            for (std::size_t i = 0; i < kWriterCount; ++i) to_join[i] = std::move(writers_[i]);
         }
         cv_.notify_all();
         cv_idle_.notify_all();
-        if (to_join.joinable()) to_join.join();
+        for (auto& t : to_join) {
+            if (t.joinable()) t.join();
+        }
         {
             std::lock_guard lk(mu_);
             stopping_ = false;
@@ -200,6 +204,12 @@ private:
         Bc7EncodedCallback on_encoded;
     };
 
+    struct InFlightKey {
+        std::uint64_t h1 = 0;
+        std::uint64_t h2 = 0;
+        bool encode_bc7 = false;
+    };
+
     void EnqueueWrite(std::uint64_t h1, std::uint64_t h2, std::uint32_t ifmt,
                       std::int32_t w, std::int32_t h, std::int32_t image_size,
                       std::shared_ptr<const std::vector<std::uint8_t>> rgba,
@@ -215,8 +225,11 @@ private:
             for (const auto& j : pending_) {
                 if (j.h1 == h1 && j.h2 == h2 && j.encode_bc7 == encode_bc7) return;
             }
-            if (!writer_.joinable()) {
-                writer_ = std::thread([this]() { WriterMain(); });
+            for (const auto& f : in_flight_) {
+                if (f.h1 == h1 && f.h2 == h2 && f.encode_bc7 == encode_bc7) return;
+            }
+            for (std::size_t i = 0; i < kWriterCount; ++i) {
+                if (!writers_[i].joinable()) writers_[i] = std::thread([this]() { WriterMain(); });
             }
             pending_.push_back(WriteJob{cache_dir_, h1, h2, ifmt, w, h, image_size, encode_bc7,
                                         host_gl_fmt, std::move(rgba), std::move(on_encoded)});
@@ -235,14 +248,21 @@ private:
                 if (pending_.empty()) continue;
                 job = std::move(pending_.front());
                 pending_.pop_front();
-                writing_active_ = true;
+                in_flight_.push_back(InFlightKey{job.h1, job.h2, job.encode_bc7});
+                ++active_writers_;
             }
             if (job.encode_bc7) WriteBc7JobToDisk(job);
             else WriteRgbaJobToDisk(job);
             {
                 std::lock_guard lk(mu_);
-                writing_active_ = false;
-                if (pending_.empty()) cv_idle_.notify_all();
+                for (auto it = in_flight_.begin(); it != in_flight_.end(); ++it) {
+                    if (it->h1 == job.h1 && it->h2 == job.h2 && it->encode_bc7 == job.encode_bc7) {
+                        in_flight_.erase(it);
+                        break;
+                    }
+                }
+                if (active_writers_ > 0U) --active_writers_;
+                if (pending_.empty() && active_writers_ == 0U) cv_idle_.notify_all();
             }
         }
     }
@@ -361,9 +381,10 @@ private:
     std::condition_variable cv_idle_;
     std::filesystem::path cache_dir_;
     std::deque<WriteJob> pending_;
-    std::thread writer_;
+    std::vector<InFlightKey> in_flight_;
+    std::array<std::thread, kWriterCount> writers_{};
     bool stopping_ = false;
-    bool writing_active_ = false;
+    std::size_t active_writers_ = 0U;
     std::atomic<std::uint32_t> entry_count_{0};
     std::atomic<std::uint64_t> tmp_seq_{0};
 };

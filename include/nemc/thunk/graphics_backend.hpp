@@ -38,6 +38,7 @@ public:
     [[nodiscard]] virtual bool IsTextInputActive() const noexcept { return false; }
     virtual void SetLoadingSwapPacing(bool) noexcept {}
     virtual void SetLobbySwapPacing(bool, int = 120) noexcept {}
+    virtual void NotifyHudScreenReached() noexcept {}
     virtual void SetUiFontMipmapsEnabled(bool) noexcept {}
     virtual void BindGlShadowState(GlShadowState*) noexcept {}
     [[nodiscard]] virtual bool IsPrimaryLiveContextOnCurrentThread() const noexcept { return false; }
@@ -311,6 +312,12 @@ struct Bc7EncodeMetrics {
                                              std::vector<std::uint8_t>& out_bc7,
                                              Bc7EncodeMetrics* out_metrics = nullptr);
 
+[[nodiscard]] bool EncodeAndVerifyRgba8ToBc7Fast(std::int32_t width,
+                                                 std::int32_t height,
+                                                 const std::uint8_t* rgba8,
+                                                 std::vector<std::uint8_t>& out_bc7,
+                                                 Bc7EncodeMetrics* out_metrics = nullptr);
+
 [[nodiscard]] bool AstcDiskCacheV2StoreAsyncAndFlush(const std::filesystem::path& cache_dir,
                                                      std::uint64_t h1,
                                                      std::uint64_t h2,
@@ -358,5 +365,7 @@ struct ShaderRecipeRecord {
                                          std::vector<ShaderRecipeRecord>& out_recipes);
 
 [[nodiscard]] bool VerifyDeferredShaderStatusAndAstcTexLock();
+[[nodiscard]] bool VerifyFrameIntervalSpikeTelemetry();
+[[nodiscard]] bool VerifyShaderBinaryCachePreloadSkipStat(const std::filesystem::path& cache_dir);
 
 } // namespace nemc::thunk

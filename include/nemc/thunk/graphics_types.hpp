@@ -48,6 +48,11 @@ struct GraphicsStats {
     std::uint64_t last_swap_us = 0;
     double avg_frame_ms = 0.0;
     double p95_frame_ms = 0.0;
+    double p99_frame_ms = 0.0;
+    double max_frame_ms = 0.0;
+    std::uint64_t spikes_gt_16ms = 0;
+    std::uint64_t spikes_gt_50ms = 0;
+    std::uint64_t spikes_gt_200ms = 0;
     std::uint64_t frames_captured = 0;
 };
 

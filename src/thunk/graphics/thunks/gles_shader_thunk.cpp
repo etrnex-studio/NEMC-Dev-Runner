@@ -283,6 +283,12 @@ bool EncodeAndVerifyRgba8ToBc7(std::int32_t width, std::int32_t height,
     return graphics::detail::VerifyEncodeRgba8ToBc7(width, height, rgba8, out_bc7, out_metrics);
 }
 
+bool EncodeAndVerifyRgba8ToBc7Fast(std::int32_t width, std::int32_t height,
+                                   const std::uint8_t* rgba8, std::vector<std::uint8_t>& out_bc7,
+                                   Bc7EncodeMetrics* out_metrics) {
+    return graphics::detail::VerifyEncodeRgba8ToBc7Fast(width, height, rgba8, out_bc7, out_metrics);
+}
+
 bool AstcDiskCacheV2StoreAsyncAndFlush(const std::filesystem::path& cache_dir,
                                       std::uint64_t h1, std::uint64_t h2,
                                       std::uint32_t astc_ifmt, std::int32_t width,
@@ -334,6 +340,14 @@ bool ShaderRecipeCacheLoad(const std::filesystem::path& file_path,
 
 bool VerifyDeferredShaderStatusAndAstcTexLock() {
     return graphics::detail::VerifyDeferredShaderStatusAndAstcTexLock();
+}
+
+bool VerifyFrameIntervalSpikeTelemetry() {
+    return graphics::detail::VerifyFrameIntervalSpikeTelemetry();
+}
+
+bool VerifyShaderBinaryCachePreloadSkipStat(const std::filesystem::path& cache_dir) {
+    return graphics::detail::VerifyShaderBinaryCachePreloadSkipStat(cache_dir);
 }
 
 } // namespace nemc::thunk

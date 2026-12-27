@@ -206,6 +206,7 @@ Result<DryLoadSummary> RuntimeEngine::PrepareAndLoad(const EngineOptions& opts) 
     effective_jit_cfg.graphics_backend = graphics_.get();
     if (!opts.enable_jit_disk_cache) effective_jit_cfg.jit_cache_dir.clear();
     else if (effective_jit_cfg.jit_cache_dir.empty()) effective_jit_cfg.jit_cache_dir = runtime_paths_.jit_cache_dir;
+    if (effective_jit_cfg.crash_report_dir.empty()) effective_jit_cfg.crash_report_dir = runtime_paths_.cache_root;
     cpu_ = jit::CreateCpuBackend(effective_jit_cfg);
     if (auto cpu_res = cpu_->Initialize(arena_, *thunks_, effective_jit_cfg); !cpu_res) return Result<DryLoadSummary>::Err(cpu_res.error());
     cpu_->SetAddressSymbolizer(linker_.get());

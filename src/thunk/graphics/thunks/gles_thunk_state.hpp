@@ -82,19 +82,38 @@ struct GraphicsThunkState {
         for (std::uint32_t i = 0; i < n; ++i) {
             const auto& e = sh->uniform_ring[i];
             const std::int32_t loc = e.location;
+            const std::int32_t raw_cnt = (e.count > 0U) ? static_cast<std::int32_t>(e.count) : 1;
+            const auto clamp_cnt = [&](std::int32_t comps) noexcept -> std::int32_t {
+                return std::clamp<std::int32_t>(raw_cnt, 1, 16 / comps);
+            };
             switch (static_cast<GlUniformRingOp>(e.op)) {
-                case kGlUniformOp1i: backend->GlUniform1i(loc, static_cast<std::int32_t>(e.words[0])); break;
-                case kGlUniformOp2i: backend->GlUniformIv(2, loc, 1, reinterpret_cast<const std::int32_t*>(e.words)); break;
-                case kGlUniformOp3i: backend->GlUniformIv(3, loc, 1, reinterpret_cast<const std::int32_t*>(e.words)); break;
-                case kGlUniformOp4i: backend->GlUniformIv(4, loc, 1, reinterpret_cast<const std::int32_t*>(e.words)); break;
-                case kGlUniformOp1f: backend->GlUniform1f(loc, std::bit_cast<float>(e.words[0])); break;
-                case kGlUniformOp2f: backend->GlUniform2f(loc, std::bit_cast<float>(e.words[0]), std::bit_cast<float>(e.words[1])); break;
-                case kGlUniformOp3f: backend->GlUniform3f(loc, std::bit_cast<float>(e.words[0]), std::bit_cast<float>(e.words[1]), std::bit_cast<float>(e.words[2])); break;
-                case kGlUniformOp4f: backend->GlUniform4f(loc, std::bit_cast<float>(e.words[0]), std::bit_cast<float>(e.words[1]), std::bit_cast<float>(e.words[2]), std::bit_cast<float>(e.words[3])); break;
-                case kGlUniformOp1ui: backend->GlUniformUiv(1, loc, 1, e.words); break;
-                case kGlUniformOp2ui: backend->GlUniformUiv(2, loc, 1, e.words); break;
-                case kGlUniformOp3ui: backend->GlUniformUiv(3, loc, 1, e.words); break;
-                case kGlUniformOp4ui: backend->GlUniformUiv(4, loc, 1, e.words); break;
+                case kGlUniformOp1i:
+                    if (const std::int32_t c = clamp_cnt(1); c == 1) backend->GlUniform1i(loc, static_cast<std::int32_t>(e.words[0]));
+                    else backend->GlUniformIv(1, loc, c, reinterpret_cast<const std::int32_t*>(e.words));
+                    break;
+                case kGlUniformOp2i: backend->GlUniformIv(2, loc, clamp_cnt(2), reinterpret_cast<const std::int32_t*>(e.words)); break;
+                case kGlUniformOp3i: backend->GlUniformIv(3, loc, clamp_cnt(3), reinterpret_cast<const std::int32_t*>(e.words)); break;
+                case kGlUniformOp4i: backend->GlUniformIv(4, loc, clamp_cnt(4), reinterpret_cast<const std::int32_t*>(e.words)); break;
+                case kGlUniformOp1f:
+                    if (const std::int32_t c = clamp_cnt(1); c == 1) backend->GlUniform1f(loc, std::bit_cast<float>(e.words[0]));
+                    else backend->GlUniformFv(1, loc, c, reinterpret_cast<const float*>(e.words));
+                    break;
+                case kGlUniformOp2f:
+                    if (const std::int32_t c = clamp_cnt(2); c == 1) backend->GlUniform2f(loc, std::bit_cast<float>(e.words[0]), std::bit_cast<float>(e.words[1]));
+                    else backend->GlUniformFv(2, loc, c, reinterpret_cast<const float*>(e.words));
+                    break;
+                case kGlUniformOp3f:
+                    if (const std::int32_t c = clamp_cnt(3); c == 1) backend->GlUniform3f(loc, std::bit_cast<float>(e.words[0]), std::bit_cast<float>(e.words[1]), std::bit_cast<float>(e.words[2]));
+                    else backend->GlUniformFv(3, loc, c, reinterpret_cast<const float*>(e.words));
+                    break;
+                case kGlUniformOp4f:
+                    if (const std::int32_t c = clamp_cnt(4); c == 1) backend->GlUniform4f(loc, std::bit_cast<float>(e.words[0]), std::bit_cast<float>(e.words[1]), std::bit_cast<float>(e.words[2]), std::bit_cast<float>(e.words[3]));
+                    else backend->GlUniformFv(4, loc, c, reinterpret_cast<const float*>(e.words));
+                    break;
+                case kGlUniformOp1ui: backend->GlUniformUiv(1, loc, clamp_cnt(1), e.words); break;
+                case kGlUniformOp2ui: backend->GlUniformUiv(2, loc, clamp_cnt(2), e.words); break;
+                case kGlUniformOp3ui: backend->GlUniformUiv(3, loc, clamp_cnt(3), e.words); break;
+                case kGlUniformOp4ui: backend->GlUniformUiv(4, loc, clamp_cnt(4), e.words); break;
                 case kGlUniformOpMat2: backend->GlUniformMatrixFv(2, loc, 1, e.transpose != 0, reinterpret_cast<const float*>(e.words)); break;
                 case kGlUniformOpMat3: backend->GlUniformMatrixFv(3, loc, 1, e.transpose != 0, reinterpret_cast<const float*>(e.words)); break;
                 case kGlUniformOpMat4: backend->GlUniformMatrixFv(4, loc, 1, e.transpose != 0, reinterpret_cast<const float*>(e.words)); break;

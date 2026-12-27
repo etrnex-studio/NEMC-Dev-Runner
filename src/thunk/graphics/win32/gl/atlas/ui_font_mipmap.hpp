@@ -5,6 +5,7 @@
 
 #ifdef _WIN32
 
+#include "thunk/graphics/spike_counters.hpp"
 #include "thunk/graphics/win32/gl/win32_dense_handles.hpp"
 #include "thunk/graphics/win32/gl/win32_gl_state_cache.hpp"
 #include "thunk/graphics/win32/gl/win32_gles_forwarder.hpp"
@@ -29,6 +30,8 @@ public:
     static constexpr std::uint32_t kGlMaxTextureMaxAnisotropyExt = 0x84FFU;
     static constexpr float kSharpenLodBias = -0.5f;
     static constexpr float kTargetAnisotropy = 4.0f;
+    static constexpr std::int32_t kMaxAutoMipLevel = 3;
+    static constexpr std::uint64_t kRegenCooldownFrames = 6ULL;
 
     [[nodiscard]] static constexpr bool IsDynamicTextAtlasSize(std::int32_t w, std::int32_t h) noexcept {
         return (w == 512 && h == 512) || (w == 1024 && h == 512) ||
@@ -99,6 +102,7 @@ public:
         linear_filter_set_ = {};
         disqualified_ = {};
         any_dirty_ = false;
+        any_cooldown_fallback_ = false;
         frame_id_ = 1;
     }
 
@@ -111,7 +115,7 @@ public:
             EraseCandidate(guest_tex);
             return;
         }
-        MarkCandidateDirty(guest_tex, ComputeFullMipLevels(w, h) - 1);
+        MarkCandidateDirty(guest_tex, std::min<std::int32_t>(ComputeFullMipLevels(w, h) - 1, kMaxAutoMipLevel), true);
     }
 
     [[nodiscard]] std::int32_t OnTexStorage2D(std::uint32_t target, std::uint32_t guest_tex,
@@ -124,9 +128,9 @@ public:
             EraseCandidate(guest_tex);
             return levels;
         }
-        const std::int32_t full_levels = ComputeFullMipLevels(w, h);
-        MarkCandidateDirty(guest_tex, full_levels - 1);
-        return full_levels;
+        const std::int32_t capped_levels = std::min<std::int32_t>(ComputeFullMipLevels(w, h), kMaxAutoMipLevel + 1);
+        MarkCandidateDirty(guest_tex, capped_levels - 1, true);
+        return capped_levels;
     }
 
     void OnTexSubImage2D(std::uint32_t target, std::uint32_t guest_tex, std::int32_t level) noexcept {
@@ -135,7 +139,13 @@ public:
         if (candidates_.empty()) return;
         if (auto* c = FindCandidate(guest_tex)) {
             c->dirty = true;
-            if (c->last_gen_frame != frame_id_ && linear_filter_set_.Contains(guest_tex)) any_dirty_ = true;
+            if (CanRegenNow(*c)) {
+                if (linear_filter_set_.Contains(guest_tex)) any_dirty_ = true;
+            } else if (c->upgraded && !c->sampling_level0_only) {
+                // Temporarily sample level 0 only during cooldown so new glyphs never read stale mips 1..3.
+                c->need_level0_fallback = true;
+                any_cooldown_fallback_ = true;
+            }
         }
     }
 
@@ -156,13 +166,20 @@ public:
             if (auto* c = FindCandidate(guest_tex)) {
                 if (!wants_linear) {
                     c->upgraded = false;
+                    c->need_level0_fallback = false;
+                    c->sampling_level0_only = false;
                 } else {
-                    if (c->dirty && c->last_gen_frame != frame_id_) any_dirty_ = true;
-                    if (c->upgraded && IsEnabled()) return static_cast<std::int32_t>(kGlLinearMipmapLinear);
+                    if (c->dirty && CanRegenNow(*c)) any_dirty_ = true;
+                    if (c->upgraded && !c->sampling_level0_only && !c->need_level0_fallback && IsEnabled()) {
+                        return static_cast<std::int32_t>(kGlLinearMipmapLinear);
+                    }
                 }
             }
         } else if (pname == kGlTextureMaxLevel && val == 0 && IsEnabled()) {
-            if (const auto* c = FindCandidate(guest_tex); c && c->upgraded) return c->max_mip_level;
+            if (const auto* c = FindCandidate(guest_tex);
+                c && c->upgraded && !c->sampling_level0_only && !c->need_level0_fallback) {
+                return c->max_mip_level;
+            }
         }
         return val;
     }
@@ -183,51 +200,72 @@ public:
         if (candidates_.empty()) { any_dirty_ = false; return; }
         any_dirty_ = false;
         for (const auto& c : candidates_) {
-            if (c.dirty && linear_filter_set_.Contains(c.guest_id)) { any_dirty_ = true; break; }
+            if (c.dirty && CanRegenNow(c) && linear_filter_set_.Contains(c.guest_id)) { any_dirty_ = true; break; }
         }
     }
 
     void FlushBeforeDraw(const Win32GlesForwarder& fwd,
                          Win32GlStateCache& state_cache,
                          const DenseHandleTable& tex_table) noexcept {
-        if (!any_dirty_ || !IsEnabled() || !fwd.glGenerateMipmap || !fwd.glBindTexture || !fwd.glTexParameteri) {
+        if ((!any_dirty_ && !any_cooldown_fallback_) || !IsEnabled() ||
+            !fwd.glGenerateMipmap || !fwd.glBindTexture || !fwd.glTexParameteri) {
             return;
         }
         const std::uint32_t prev_guest = state_cache.BoundTexGuestId(kGlTexture2D);
         const std::uint32_t prev_host = (prev_guest == 0) ? 0U : tex_table.Find(prev_guest);
         std::uint32_t cur_host = prev_host;
+        auto& sc = RenderFrameSpikeCounters::Current();
 
         for (auto& c : candidates_) {
-            if (!c.dirty || c.last_gen_frame == frame_id_ || !linear_filter_set_.Contains(c.guest_id)) continue;
             const std::uint32_t host_id = tex_table.Find(c.guest_id);
             if (host_id == 0) continue;
-            if (cur_host != host_id) { fwd.glBindTexture(kGlTexture2D, host_id); cur_host = host_id; }
-            fwd.glTexParameteri(kGlTexture2D, kGlTextureMaxLevel, c.max_mip_level);
-            fwd.glTexParameteri(kGlTexture2D, kGlTextureMinFilter, static_cast<std::int32_t>(kGlLinearMipmapLinear));
-            fwd.glGenerateMipmap(kGlTexture2D);
-            if (supports_lod_bias_ && fwd.glTexParameterf) {
-                fwd.glTexParameterf(kGlTexture2D, kGlTextureLodBias, kSharpenLodBias);
+            if (c.dirty && CanRegenNow(c) && linear_filter_set_.Contains(c.guest_id)) {
+                ScopedSpikeTimer timer(sc.mipmap_gen_ns);
+                ++sc.mipmap_gens;
+                if (cur_host != host_id) { fwd.glBindTexture(kGlTexture2D, host_id); cur_host = host_id; }
+                fwd.glTexParameteri(kGlTexture2D, kGlTextureMaxLevel, c.max_mip_level);
+                fwd.glTexParameteri(kGlTexture2D, kGlTextureMinFilter, static_cast<std::int32_t>(kGlLinearMipmapLinear));
+                fwd.glGenerateMipmap(kGlTexture2D);
+                if (supports_lod_bias_ && fwd.glTexParameterf) {
+                    fwd.glTexParameterf(kGlTexture2D, kGlTextureLodBias, kSharpenLodBias);
+                }
+                if (anisotropy_level_ > 1.0f && fwd.glTexParameterf) {
+                    fwd.glTexParameterf(kGlTexture2D, kGlTextureMaxAnisotropyExt, anisotropy_level_);
+                }
+                state_cache.InvalidateTexParamsById(c.guest_id);
+                c.dirty = false;
+                c.upgraded = true;
+                c.need_level0_fallback = false;
+                c.sampling_level0_only = false;
+                c.last_gen_frame = frame_id_;
+            } else if (c.need_level0_fallback && c.upgraded) {
+                if (cur_host != host_id) { fwd.glBindTexture(kGlTexture2D, host_id); cur_host = host_id; }
+                fwd.glTexParameteri(kGlTexture2D, kGlTextureMaxLevel, 0);
+                fwd.glTexParameteri(kGlTexture2D, kGlTextureMinFilter, static_cast<std::int32_t>(kGlLinear));
+                state_cache.InvalidateTexParamsById(c.guest_id);
+                c.need_level0_fallback = false;
+                c.sampling_level0_only = true;
             }
-            if (anisotropy_level_ > 1.0f && fwd.glTexParameterf) {
-                fwd.glTexParameterf(kGlTexture2D, kGlTextureMaxAnisotropyExt, anisotropy_level_);
-            }
-            state_cache.InvalidateTexParamsById(c.guest_id);
-            c.dirty = false;
-            c.upgraded = true;
-            c.last_gen_frame = frame_id_;
         }
         if (cur_host != prev_host) fwd.glBindTexture(kGlTexture2D, prev_host);
         any_dirty_ = false;
+        any_cooldown_fallback_ = false;
     }
 
 private:
     struct Candidate {
         std::uint32_t guest_id = 0;
-        std::int32_t max_mip_level = 9;
+        std::int32_t max_mip_level = kMaxAutoMipLevel;
         bool dirty = false;
         bool upgraded = false;
+        bool need_level0_fallback = false;
+        bool sampling_level0_only = false;
         std::uint64_t last_gen_frame = 0;
     };
+
+    [[nodiscard]] bool CanRegenNow(const Candidate& c) const noexcept {
+        return c.last_gen_frame == 0ULL || (frame_id_ >= c.last_gen_frame + kRegenCooldownFrames);
+    }
 
     Candidate* FindCandidate(std::uint32_t guest_id) noexcept {
         for (auto& c : candidates_) { if (c.guest_id == guest_id) return &c; }
@@ -246,15 +284,21 @@ private:
         disqualified_.Set(guest_id, true);
         EraseCandidate(guest_id);
     }
-    void MarkCandidateDirty(std::uint32_t guest_id, std::int32_t max_mip_level) {
+    void MarkCandidateDirty(std::uint32_t guest_id, std::int32_t max_mip_level, bool reset_storage) {
         if (auto* c = FindCandidate(guest_id)) {
             c->max_mip_level = max_mip_level;
             c->dirty = true;
-            if (c->last_gen_frame != frame_id_ && linear_filter_set_.Contains(guest_id)) any_dirty_ = true;
+            if (reset_storage) {
+                c->upgraded = false;
+                c->need_level0_fallback = false;
+                c->sampling_level0_only = false;
+                c->last_gen_frame = 0ULL;
+            }
+            if (CanRegenNow(*c) && linear_filter_set_.Contains(guest_id)) any_dirty_ = true;
             return;
         }
         if (candidates_.size() >= 64U) return;
-        candidates_.push_back(Candidate{guest_id, max_mip_level, true, false, 0ULL});
+        candidates_.push_back(Candidate{guest_id, max_mip_level, true, false, false, false, 0ULL});
         if (linear_filter_set_.Contains(guest_id)) any_dirty_ = true;
     }
 
@@ -262,6 +306,7 @@ private:
     bool supports_lod_bias_ = false;
     float anisotropy_level_ = 1.0f;
     bool any_dirty_ = false;
+    bool any_cooldown_fallback_ = false;
     std::uint64_t frame_id_ = 1;
     std::vector<Candidate> candidates_;
     DenseFlagSet linear_filter_set_;

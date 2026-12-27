@@ -4,10 +4,12 @@
 #pragma once
 
 #include "nemc/common/atomic_file.hpp"
+#include "nemc/common/host_thread_qos.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -16,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -42,11 +45,50 @@ public:
     static constexpr std::size_t kMaxRecipes = 4096U;
     static constexpr std::size_t kMaxStageBytes = 512ULL * 1024;
 
+    ShaderRecipeCache() = default;
+    ~ShaderRecipeCache() { ShutdownAsync(); }
+
+    ShaderRecipeCache(const ShaderRecipeCache&) = delete;
+    ShaderRecipeCache& operator=(const ShaderRecipeCache&) = delete;
+
     void Clear() {
         std::lock_guard lk(mu_);
         recipes_.clear();
         seen_keys_.clear();
         dirty_ = false;
+        ++record_gen_;
+        dirty_flag_.store(false, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool IsDirty() const noexcept { return dirty_flag_.load(std::memory_order_acquire); }
+
+    void RequestAsyncCheckpoint(const std::filesystem::path& path) {
+        if (path.empty() || !IsDirty()) return;
+        {
+            std::lock_guard lk(async_mu_);
+            if (async_stopping_) return;
+            ckpt_path_ = path;
+            ckpt_requested_ = true;
+            if (!ckpt_thread_.joinable()) {
+                ckpt_thread_ = std::thread([this]() { CheckpointWorkerMain(); });
+            }
+        }
+        async_cv_.notify_one();
+    }
+
+    void ShutdownAsync() noexcept {
+        std::lock_guard lifecycle_lk(lifecycle_mu_);
+        std::thread to_join;
+        {
+            std::lock_guard lk(async_mu_);
+            async_stopping_ = true;
+            to_join = std::move(ckpt_thread_);
+        }
+        async_cv_.notify_all();
+        if (to_join.joinable()) to_join.join();
+        std::lock_guard lk(async_mu_);
+        async_stopping_ = false;
+        ckpt_requested_ = false;
     }
 
     [[nodiscard]] std::size_t Count() const noexcept {
@@ -74,6 +116,8 @@ public:
         seen_keys_.insert(rk);
         recipes_.push_back(ShaderRecipeEntry{h1, h2, std::move(stages), std::move(attribs)});
         dirty_ = true;
+        ++record_gen_;
+        dirty_flag_.store(true, std::memory_order_release);
         return true;
     }
 
@@ -164,16 +208,20 @@ public:
         recipes_ = std::move(loaded);
         seen_keys_ = std::move(keys);
         dirty_ = false;
+        ++record_gen_;
+        dirty_flag_.store(false, std::memory_order_release);
         return true;
     }
 
     [[nodiscard]] bool SaveToFile(const std::filesystem::path& path, bool only_if_dirty = true) {
         std::vector<ShaderRecipeEntry> snap;
+        std::uint64_t snap_gen = 0;
         {
             std::lock_guard lk(mu_);
             if (only_if_dirty && !dirty_) return true;
             if (recipes_.empty()) return true;
             snap = recipes_;
+            snap_gen = record_gen_;
         }
 
         // Deduplicate shader stages across programs to keep shader_recipes.bin compact (~300 KB).
@@ -255,11 +303,31 @@ public:
             return false;
         }
         std::lock_guard lk(mu_);
-        dirty_ = false;
+        if (record_gen_ == snap_gen) {
+            dirty_ = false;
+            dirty_flag_.store(false, std::memory_order_release);
+        }
         return true;
     }
 
 private:
+    void CheckpointWorkerMain() noexcept {
+        (void)nemc::ApplyCurrentThreadQos(nemc::ThreadQosTier::BackgroundUtility);
+        while (true) {
+            std::filesystem::path path;
+            {
+                std::unique_lock lk(async_mu_);
+                async_cv_.wait(lk, [this]() { return async_stopping_ || ckpt_requested_; });
+                if (async_stopping_ && !ckpt_requested_) return;
+                if (!ckpt_requested_) continue;
+                ckpt_requested_ = false;
+                path = ckpt_path_;
+            }
+            try { (void)SaveToFile(path, true); } catch (...) {}
+            std::lock_guard lk(async_mu_);
+            if (async_stopping_ && !ckpt_requested_) return;
+        }
+    }
     static constexpr char kMagic[8] = {'N', 'E', 'M', 'C', 'S', 'H', 'R', '1'};
 
     struct Header {
@@ -340,7 +408,16 @@ private:
     std::vector<ShaderRecipeEntry> recipes_;
     std::unordered_set<RecipeKey, RecipeKeyHash> seen_keys_;
     bool dirty_ = false;
+    std::uint64_t record_gen_ = 0;
+    std::atomic<bool> dirty_flag_{false};
     std::atomic<std::uint64_t> tmp_seq_{0};
+    std::mutex lifecycle_mu_;
+    std::mutex async_mu_;
+    std::condition_variable async_cv_;
+    std::filesystem::path ckpt_path_;
+    bool ckpt_requested_ = false;
+    bool async_stopping_ = false;
+    std::thread ckpt_thread_;
 };
 
 } // namespace nemc::thunk::graphics::detail

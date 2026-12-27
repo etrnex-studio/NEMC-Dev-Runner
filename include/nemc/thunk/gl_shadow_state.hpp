@@ -51,7 +51,7 @@ inline constexpr std::uint32_t kGlShadowCapSampleCovBit = 8U;      // 0x80A0 GL_
 inline constexpr std::uint32_t kGlShadowCapRasterDiscardBit = 9U;  // 0x8C89 GL_RASTERIZER_DISCARD
 inline constexpr std::uint32_t kGlShadowCapPrimRestartBit = 10U;   // 0x8D69 GL_PRIMITIVE_RESTART_FIXED_INDEX
 
-// Opcodes for lock-free Guest->Host uniform ring entries (count==1 fire-and-forget updates).
+// Opcodes for lock-free Guest->Host uniform ring entries (scalars, small vec arrays, mat2/3/4).
 enum GlUniformRingOp : std::uint8_t {
     kGlUniformOpNone = 0,
     kGlUniformOp1i = 1, kGlUniformOp2i = 2, kGlUniformOp3i = 3, kGlUniformOp4i = 4,
@@ -74,12 +74,13 @@ static_assert(sizeof(GlAttribPtrShadow) == 32U, "GlAttribPtrShadow must be 32B")
 struct GlUniformRingEntry {
     std::uint8_t op;          // +0x00 GlUniformRingOp
     std::uint8_t transpose;   // +0x01
-    std::uint16_t pad0;       // +0x02
+    std::uint16_t count;      // +0x02 element count (0 treated as 1; vec arrays up to 16/comps)
     std::int32_t location;    // +0x04
     std::uint64_t pad1;       // +0x08
-    std::uint32_t words[16];  // +0x10 (64B payload: scalars, vecs, or mat2/3/4)
+    std::uint32_t words[16];  // +0x10 (64B payload: scalars, vec arrays, or mat2/3/4)
 };
 static_assert(sizeof(GlUniformRingEntry) == 80U, "GlUniformRingEntry must be 80B");
+static_assert(offsetof(GlUniformRingEntry, count) == 2U, "GlUniformRingEntry::count must be at +2");
 
 [[nodiscard]] constexpr std::uint64_t GlShadowCapMask(std::uint32_t cap) noexcept {
     switch (cap) {

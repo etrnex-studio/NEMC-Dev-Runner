@@ -99,6 +99,7 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
     const std::uint64_t boot_ticks_before_run = summary.boot.total_ticks;
     const std::uint64_t boot_thunks_before_run = summary.boot.total_thunk_calls;
     const auto run_wall_start = std::chrono::steady_clock::now();
+    const auto run_fs_start = std::filesystem::file_time_type::clock::now();
     std::uint64_t js_cb_handle = 0;
 
     constexpr int kLoadingSwapPacingFps = 250; // 4 ms swap pacing during boot/loading (down from 16 ms).
@@ -115,7 +116,8 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
     const auto finalize_telemetry = [&]() {
         detail::FinalizeRunTelemetry(
             summary, graphics_.get(), cpu_.get(), thunks_.get(), asset_store_.get(), jvm_.get(),
-            js_cb_handle, boot_ticks_before_run, boot_thunks_before_run, run_wall_start);
+            js_cb_handle, boot_ticks_before_run, boot_thunks_before_run, run_wall_start,
+            runtime_paths_.cache_root, run_fs_start);
     };
 
     if (!summary.boot.live_jit_enabled || !summary.boot.first_stop_reason.empty()) {
@@ -307,6 +309,7 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
         if (summary.reached_hud_screen && !hud_jit_notified) {
             hud_jit_notified = true;
             if (cpu_) cpu_->NotifyHudScreenReached();
+            if (graphics_) graphics_->NotifyHudScreenReached();
             if (asset_store_) asset_store_->TrimAfterHud();
             thunk::ClearAstcRgbaLruCache();
             if (graphics_ && active_swap_cap_fps != 0) {

@@ -46,6 +46,7 @@ public:
     bool IsTextInputActive() const noexcept override;
     void SetLoadingSwapPacing(bool enabled) noexcept override;
     void SetLobbySwapPacing(bool active, int max_fps = 120) noexcept override;
+    void NotifyHudScreenReached() noexcept override { frame_timing_.NotifyHudReached(); }
     void SetUiFontMipmapsEnabled(bool enabled) noexcept override;
     void BindGlShadowState(GlShadowState* s) noexcept override;
     bool IsPrimaryLiveContextOnCurrentThread() const noexcept override;

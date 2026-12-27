@@ -32,6 +32,7 @@ inline void EmitUniformRingCommitAndTail(Arm64Emitter& e,
                                          Label& elide_neg,
                                          GlUniformRingOp op,
                                          bool has_transpose_w2,
+                                         bool has_count_w1,
                                          ThunkId slow_id) {
     e.MovzW(12, static_cast<std::uint16_t>(op));
     e.StrbImm(12, 11, 0);
@@ -43,6 +44,8 @@ inline void EmitUniformRingCommitAndTail(Arm64Emitter& e,
     } else {
         e.StrbImm(31, 11, 1);
     }
+    e.StrbImm(has_count_w1 ? 1U : 31U, 11, 2);
+    e.StrbImm(31, 11, 3);
     e.StrWImm(0, 11, 4);
     e.AddWImm(10, 10, 1);
     e.StrWImm(10, 9, static_cast<std::uint32_t>(kGlShadowOffRingCount));
@@ -72,7 +75,7 @@ inline void EmitInlineUniformIntRegs(ThunkTable& t, const char* sym, GlUniformRi
     Label slow, elide_neg;
     EmitUniformRingPrelude(e, slow, elide_neg);
     for (std::uint32_t i = 0; i < comps; ++i) e.StrWImm(1U + i, 11, 0x10U + i * 4U);
-    EmitUniformRingCommitAndTail(e, slow, elide_neg, op, false, slow_id);
+    EmitUniformRingCommitAndTail(e, slow, elide_neg, op, false, false, slow_id);
     (void)t.RegisterInlineArm64(sym, "libGLESv2.so", e.Code());
 }
 
@@ -86,7 +89,7 @@ inline void EmitInlineUniformFloatRegs(ThunkTable& t, const char* sym, GlUniform
         e.FmovWFromS(14, i);
         e.StrWImm(14, 11, 0x10U + i * 4U);
     }
-    EmitUniformRingCommitAndTail(e, slow, elide_neg, op, false, slow_id);
+    EmitUniformRingCommitAndTail(e, slow, elide_neg, op, false, false, slow_id);
     (void)t.RegisterInlineArm64(sym, "libGLESv2.so", e.Code());
 }
 
@@ -94,17 +97,31 @@ inline void EmitInlineUniformVecPtr(ThunkTable& t, const char* sym, GlUniformRin
     const ThunkId slow_id = t.FindThunkId(sym);
     if (slow_id == 0) return;
     Arm64Emitter e;
-    Label slow, elide_neg;
+    Label slow, elide_neg, copy_loop;
     e.CmpWImm(1, 1);
-    e.BCond(Cond::NE, slow);
+    e.BCond(Cond::LT, slow);
+    e.CmpWImm(1, 16U / comps);
+    e.BCond(Cond::GT, slow);
     e.CmpXImm(2, 16, true); // reject null or bogus pointers < 0x10000
     e.BCond(Cond::LO, slow);
     EmitUniformRingPrelude(e, slow, elide_neg);
-    for (std::uint32_t i = 0; i < comps; ++i) {
-        e.LdrWImm(14, 2, i * 4U);
-        e.StrWImm(14, 11, 0x10U + i * 4U);
+    e.MovW(13, 1); // zero-extend w1 (count in [1..16/comps]) into x13
+    if (comps == 2U) {
+        e.LslXImm(13, 13, 1);
+    } else if (comps == 3U) {
+        e.MovzX(12, 3);
+        e.MulX(13, 13, 12);
+    } else if (comps == 4U) {
+        e.LslXImm(13, 13, 2);
     }
-    EmitUniformRingCommitAndTail(e, slow, elide_neg, op, false, slow_id);
+    e.MovX(12, 2);
+    e.AddXImm(15, 11, 0x10U);
+    e.Bind(copy_loop);
+    e.LdrWPost(14, 12, 4);
+    e.StrWPost(14, 15, 4);
+    e.SubsXImm(13, 13, 1);
+    e.BCond(Cond::NE, copy_loop);
+    EmitUniformRingCommitAndTail(e, slow, elide_neg, op, false, true, slow_id);
     (void)t.RegisterInlineArm64(sym, "libGLESv2.so", e.Code());
 }
 
@@ -127,7 +144,7 @@ inline void EmitInlineUniformMatPtr(ThunkTable& t, const char* sym, GlUniformRin
         e.LdrWImm(14, 3, w * 4U);
         e.StrWImm(14, 11, 0x10U + w * 4U);
     }
-    EmitUniformRingCommitAndTail(e, slow, elide_neg, op, true, slow_id);
+    EmitUniformRingCommitAndTail(e, slow, elide_neg, op, true, false, slow_id);
     (void)t.RegisterInlineArm64(sym, "libGLESv2.so", e.Code());
 }
 

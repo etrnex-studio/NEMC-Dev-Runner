@@ -101,6 +101,20 @@ inline std::vector<std::uint8_t>& ThreadLocalDecodeRgbaScratch() {
     return buf;
 }
 
+// Resets stale ASTC format lock on level 0 for GL_TEXTURE_2D so reused 2D texture IDs never force CPU BC7.
+// Cubemap faces preserve their shared lock regardless of face upload order (cleared on glDeleteTextures).
+inline std::uint32_t ResolveAstcTexModeForUpload(DenseHandleTable& astc_tex_mode,
+                                                 std::uint32_t target,
+                                                 std::int32_t level,
+                                                 std::uint32_t guest_tex) noexcept {
+    if (guest_tex == 0) return 0U;
+    if (level == 0 && target == 0x0DE1U) {
+        astc_tex_mode.Erase(guest_tex);
+        return 0U;
+    }
+    return astc_tex_mode.Find(guest_tex);
+}
+
 inline void BridgeCompressedTexImage2D(Win32GlesBridge& b, std::uint32_t target, std::int32_t level,
                                        std::uint32_t ifmt, std::int32_t w, std::int32_t h,
                                        std::int32_t border, std::int32_t image_size,
@@ -111,7 +125,7 @@ inline void BridgeCompressedTexImage2D(Win32GlesBridge& b, std::uint32_t target,
         const std::uint32_t guest_tex = b.state_cache.BoundTexGuestId(target);
         const bool can_bptc = b.wgl_supports_bptc && (b.fwd.ext.glCompressedTexImage2D != nullptr);
         // 3-state per-texture format lock (0=Unknown, 1=Rgba8, 2=Bc7) prevents mixed-format mips/cubemaps.
-        const std::uint32_t mode = (guest_tex != 0) ? b.astc_tex_mode.Find(guest_tex) : 0U;
+        const std::uint32_t mode = ResolveAstcTexModeForUpload(b.astc_tex_mode, target, level, guest_tex);
         const bool allow_new_bc7 = (mode == 0U && can_bptc && level == 0);
         const bool locked_bc7 = (mode == 2U && can_bptc);
         if (allow_new_bc7 || locked_bc7) {

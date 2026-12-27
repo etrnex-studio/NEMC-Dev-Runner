@@ -82,19 +82,19 @@ public:
             buf_streamer.ProbeCaps(fwd, translate_glsl_es);
             state_cache.Reset();
             ui_font_mip.ResetContext();
-            astc_tex_mode = {};
+            shader_cache.ClearPendingHarvests(); astc_tex_mode = {};
             if (fwd.glActiveTexture) { fwd.glActiveTexture(0x84C0U); (void)state_cache.ShouldSetActiveTexture(0x84C0U); }
             loc_cache.Clear();
             viewport_dirty.store(false, std::memory_order_relaxed);
             active_win_tid.store(cur_tid, std::memory_order_release);
         } else if (active_win_tid.load(std::memory_order_relaxed) == cur_tid || active_guest_ctx == guest_ctx) {
             const bool cur_live = active && active_win_tid.load(std::memory_order_relaxed) == cur_tid;
-            if (cur_live) DrainDeferredDeletes();
+            if (cur_live) { DrainDeferredDeletes(); shader_cache.HarvestAllReadyAndClear(fwd, shader_counters); }
             elided_calls_mirror.store(state_cache.ElidedCalls(), std::memory_order_relaxed);
             buf_streamer.Reset(fwd, cur_live);
             state_cache.Reset();
             ui_font_mip.ResetContext();
-            astc_tex_mode = {};
+            shader_cache.ClearPendingHarvests(); astc_tex_mode = {};
             loc_cache.Clear();
             { std::lock_guard dlk(deferred_mu_); deferred_deletes_.clear(); has_deferred_deletes_.store(false, std::memory_order_release); }
             active_win_tid.store(0, std::memory_order_release);
@@ -105,7 +105,7 @@ public:
 
     void BumpForwarded() noexcept { BumpSingleWriter(forwarded_calls); }
     void SyncElidedMirror() noexcept { elided_calls_mirror.store(state_cache.ElidedCalls(), std::memory_order_relaxed); }
-    void OnSwapBuffersLive() { DrainDeferredDeletes(); SyncViewportDirty(); SyncElidedMirror(); ui_font_mip.OnFrameEnd(); }
+    void OnSwapBuffersLive() { DrainDeferredDeletes(); SyncViewportDirty(); SyncElidedMirror(); ui_font_mip.OnFrameEnd(); shader_cache.HarvestOnePending(fwd, shader_counters); }
     void FlushUiFontMipmapsBeforeDraw() noexcept { ui_font_mip.FlushBeforeDraw(fwd, state_cache, obj_tables_[static_cast<std::size_t>(GlObjectKind::Texture)]); }
 
     template <typename Fn, typename... Args>
