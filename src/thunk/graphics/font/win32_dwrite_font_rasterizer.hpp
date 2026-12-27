@@ -48,6 +48,71 @@ private:
     T* ptr_ = nullptr;
 };
 
+template <typename T>
+[[nodiscard]] inline ComPtr<T> RetainComPtr(T* raw) noexcept {
+    ComPtr<T> out;
+    if (raw) {
+        raw->AddRef();
+        out.Reset(raw);
+    }
+    return out;
+}
+
+struct FaceVerticalMetrics {
+    int tight_ascent_px = 0;
+    int tight_descent_px = 0;
+    int tight_height_px = 1;
+    int natural_ascent_px = 0;
+    int natural_descent_px = 0;
+    int natural_height_px = 1;
+    bool valid = false;
+};
+
+[[nodiscard]] inline FaceVerticalMetrics ComputeVerticalMetricsForFace(IDWriteFontFace* face,
+                                                                       float font_px) noexcept {
+    FaceVerticalMetrics out{};
+    if (!face) return out;
+    DWRITE_FONT_METRICS fm{};
+    face->GetMetrics(&fm);
+    if (fm.designUnitsPerEm == 0) return out;
+    const float scale = font_px / static_cast<float>(fm.designUnitsPerEm);
+    out.natural_ascent_px = std::max<int>(1, static_cast<int>(std::ceil(static_cast<float>(fm.ascent) * scale)));
+    out.natural_descent_px = std::max<int>(0, static_cast<int>(std::ceil(static_cast<float>(fm.descent) * scale)));
+    const float nat_total = static_cast<float>(fm.ascent + fm.descent + std::max<INT16>(0, fm.lineGap)) * scale;
+    out.natural_height_px = std::max<int>(out.natural_ascent_px + out.natural_descent_px,
+                                          static_cast<int>(std::ceil(nat_total)));
+
+    float asc_px = 0.0f, desc_px = 0.0f;
+    const void* tbl_data = nullptr;
+    UINT32 tbl_size = 0;
+    void* tbl_ctx = nullptr;
+    BOOL exists = FALSE;
+    if (SUCCEEDED(face->TryGetFontTable(DWRITE_MAKE_OPENTYPE_TAG('O', 'S', '/', '2'),
+                                        &tbl_data, &tbl_size, &tbl_ctx, &exists)) &&
+        exists && tbl_data && tbl_size >= 72U) {
+        const auto* b = static_cast<const std::uint8_t*>(tbl_data);
+        const auto typo_asc = static_cast<std::int16_t>((static_cast<std::uint16_t>(b[68]) << 8) | b[69]);
+        const auto typo_desc = static_cast<std::int16_t>((static_cast<std::uint16_t>(b[70]) << 8) | b[71]);
+        const int pos_desc = (typo_desc < 0) ? -static_cast<int>(typo_desc) : static_cast<int>(typo_desc);
+        if (typo_asc > 0 && pos_desc >= 0 && (static_cast<int>(typo_asc) + pos_desc) > 0) {
+            asc_px = static_cast<float>(typo_asc) * scale;
+            desc_px = static_cast<float>(pos_desc) * scale;
+        }
+    }
+    if (tbl_ctx) face->ReleaseFontTable(tbl_ctx);
+    if (asc_px <= 0.0f) {
+        const float raw_asc = static_cast<float>(fm.ascent) * scale;
+        const float cap_h = static_cast<float>(fm.capHeight) * scale;
+        asc_px = (cap_h > 0.0f && raw_asc > cap_h * 1.22f) ? (cap_h * 1.18f) : raw_asc;
+        desc_px = static_cast<float>(fm.descent) * scale;
+    }
+    out.tight_ascent_px = std::max<int>(1, static_cast<int>(std::ceil(asc_px)));
+    out.tight_descent_px = std::max<int>(0, static_cast<int>(std::ceil(desc_px)));
+    out.tight_height_px = std::max<int>(1, out.tight_ascent_px + out.tight_descent_px);
+    out.valid = true;
+    return out;
+}
+
 [[nodiscard]] inline bool IsWin32GdiFontInstalled(const wchar_t* face_name) noexcept {
     if (!face_name || face_name[0] == L'\0') return false;
     HDC hdc = ::CreateCompatibleDC(nullptr);
@@ -199,9 +264,10 @@ private:
 class GrayscaleTextRenderer final : public IDWriteTextRenderer {
 public:
     GrayscaleTextRenderer(IDWriteFactory2* factory, std::vector<std::uint8_t>& cov,
+                          std::vector<std::uint8_t>& alpha_scratch,
                           int width, int height, float x_offset, float y_offset) noexcept
-        : factory_(factory), cov_(cov), width_(width), height_(height),
-          x_offset_(x_offset), y_offset_(y_offset) {}
+        : factory_(factory), cov_(cov), alpha_scratch_(alpha_scratch),
+          width_(width), height_(height), x_offset_(x_offset), y_offset_(y_offset) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) noexcept override {
         if (!ppv) return E_POINTER;
@@ -270,7 +336,7 @@ private:
     ULONG ref_count_ = 1;
     IDWriteFactory2* factory_ = nullptr;
     std::vector<std::uint8_t>& cov_;
-    std::vector<std::uint8_t> alpha_scratch_;
+    std::vector<std::uint8_t>& alpha_scratch_;
     int width_ = 0;
     int height_ = 0;
     float x_offset_ = 0.0f;

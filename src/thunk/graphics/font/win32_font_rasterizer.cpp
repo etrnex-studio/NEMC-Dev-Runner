@@ -123,7 +123,11 @@ public:
             out_height = (req.max_height > 0) ? static_cast<std::uint32_t>(req.max_height) : 0U;
             return;
         }
+        const float px = graphics::font::detail::ClampFontSizePx(req.font_size);
         const std::wstring face = graphics::font::detail::ResolveGdiFontFace(req.font_name);
+        auto mkey = graphics::font::detail::MakeFontMeasureCacheKey(face, req, px);
+        if (measure_cache_.Get(mkey, out_width, out_height)) return;
+
         const std::wstring wide = nemc::Utf8ToWide(req.text);
         ScopedDc dc(::CreateCompatibleDC(nullptr));
         ScopedGdiObj<HFONT> font(dc ? CreateGdiFont(req, face) : nullptr);
@@ -140,6 +144,7 @@ public:
             std::clamp<int>(req.max_width > 0 ? req.max_width : (text_w + pad * 2), 1, 4096));
         out_height = static_cast<std::uint32_t>(
             std::clamp<int>(req.max_height > 0 ? req.max_height : (text_h + pad * 2), 1, 4096));
+        measure_cache_.Put(std::move(mkey), out_width, out_height);
     }
 
     FontBitmap RasterizeCodepoint(std::uint32_t codepoint, float font_size_px) const override {
@@ -162,10 +167,15 @@ public:
 
         const float px = graphics::font::detail::ClampFontSizePx(req.font_size);
         const std::wstring face = graphics::font::detail::ResolveGdiFontFace(req.font_name);
-        auto lru_key = graphics::font::detail::MakeGlyphBitmapCacheKey(face, req, px);
-        FontBitmap cached_bmp{};
-        if (glyph_lru_.Get(lru_key, cached_bmp)) {
-            return cached_bmp;
+        auto cov_key = graphics::font::detail::MakeGlyphCoverageCacheKey(face, req, px);
+        if (auto cached_mask = coverage_lru_.Get(cov_key)) {
+            FontBitmap bmp{};
+            bmp.width = cached_mask->width;
+            bmp.height = cached_mask->height;
+            bmp.used_host_font = cached_mask->used_host_font;
+            graphics::font::detail::CompositeCoverageToRgba(
+                cached_mask->coverage, bmp.width, bmp.height, req, bmp.rgba, /*apply_contrast=*/true);
+            return bmp;
         }
 
         const std::wstring wide = nemc::Utf8ToWide(req.text);
@@ -219,25 +229,33 @@ public:
 
         const auto* src = static_cast<const std::uint8_t*>(bits);
         const std::size_t npix = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
-        std::vector<std::uint8_t> cov(npix);
+        auto mask = std::make_shared<graphics::font::detail::CachedCoverageMask>();
+        mask->width = static_cast<std::uint32_t>(w);
+        mask->height = static_cast<std::uint32_t>(h);
+        mask->used_host_font = true;
+        mask->coverage.resize(npix);
         for (std::size_t i = 0; i < npix; ++i) {
             const std::uint32_t b = src[i * 4ULL + 0];
             const std::uint32_t g = src[i * 4ULL + 1];
             const std::uint32_t r = src[i * 4ULL + 2];
-            cov[i] = static_cast<std::uint8_t>((r + g + b + 1U) / 3U);
+            mask->coverage[i] = static_cast<std::uint8_t>((r + g + b + 1U) / 3U);
         }
 
+        measure_cache_.Put(graphics::font::detail::ToMeasureCacheKey(cov_key), mask->width, mask->height);
+        coverage_lru_.Put(std::move(cov_key), mask);
+
         FontBitmap bmp{};
-        bmp.width = static_cast<std::uint32_t>(w);
-        bmp.height = static_cast<std::uint32_t>(h);
+        bmp.width = mask->width;
+        bmp.height = mask->height;
         bmp.used_host_font = true;
-        graphics::font::detail::CompositeCoverageToRgba(cov, bmp.width, bmp.height, req, bmp.rgba, /*apply_contrast=*/true);
-        glyph_lru_.Put(std::move(lru_key), bmp);
+        graphics::font::detail::CompositeCoverageToRgba(
+            mask->coverage, bmp.width, bmp.height, req, bmp.rgba, /*apply_contrast=*/true);
         return bmp;
     }
 
 private:
-    graphics::font::detail::GlyphBitmapLruCache glyph_lru_;
+    graphics::font::detail::GlyphCoverageLruCache coverage_lru_;
+    graphics::font::detail::FontMeasureLruCache measure_cache_;
 
     static void MeasureGdiExtent(HDC hdc, const std::wstring& wide,
                                  const FontRasterizeRequest& req, int pad,

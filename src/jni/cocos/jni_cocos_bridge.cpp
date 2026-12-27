@@ -6,6 +6,7 @@
 #include "nemc/common/log.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 
 namespace nemc::jni {
@@ -42,6 +43,20 @@ char MapAndroidKeyCodeToAscii(std::int32_t key_code, std::uint32_t meta_state) n
 void FakeJvm::SetCocosNativeCallbacks(const CocosNativeCallbacks& cbs) {
     std::lock_guard<std::mutex> lock(impl_->mu);
     impl_->cocos_cbs = cbs;
+    if (cbs.font_init_bitmap_dc == 0) {
+        if (auto cit = impl_->classes_by_name.find("com/mojang/minecraftpe/CocosUIMTextFont");
+            cit != impl_->classes_by_name.end()) {
+            auto& fields = impl_->objects[cit->second].fields;
+            if (auto fit = fields.find("__nemc_font_transfer_arr");
+                fit != fields.end() && fit->second != 0 && fields["__nemc_font_transfer_busy"] == 0) {
+                if (auto oit = impl_->objects.find(fit->second); oit != impl_->objects.end()) {
+                    oit->second.ref_count = 1;
+                }
+                impl_->DeleteRefLocked(fit->second);
+                fit->second = 0;
+            }
+        }
+    }
 }
 
 void FakeJvm::SetCocosExtraCallbacks(GuestAddr cclive_on_notify,
@@ -313,6 +328,8 @@ bool FakeJvm::Impl::TryHandleCocosPrimCallLocked(std::uint64_t receiver_id,
 }
 
 void FakeJvm::Impl::ExecuteCocosFontBitmapTask(const PendingCocosFontTask& task) {
+    constexpr std::size_t kMinReusableFontBytes = 4096U;
+    constexpr std::size_t kMaxReusableFontBytes = 512ULL * 1024ULL;
     const float font_px = std::clamp(static_cast<float>(task.font_size > 0 ? task.font_size : 24), 4.0f, 256.0f);
     const thunk::IFontRasterizer* rasterizer = nullptr;
     {
@@ -337,24 +354,70 @@ void FakeJvm::Impl::ExecuteCocosFontBitmapTask(const PendingCocosFontTask& task)
         bmp = rasterizer->RasterizeCodepoint(task.codepoint, font_px);
     }
 
+    const std::uint32_t needed_bytes = (!bmp.rgba.empty() && bmp.width > 0 && bmp.height > 0)
+        ? static_cast<std::uint32_t>(bmp.rgba.size()) : 0U;
+    if (needed_bytes == 0U) {
+        bmp.width = 0;
+        bmp.height = 0;
+    }
+
     std::uint64_t byte_arr = 0;
     std::uint64_t font_cls = 0;
     GuestAddr init_dc_fn = 0;
     GuestAddr env_va = 0;
+    bool using_reused = false;
     {
         std::lock_guard<std::mutex> lock(mu);
         font_cls = FindOrCreateClassLocked("com/mojang/minecraftpe/CocosUIMTextFont");
         init_dc_fn = cocos_cbs.font_init_bitmap_dc;
         env_va = jni_env_ptr;
-        if (!bmp.rgba.empty() && bmp.width > 0 && bmp.height > 0) {
-            byte_arr = CreateArrayLocked(JniObjKind::ByteArray, static_cast<std::uint32_t>(bmp.rgba.size()), 1);
-            if (byte_arr != 0) {
-                (void)arena.WriteBytes(objects[byte_arr].guest_data, bmp.rgba.data(), bmp.rgba.size());
+        auto& cls_fields = objects[font_cls].fields;
+        if (needed_bytes <= kMaxReusableFontBytes && cls_fields["__nemc_font_transfer_busy"] == 0ULL) {
+            cls_fields["__nemc_font_transfer_busy"] = 1ULL;
+            using_reused = true;
+            std::uint64_t reused_id = cls_fields["__nemc_font_transfer_arr"];
+            auto oit = (reused_id != 0) ? objects.find(reused_id) : objects.end();
+            const bool shared_clone = (oit != objects.end() &&
+                                       guest_buf_refs.contains(oit->second.guest_data) &&
+                                       guest_buf_refs[oit->second.guest_data].ref_count > 1U);
+            if (oit == objects.end() || oit->second.guest_data == 0 ||
+                needed_bytes > oit->second.guest_alloc_size || shared_clone) {
+                if (oit != objects.end()) {
+                    oit->second.ref_count = 1;
+                    DeleteRefLocked(reused_id);
+                }
+                reused_id = 0;
+                const std::size_t alloc_cap = std::bit_ceil(
+                    std::max<std::size_t>(needed_bytes, kMinReusableFontBytes));
+                const GuestAddr buf = AllocGuestBufferLocked(alloc_cap, 16);
+                if (buf != 0) {
+                    RetainGuestBufferLocked(buf, alloc_cap);
+                    const std::uint64_t arr_cls = FindOrCreateClassLocked("[B");
+                    reused_id = next_handle++;
+                    objects[reused_id] = JniObjectRecord{
+                        .id = reused_id, .kind = JniObjKind::ByteArray, .ref_kind = JniRefKind::Global,
+                        .class_id = arr_cls, .ref_count = 2, .guest_data = buf,
+                        .byte_length = needed_bytes, .guest_alloc_size = alloc_cap,
+                        .element_count = needed_bytes, .element_size = 1,
+                    };
+                }
+                objects[font_cls].fields["__nemc_font_transfer_arr"] = reused_id;
+            }
+            if (reused_id != 0) {
+                auto& rec = objects[reused_id];
+                rec.ref_count = 2; // Guard persistent transfer handle against Guest DeleteLocalRef.
+                rec.byte_length = needed_bytes;
+                rec.element_count = needed_bytes;
+                if (needed_bytes > 0U) {
+                    (void)arena.WriteBytes(rec.guest_data, bmp.rgba.data(), needed_bytes);
+                }
+                byte_arr = reused_id;
             }
         } else {
-            bmp.width = 0;
-            bmp.height = 0;
-            byte_arr = CreateArrayLocked(JniObjKind::ByteArray, 0, 1);
+            byte_arr = CreateArrayLocked(JniObjKind::ByteArray, needed_bytes, 1);
+            if (byte_arr != 0 && needed_bytes > 0U) {
+                (void)arena.WriteBytes(objects[byte_arr].guest_data, bmp.rgba.data(), needed_bytes);
+            }
         }
         ++cocos_stats.font_bitmaps_rendered;
     }
@@ -364,7 +427,12 @@ void FakeJvm::Impl::ExecuteCocosFontBitmapTask(const PendingCocosFontTask& task)
             init_dc_fn, env_va, font_cls, bmp.width, bmp.height, byte_arr);
         if (!res) log::Warn("CocosUI", "CocosUIMTextFont.nativeInitBitmapDC STOP: " + res.error());
     }
-    if (byte_arr != 0) {
+    if (using_reused) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (auto cit = objects.find(font_cls); cit != objects.end()) {
+            cit->second.fields["__nemc_font_transfer_busy"] = 0ULL;
+        }
+    } else if (byte_arr != 0) {
         std::lock_guard<std::mutex> lock(mu);
         DeleteRefLocked(byte_arr);
     }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Sharded thread-safe bounded LRU cache for inflated APK assets (4 shards, 256 MiB boot / 64 MiB post-HUD, <= 16 MiB/entry).
+// Sharded thread-safe bounded LRU cache for inflated APK assets (4 shards, 256 MiB boot / 96 MiB post-HUD, <= 16 MiB/entry).
 #pragma once
 
 #include <array>
