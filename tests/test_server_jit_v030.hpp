@@ -4,6 +4,7 @@
 #pragma once
 
 #include "test_harness.hpp"
+#include "nemc/byob/apk_asset_store.hpp"
 #include "nemc/common/atomic_file.hpp"
 #include "nemc/jit/cpu_backend.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
@@ -17,7 +18,24 @@
 #include <string>
 #include <vector>
 
+namespace nemc::jit {
+[[nodiscard]] std::uint32_t MaxAdaptiveDirectIrThreads() noexcept;
+} // namespace nemc::jit
+
 namespace nemc::test_jit_v030 {
+
+inline void TestBackgroundWorkerStarvationBudgets() {
+    // 2 adaptive Direct-IR worker slots prevent a single chunk/mesh worker from starving UI/texture loaders.
+    EXPECT(nemc::jit::MaxAdaptiveDirectIrThreads() == 2U);
+
+    // 128 MiB post-HUD asset LRU cache (32 MiB/shard across 4 shards) keeps UI PNG/TGA/JSON warm under spikes.
+    static_assert(nemc::byob::ApkAssetStore::kPostHudCacheMaxBytes == 128ULL * 1024 * 1024);
+    nemc::byob::ApkAssetStore store;
+    EXPECT(store.cache_max_bytes() == 256ULL * 1024 * 1024);
+    store.TrimAfterHud();
+    EXPECT(store.cache_max_bytes() == nemc::byob::ApkAssetStore::kPostHudCacheMaxBytes);
+    EXPECT(store.cache_max_bytes() == 128ULL * 1024 * 1024);
+}
 
 inline void TestCrashReportPathResolution() {
     const auto p1 = nemc::jit::ResolveCrashReportPath({}, std::filesystem::path("cache") / "jit_cache");
@@ -342,6 +360,7 @@ inline void TestSelfModifyingCodeIcIvauAndIsb() {
 }
 
 inline void RunServerJitV030Tests() {
+    TestBackgroundWorkerStarvationBudgets();
     TestCrashReportPathResolution();
     TestInlineRdtscCntpctMonotonicParity();
     TestAdaptiveBurstGuardPromotionPicAndHeatRanking();

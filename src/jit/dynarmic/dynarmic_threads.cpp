@@ -187,9 +187,8 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
         const bool kept_in_pool = entry->exec.prefer_direct_ir.load(std::memory_order_relaxed) ? false
             : impl_ptr->jit_pool.Return(std::move(retiring_unit), pool_over_cap);
         retiring_unit.reset();
-        if (entry->exec.adaptive_direct_ir_slot.load(std::memory_order_relaxed)) {
+        if (entry->exec.adaptive_direct_ir_slot.exchange(false, std::memory_order_acq_rel)) {
             impl_ptr->adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
-            entry->exec.adaptive_direct_ir_slot.store(false, std::memory_order_relaxed);
         }
         {
             std::lock_guard<std::mutex> d_lk(entry->done_mu);
@@ -319,6 +318,9 @@ bool DynarmicBackend::SetThreadName(std::uint64_t thread_handle, std::string_vie
             cur->is_server_thread.store(true, std::memory_order_relaxed);
             cur->prefer_direct_ir.store(true, std::memory_order_relaxed);
             cur->promote_requested.store(true, std::memory_order_release);
+            if (cur->adaptive_direct_ir_slot.exchange(false, std::memory_order_acq_rel)) {
+                impl_->adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
+            }
 #ifdef NEMC_HAS_DYNARMIC
             if (auto* cb = cur->ActiveCallbacks(0)) cb->RequestPromoteDirectIr();
 #endif
@@ -340,6 +342,9 @@ bool DynarmicBackend::SetThreadName(std::uint64_t thread_handle, std::string_vie
         if (is_server) {
             it->second->exec.is_server_thread.store(true, std::memory_order_relaxed);
             it->second->exec.promote_requested.store(true, std::memory_order_release);
+            if (it->second->exec.adaptive_direct_ir_slot.exchange(false, std::memory_order_acq_rel)) {
+                impl_->adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
+            }
         }
     }
     return true;
@@ -412,6 +417,10 @@ void DynarmicBackend::InvalidateGuestCodeRange(GuestAddr addr, std::size_t len) 
 #else
     (void)addr; (void)len;
 #endif
+}
+
+std::uint32_t MaxAdaptiveDirectIrThreads() noexcept {
+    return kMaxAdaptiveDirectIrThreads;
 }
 
 } // namespace nemc::jit

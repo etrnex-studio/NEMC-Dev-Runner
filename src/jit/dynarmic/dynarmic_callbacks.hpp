@@ -3,6 +3,15 @@
 // Enforces W^X/committed bounds checks, atomic exclusive CAS, V0-V31 sync, HLT thunks, and SVC.
 #pragma once
 
+#include <cstdint>
+
+namespace nemc::jit {
+
+inline constexpr std::uint32_t kMaxAdaptiveDirectIrThreads = 2U;
+inline constexpr std::uint64_t kAdaptiveReclaimedSegmentsThreshold = 2ULL;
+
+} // namespace nemc::jit
+
 #ifdef NEMC_HAS_DYNARMIC
 
 #include "jit/dynarmic/dynarmic_cas.hpp"
@@ -34,9 +43,6 @@ namespace nemc::jit {
 namespace detail {
 class FaultReportSink;
 } // namespace detail
-
-inline constexpr std::uint32_t kMaxAdaptiveDirectIrThreads = 1U;
-inline constexpr std::uint64_t kAdaptiveReclaimedSegmentsThreshold = 2ULL;
 
 class FastmemCallbacks final : public Dynarmic::A64::UserCallbacks {
 public:
@@ -189,7 +195,7 @@ private:
             return;
         }
         if (!adaptive_budget_ || !adaptive_slot_flag_ ||
-            adaptive_slot_flag_->load(std::memory_order_relaxed)) {
+            adaptive_slot_flag_->load(std::memory_order_acquire)) {
             return;
         }
         if (adaptive_budget_->load(std::memory_order_relaxed) >= kMaxAdaptiveDirectIrThreads) return;
@@ -199,7 +205,7 @@ private:
         while (cur < kMaxAdaptiveDirectIrThreads) {
             if (adaptive_budget_->compare_exchange_weak(
                     cur, cur + 1U, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                adaptive_slot_flag_->store(true, std::memory_order_relaxed);
+                adaptive_slot_flag_->store(true, std::memory_order_release);
                 RequestPromoteDirectIr();
                 return;
             }

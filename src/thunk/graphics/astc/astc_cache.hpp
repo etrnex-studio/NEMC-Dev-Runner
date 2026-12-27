@@ -5,6 +5,16 @@
 
 #include "thunk/graphics/astc/astc_disk_cache.hpp"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -256,6 +266,9 @@ private:
     }
 
     void WorkerMain(std::uint64_t seen_epoch) {
+#ifdef _WIN32
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
         while (true) {
             const std::function<void(std::size_t, std::size_t)>* fn = nullptr;
             std::size_t total = 0, chunk = 1;

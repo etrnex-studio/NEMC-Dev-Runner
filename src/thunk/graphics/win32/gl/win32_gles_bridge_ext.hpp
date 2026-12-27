@@ -34,6 +34,10 @@ inline void BridgeFillStats(const Win32GlesBridge& b, GraphicsStats& s) noexcept
 inline void BridgeReleaseLiveOnCurrentThreadLocked(Win32GlesBridge& b, Win32GpuContext& gpu) noexcept {
     const DWORD cur_tid = ::GetCurrentThreadId();
     if (!b.active || b.active_win_tid.load(std::memory_order_relaxed) != cur_tid) {
+        if (b.secondary_ctx.IsBound(cur_tid)) {
+            if (b.fwd.glFlush) b.fwd.glFlush();
+            (void)b.secondary_ctx.Unregister(cur_tid);
+        }
         SecondaryWglRegistry::Instance().ReleaseSecondaryLocked(gpu, cur_tid);
         return;
     }
@@ -101,9 +105,21 @@ inline void BridgeBindLiveOnCurrentThreadLocked(Win32GlesBridge& b, Win32GpuCont
     if (b.active && owner_tid != 0 && owner_tid != cur_tid) {
         // Primary GPU context is already live on another thread; bind a shared secondary context
         // on this calling thread without disturbing primary RenderThread lock-free ownership.
-        if (SecondaryWglRegistry::Instance().BindSecondaryLocked(gpu, hdc, cur_tid)) return;
+        if (SecondaryWglRegistry::Instance().BindSecondaryLocked(gpu, hdc, cur_tid)) {
+            if (b.secondary_ctx.Register(cur_tid)) {
+                if (b.translate_glsl_es && b.fwd.glDisable) b.fwd.glDisable(0x8DB9U /*GL_FRAMEBUFFER_SRGB*/);
+                if (b.fwd.glActiveTexture) { b.fwd.glActiveTexture(0x84C0U); (void)b.CurrentStateCache().ShouldSetActiveTexture(0x84C0U); }
+                return;
+            }
+            SecondaryWglRegistry::Instance().ReleaseSecondaryLocked(gpu, cur_tid);
+        }
         log::Debug("DesktopGfx", "Secondary EGL thread falling back to headless context isolation");
         return;
+    }
+    if (b.secondary_ctx.IsBound(cur_tid)) {
+        if (b.fwd.glFlush) b.fwd.glFlush();
+        (void)b.secondary_ctx.Unregister(cur_tid);
+        SecondaryWglRegistry::Instance().ReleaseSecondaryLocked(gpu, cur_tid);
     }
     bool bound = false;
     if (gpu.using_angle) {
@@ -135,7 +151,19 @@ inline void BridgeShaderSource(Win32GlesBridge& b, std::uint32_t guest_id, std::
     const std::uint32_t host = b.FindShader(guest_id);
     if (host == 0) return;
     const std::uint32_t ty = b.FindShaderType(guest_id);
-    b.shader_cache.OnShaderSource(b.fwd, guest_id, host, ty, src, b.translate_glsl_es);
+    if (b.IsPrimaryLiveOnCurrentThreadFast()) {
+        b.shader_cache.OnShaderSource(b.fwd, guest_id, host, ty, src, b.translate_glsl_es);
+    } else {
+        std::string translated;
+        const char* ptr = src.data();
+        std::int32_t len = static_cast<std::int32_t>(src.size());
+        if (b.translate_glsl_es) {
+            translated = TranslateGlslEsToDesktop330(src, ty);
+            ptr = translated.c_str();
+            len = static_cast<std::int32_t>(translated.size());
+        }
+        b.fwd.glShaderSource(host, 1, &ptr, &len);
+    }
     b.BumpForwarded();
 }
 
@@ -143,7 +171,8 @@ inline void BridgeCompileShader(Win32GlesBridge& b, std::uint32_t guest_id) {
     if (!b.IsLiveOnCurrentThreadFast() || !b.fwd.glCompileShader) return;
     const std::uint32_t host = b.FindShader(guest_id);
     if (host == 0) return;
-    b.shader_cache.OnCompileShader(b.fwd, guest_id, host, b.shader_counters);
+    if (b.IsPrimaryLiveOnCurrentThreadFast()) b.shader_cache.OnCompileShader(b.fwd, guest_id, host, b.shader_counters);
+    else b.fwd.glCompileShader(host);
     b.BumpForwarded();
 }
 
@@ -151,22 +180,27 @@ inline void BridgeLinkProgram(Win32GlesBridge& b, std::uint32_t prog_id) {
     if (!b.IsLiveOnCurrentThreadFast() || !b.fwd.glLinkProgram) return;
     const std::uint32_t host = b.FindProgram(prog_id);
     if (host == 0) return;
-    b.state_cache.InvalidateProgram(prog_id);
-    b.loc_cache.InvalidateProgram(prog_id);
-    b.shader_cache.OnLinkProgram(b.fwd, prog_id, host, b.shader_counters);
+    b.CurrentStateCache().InvalidateProgram(prog_id);
+    if (b.IsPrimaryLiveOnCurrentThreadFast()) {
+        b.loc_cache.InvalidateProgram(prog_id);
+        b.shader_cache.OnLinkProgram(b.fwd, prog_id, host, b.shader_counters);
+    } else {
+        b.fwd.glLinkProgram(host);
+    }
     b.BumpForwarded();
 }
 
 inline bool BridgeTryGetUniformBlockIndex(Win32GlesBridge& b, std::uint32_t prog_id,
                                           std::string_view name, std::uint32_t& out) {
     if (!b.IsLiveOnCurrentThreadFast() || !b.fwd.ext.glGetUniformBlockIndex) return false;
-    if (b.loc_cache.TryFindBlock(prog_id, name, out)) return true;
+    const bool is_primary = b.IsPrimaryLiveOnCurrentThreadFast();
+    if (is_primary && b.loc_cache.TryFindBlock(prog_id, name, out)) return true;
     const std::uint32_t host = b.FindProgram(prog_id);
     if (host == 0) return false;
     out = ProgramLocationCache::WithCStr(name, [&](const char* cstr) noexcept {
         return b.fwd.ext.glGetUniformBlockIndex(host, cstr);
     });
-    b.loc_cache.StoreBlock(prog_id, name, out);
+    if (is_primary) b.loc_cache.StoreBlock(prog_id, name, out);
     b.BumpForwarded();
     return true;
 }
@@ -185,7 +219,7 @@ inline void BridgeBindBufferBase(Win32GlesBridge& b, std::uint32_t target,
     if (!b.IsLiveOnCurrentThreadFast() || !b.fwd.ext.glBindBufferBase) return;
     const std::uint32_t host = (guest_buf == 0) ? 0U : b.FindObject(GlObjectKind::Buffer, guest_buf);
     if (guest_buf != 0 && host == 0) return;
-    if (target == 0x8A11U) b.state_cache.InvalidateUniformBuffer();
+    if (target == 0x8A11U) b.CurrentStateCache().InvalidateUniformBuffer();
     b.fwd.ext.glBindBufferBase(target, index, host);
     b.BumpForwarded();
 }
@@ -195,7 +229,7 @@ inline void BridgeBindBufferRange(Win32GlesBridge& b, std::uint32_t target, std:
     if (!b.IsLiveOnCurrentThreadFast() || !b.fwd.ext.glBindBufferRange) return;
     const std::uint32_t host = (guest_buf == 0) ? 0U : b.FindObject(GlObjectKind::Buffer, guest_buf);
     if (guest_buf != 0 && host == 0) return;
-    if (target == 0x8A11U) b.state_cache.InvalidateUniformBuffer();
+    if (target == 0x8A11U) b.CurrentStateCache().InvalidateUniformBuffer();
     b.fwd.ext.glBindBufferRange(target, index, host, static_cast<std::intptr_t>(offset), static_cast<std::intptr_t>(size));
     b.BumpForwarded();
 }
@@ -228,7 +262,7 @@ inline void BridgeBindSampler(Win32GlesBridge& b, std::uint32_t unit, std::uint3
     if (!b.IsLiveOnCurrentThreadFast() || !b.fwd.ext.glBindSampler) return;
     const std::uint32_t host_id = (guest_id == 0) ? 0U : b.FindObject(GlObjectKind::Sampler, guest_id);
     if (guest_id != 0 && host_id == 0) return;
-    if (!b.state_cache.ShouldBindSampler(unit, guest_id, host_id)) return;
+    if (!b.CurrentStateCache().ShouldBindSampler(unit, guest_id, host_id)) return;
     b.fwd.ext.glBindSampler(unit, host_id);
     b.BumpForwarded();
 }
@@ -262,8 +296,8 @@ inline void BridgeFramebufferTexture2D(Win32GlesBridge& b, std::uint32_t t, std:
     if (!b.IsLiveOnCurrentThreadFast() || !b.fwd.glFramebufferTexture2D) return;
     const std::uint32_t host_tex = (guest_tex == 0) ? 0U : b.FindObject(GlObjectKind::Texture, guest_tex);
     if (guest_tex != 0 && host_tex == 0) return;
-    b.ui_font_mip.OnFramebufferAttach(guest_tex);
-    b.state_cache.OnFboColor0Attach(t, a, false, guest_tex);
+    if (b.IsPrimaryLiveOnCurrentThreadFast()) b.ui_font_mip.OnFramebufferAttach(guest_tex);
+    b.CurrentStateCache().OnFboColor0Attach(t, a, false, guest_tex);
     b.fwd.glFramebufferTexture2D(t, a, tt, host_tex, lvl);
     b.SyncFramebufferSrgb();
     b.BumpForwarded();
@@ -274,7 +308,7 @@ inline void BridgeFramebufferRenderbuffer(Win32GlesBridge& b, std::uint32_t t, s
     if (!b.IsLiveOnCurrentThreadFast() || !b.fwd.glFramebufferRenderbuffer) return;
     const std::uint32_t host_rb = (guest_rb == 0) ? 0U : b.FindObject(GlObjectKind::Renderbuffer, guest_rb);
     if (guest_rb != 0 && host_rb == 0) return;
-    b.state_cache.OnFboColor0Attach(t, a, true, guest_rb);
+    b.CurrentStateCache().OnFboColor0Attach(t, a, true, guest_rb);
     b.fwd.glFramebufferRenderbuffer(t, a, rt, host_rb);
     b.SyncFramebufferSrgb();
     b.BumpForwarded();
@@ -285,8 +319,8 @@ inline void BridgeFramebufferTextureLayer(Win32GlesBridge& b, std::uint32_t t, s
     if (!b.IsLiveOnCurrentThreadFast() || !b.fwd.ext.glFramebufferTextureLayer) return;
     const std::uint32_t host_tex = (guest_tex == 0) ? 0U : b.FindObject(GlObjectKind::Texture, guest_tex);
     if (guest_tex != 0 && host_tex == 0) return;
-    b.ui_font_mip.OnFramebufferAttach(guest_tex);
-    b.state_cache.OnFboColor0Attach(t, a, false, guest_tex);
+    if (b.IsPrimaryLiveOnCurrentThreadFast()) b.ui_font_mip.OnFramebufferAttach(guest_tex);
+    b.CurrentStateCache().OnFboColor0Attach(t, a, false, guest_tex);
     b.fwd.ext.glFramebufferTextureLayer(t, a, host_tex, lvl, layer);
     b.SyncFramebufferSrgb();
     b.BumpForwarded();
@@ -303,27 +337,31 @@ inline void BridgeUniformVecDispatch(Win32GlesBridge& b, std::int32_t c,
 }
 
 inline void BridgeUniformIv(Win32GlesBridge& b, std::int32_t c, std::int32_t l, std::int32_t n, const std::int32_t* v) noexcept {
-    if (!b.state_cache.uniforms.ShouldSet(b.state_cache.BoundProgramGuest(), b.state_cache.HasKnownProgram(),
-                                          l, Win32UniformCache::kTagInt, static_cast<std::uint8_t>(c), false, n, v)) return;
+    auto& sc = b.CurrentStateCache();
+    if (!sc.uniforms.ShouldSet(sc.BoundProgramGuest(), sc.HasKnownProgram(),
+                               l, Win32UniformCache::kTagInt, static_cast<std::uint8_t>(c), false, n, v)) return;
     BridgeUniformVecDispatch(b, c, b.fwd.glUniform1iv, b.fwd.glUniform2iv, b.fwd.glUniform3iv, b.fwd.glUniform4iv, l, n, v);
 }
 
 inline void BridgeUniformFv(Win32GlesBridge& b, std::int32_t c, std::int32_t l, std::int32_t n, const float* v) noexcept {
-    if (!b.state_cache.uniforms.ShouldSet(b.state_cache.BoundProgramGuest(), b.state_cache.HasKnownProgram(),
-                                          l, Win32UniformCache::kTagFloat, static_cast<std::uint8_t>(c), false, n, v)) return;
+    auto& sc = b.CurrentStateCache();
+    if (!sc.uniforms.ShouldSet(sc.BoundProgramGuest(), sc.HasKnownProgram(),
+                               l, Win32UniformCache::kTagFloat, static_cast<std::uint8_t>(c), false, n, v)) return;
     BridgeUniformVecDispatch(b, c, b.fwd.glUniform1fv, b.fwd.glUniform2fv, b.fwd.glUniform3fv, b.fwd.glUniform4fv, l, n, v);
 }
 
 inline void BridgeUniformUiv(Win32GlesBridge& b, std::int32_t c, std::int32_t l, std::int32_t n, const std::uint32_t* v) noexcept {
-    if (!b.state_cache.uniforms.ShouldSet(b.state_cache.BoundProgramGuest(), b.state_cache.HasKnownProgram(),
-                                          l, Win32UniformCache::kTagUint, static_cast<std::uint8_t>(c), false, n, v)) return;
+    auto& sc = b.CurrentStateCache();
+    if (!sc.uniforms.ShouldSet(sc.BoundProgramGuest(), sc.HasKnownProgram(),
+                               l, Win32UniformCache::kTagUint, static_cast<std::uint8_t>(c), false, n, v)) return;
     BridgeUniformVecDispatch(b, c, b.fwd.ext.glUniform1uiv, b.fwd.ext.glUniform2uiv, b.fwd.ext.glUniform3uiv, b.fwd.ext.glUniform4uiv, l, n, v);
 }
 
 inline void BridgeUniformMatrixFv(Win32GlesBridge& b, std::int32_t d, std::int32_t l, std::int32_t n, bool tr, const float* v) noexcept {
+    auto& sc = b.CurrentStateCache();
     const std::uint8_t words = static_cast<std::uint8_t>(d * d);
-    if (!b.state_cache.uniforms.ShouldSet(b.state_cache.BoundProgramGuest(), b.state_cache.HasKnownProgram(),
-                                          l, Win32UniformCache::kTagMatrix, words, tr, n, v)) return;
+    if (!sc.uniforms.ShouldSet(sc.BoundProgramGuest(), sc.HasKnownProgram(),
+                               l, Win32UniformCache::kTagMatrix, words, tr, n, v)) return;
     const std::uint8_t t = tr ? 1U : 0U;
     if (d == 2) b.FwdLiveUnchecked(b.fwd.glUniformMatrix2fv, l, n, t, v);
     else if (d == 3) b.FwdLiveUnchecked(b.fwd.glUniformMatrix3fv, l, n, t, v);
@@ -332,9 +370,10 @@ inline void BridgeUniformMatrixFv(Win32GlesBridge& b, std::int32_t d, std::int32
 
 inline void BridgeUniformMatrixRectFv(Win32GlesBridge& b, std::int32_t c, std::int32_t r, std::int32_t l,
                                       std::int32_t n, bool tr, const float* v) noexcept {
+    auto& sc = b.CurrentStateCache();
     const std::uint8_t words = static_cast<std::uint8_t>(c * r);
-    if (!b.state_cache.uniforms.ShouldSet(b.state_cache.BoundProgramGuest(), b.state_cache.HasKnownProgram(),
-                                          l, Win32UniformCache::kTagMatrix, words, tr, n, v)) return;
+    if (!sc.uniforms.ShouldSet(sc.BoundProgramGuest(), sc.HasKnownProgram(),
+                               l, Win32UniformCache::kTagMatrix, words, tr, n, v)) return;
     const std::uint8_t t = tr ? 1U : 0U;
     if (c == 2 && r == 3) b.FwdLiveUnchecked(b.fwd.ext.glUniformMatrix2x3fv, l, n, t, v);
     else if (c == 3 && r == 2) b.FwdLiveUnchecked(b.fwd.ext.glUniformMatrix3x2fv, l, n, t, v);
@@ -361,6 +400,7 @@ inline void BridgeFenceSync(Win32GlesBridge& b, std::uint64_t guest_sync, std::u
     if (!b.IsLiveOnCurrentThreadFast() || !b.fwd.ext.glFenceSync) return;
     b.DrainDeferredDeletes();
     if (void* host = b.fwd.ext.glFenceSync(cond, flags)) b.MapSync(guest_sync, host);
+    if (b.IsSecondaryLiveOnCurrentThreadFast() && b.fwd.glFlush) b.fwd.glFlush();
     b.BumpForwarded();
 }
 

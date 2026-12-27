@@ -172,6 +172,37 @@ struct SecondaryWglRegistry {
         }
         by_tid.erase(it);
     }
+
+    void ShutdownAllLocked(const Win32GpuContext& gpu) noexcept {
+        const DWORD cur_tid = ::GetCurrentThreadId();
+        for (auto it = by_tid.begin(); it != by_tid.end(); ) {
+            const bool match_wgl = gpu.using_wgl && gpu.wgl_ctx && it->second.primary == gpu.wgl_ctx;
+            const bool match_angle = gpu.using_angle && gpu.angle_display &&
+                                     it->second.angle_display == gpu.angle_display &&
+                                     it->second.angle_primary == gpu.angle_ctx;
+            if (!match_wgl && !match_angle) {
+                ++it;
+                continue;
+            }
+            if (match_wgl) {
+                if (it->first == cur_tid && gpu.wgl.wglMakeCurrent) (void)gpu.wgl.wglMakeCurrent(nullptr, nullptr);
+                if (it->second.shared && gpu.wgl.wglDeleteContext) (void)gpu.wgl.wglDeleteContext(it->second.shared);
+            } else if (match_angle) {
+                if (it->first == cur_tid && gpu.angle.eglMakeCurrent) {
+                    (void)gpu.angle.eglMakeCurrent(gpu.angle_display, nullptr, nullptr, nullptr);
+                }
+                if (it->second.angle_ctx && gpu.angle.eglDestroyContext) {
+                    (void)gpu.angle.eglDestroyContext(gpu.angle_display, it->second.angle_ctx);
+                }
+            }
+            it = by_tid.erase(it);
+        }
+        if (gpu.using_wgl && cached_primary == gpu.wgl_ctx) {
+            cached_primary = nullptr;
+            create_attribs = nullptr;
+            share_lists = nullptr;
+        }
+    }
 };
 
 } // namespace nemc::thunk::graphics::detail

@@ -6,6 +6,7 @@
 # Hunk 18: 2-Way Set-Associative FDT (512 KiB, 16k sets x 2 ways, 32 B/set).
 # Hunk 19: Data-driven Per-Site 2-Way Bimorphic PIC + Site-Local Megamorphic jmp rax (W^X/SEH-safe).
 # Hunk 20: Inline calibrated Invariant-TSC rdtsc for EmitA64GetCNTPCT + PrepareSharedDispatch unblock.
+# Hunk 21: SharedCodeCache burst un-starvation (admission_limit=worker_count*1024 + dynamic NORMAL-ceiling EcoQoS relief).
 
 function(nemc_apply_dynarmic_v030_overlay dynarmic_src_dir)
     # ---------- Hunk 16.1: Windows SEH RIP=0 & non-AV guard (applies to all Dynarmic x64 builds) ----------
@@ -1455,5 +1456,195 @@ std::size_t Jit::PromoteHotBurstBlocks(std::uint64_t budget_us, std::uint64_t no
         string(REPLACE "${_if_keep_old}" "${_if_keep_new}" _if_norm "${_if_norm}")
         file(WRITE "${_if_file}" "${_if_norm}")
         message(STATUS "[NEMC] Dynarmic overlay Hunk 17.6 applied: preserve CacheInvalidation in ResetCallRegisters")
+    endif()
+
+    # ---------- Hunk 21: Un-starve SharedCodeCache under UI/texture compile bursts ----------
+    # 1) Raise admission_limit from worker_count * 256 to worker_count * 1024 (capped by max_pending_jobs).
+    # 2) Dynamic NORMAL-ceiling EcoQoS relief: post-HUD stays BELOW_NORMAL + EcoQoS in steady state (0 syscalls);
+    #    ONLY while pending.size() > 64, lift up to 1..2 workers temporarily to THREAD_PRIORITY_NORMAL (non-EcoQoS)
+    #    and immediately drop back to BELOW_NORMAL + EcoQoS once pending.size() <= 16.
+    if(EXISTS "${_scc_file}")
+        file(READ "${_scc_file}" _scc_txt)
+        string(REPLACE "\r\n" "\n" _scc_norm "${_scc_txt}")
+        if(NOT _scc_norm MATCHES "NEMC_OVERLAY_HUNK21_SHARED_STARVE")
+            set(_h21_1_old [=[    void Worker(std::size_t worker) {
+        ApplySharedWorkerPriority(nullptr, !loading_phase.load(std::memory_order_acquire));
+        struct Publication {]=])
+            set(_h21_1_new [=[    void Worker(std::size_t worker) {
+        {
+            std::lock_guard lock(mutex);
+            const std::size_t relief_count = (config.worker_count >= 3u) ? 2u : 1u;
+            const bool want_bg = !loading_phase.load(std::memory_order_acquire) &&
+                !(burst_relief_active && worker < relief_count);
+            ApplySharedWorkerPriority(nullptr, want_bg);
+            if (worker < worker_is_background.size())
+                worker_is_background[worker] = want_bg;
+        }
+        struct Publication {]=])
+
+            set(_h21_2_old [=[                for (;;) {
+                    if (stopping)
+                        return;
+                    reclamation = TakeRetiredRegion();
+                    if (reclamation.region || !queue.empty())
+                        break;]=])
+            set(_h21_2_new [=[                for (;;) {
+                    if (stopping)
+                        return;
+                    if (burst_relief_active && pending.size() <= kBurstReliefLowWater)
+                        UpdateWorkerBurstReliefLocked();
+                    reclamation = TakeRetiredRegion();
+                    if (reclamation.region || !queue.empty())
+                        break;]=])
+
+            set(_h21_3_old [=[                if (region->retire_requested && !region->retired) {
+                    region->sealed = true;
+                    for (auto*& ptr : active)
+                        if (ptr == region) ptr = nullptr;
+                    Retire(*region);
+                }
+            }
+        }
+    }]=])
+            set(_h21_3_new [=[                if (burst_relief_active && pending.size() <= kBurstReliefLowWater)
+                    UpdateWorkerBurstReliefLocked();
+                if (region->retire_requested && !region->retired) {
+                    region->sealed = true;
+                    for (auto*& ptr : active)
+                        if (ptr == region) ptr = nullptr;
+                    Retire(*region);
+                }
+            }
+        }
+    }]=])
+
+            set(_h21_4_old [=[        for (const auto& job : queue)
+            pending.erase(job.snapshot.location);
+        statistics.discarded_jobs += queue.size();
+        queue.clear();
+        rejected.clear();]=])
+            set(_h21_4_new [=[        for (const auto& job : queue)
+            pending.erase(job.snapshot.location);
+        statistics.discarded_jobs += queue.size();
+        queue.clear();
+        rejected.clear();
+        if (burst_relief_active && pending.size() <= kBurstReliefLowWater)
+            UpdateWorkerBurstReliefLocked();]=])
+
+            set(_h21_5_old [=[    void SetLoadingPhase(bool loading) noexcept {
+        loading_phase.store(loading, std::memory_order_release);
+        g_nemc_loading_phase.store(loading, std::memory_order_release);
+        std::lock_guard lock(mutex);
+        for (auto& w : workers) {
+            if (w.joinable()) ApplySharedWorkerPriority(w.native_handle(), !loading);
+        }
+    }]=])
+            set(_h21_5_new [=[    static constexpr std::size_t kBurstReliefHighWater = 64u;
+    static constexpr std::size_t kBurstReliefLowWater = 16u;
+    // NEMC_OVERLAY_HUNK21_SHARED_STARVE: Dynamic NORMAL-ceiling EcoQoS relief on UI/resource bursts.
+    void UpdateWorkerBurstReliefLocked() noexcept {
+        if (loading_phase.load(std::memory_order_acquire))
+            return;
+        const std::size_t qsize = pending.size();
+        if (!burst_relief_active) {
+            if (qsize <= kBurstReliefHighWater)
+                return;
+            burst_relief_active = true;
+            const std::size_t relief_count = std::min<std::size_t>(
+                workers.size(), (config.worker_count >= 3u) ? 2u : 1u);
+            for (std::size_t i = 0; i < relief_count && i < worker_is_background.size(); ++i) {
+                if (workers[i].joinable() && worker_is_background[i]) {
+#ifdef _WIN32
+                    ApplySharedWorkerPriority(workers[i].native_handle(), false);
+#endif
+                    worker_is_background[i] = false;
+                }
+            }
+        } else {
+            if (qsize > kBurstReliefLowWater)
+                return;
+            burst_relief_active = false;
+            for (std::size_t i = 0; i < workers.size() && i < worker_is_background.size(); ++i) {
+                if (workers[i].joinable() && !worker_is_background[i]) {
+#ifdef _WIN32
+                    ApplySharedWorkerPriority(workers[i].native_handle(), true);
+#endif
+                    worker_is_background[i] = true;
+                }
+            }
+        }
+    }
+    void SetLoadingPhase(bool loading) noexcept {
+        loading_phase.store(loading, std::memory_order_release);
+        g_nemc_loading_phase.store(loading, std::memory_order_release);
+        std::lock_guard lock(mutex);
+        burst_relief_active = false;
+        const bool bg = !loading;
+        for (std::size_t i = 0; i < workers.size(); ++i) {
+            if (workers[i].joinable()) {
+                ApplySharedWorkerPriority(workers[i].native_handle(), bg);
+                if (i < worker_is_background.size())
+                    worker_is_background[i] = bg;
+            }
+        }
+    }]=])
+
+            set(_h21_6_old "    std::atomic<bool> save_on_destroy{true};")
+            set(_h21_6_new "    std::atomic<bool> save_on_destroy{true};\n    bool burst_relief_active = false;\n    std::array<bool, 4> worker_is_background{true, true, true, true};")
+
+            set(_h21_7_old [=[    const auto admission_limit = std::min(self.config.max_pending_jobs, self.config.worker_count * std::size_t{256});
+    if (self.pending.size() >= admission_limit) {
+        ++self.statistics.dropped_jobs;
+        return false;
+    }
+    try {
+        self.pending.emplace(job.location, job.revision);
+        self.queue.push_back({std::move(job), std::chrono::steady_clock::now()});
+    } catch (...) {
+        self.pending.erase(job.location);
+        ++self.statistics.dropped_jobs;
+        return false;
+    }
+    ++self.statistics.queued_jobs;
+    self.statistics.pending_high_water = std::max(self.statistics.pending_high_water,
+        static_cast<std::uint64_t>(self.pending.size()));
+    lock.unlock();]=])
+            set(_h21_7_new [=[    // NEMC_OVERLAY_HUNK21_ADMISSION: Deepen queue ceiling to worker_count*1024 (capped by max_pending_jobs).
+    const auto admission_limit = std::min(self.config.max_pending_jobs, self.config.worker_count * std::size_t{1024});
+    if (self.pending.size() >= admission_limit) {
+        ++self.statistics.dropped_jobs;
+        return false;
+    }
+    try {
+        self.pending.emplace(job.location, job.revision);
+        self.queue.push_back({std::move(job), std::chrono::steady_clock::now()});
+    } catch (...) {
+        self.pending.erase(job.location);
+        ++self.statistics.dropped_jobs;
+        return false;
+    }
+    ++self.statistics.queued_jobs;
+    self.statistics.pending_high_water = std::max(self.statistics.pending_high_water,
+        static_cast<std::uint64_t>(self.pending.size()));
+    if (!self.burst_relief_active && self.pending.size() > SharedCodeCache::Impl::kBurstReliefHighWater)
+        self.UpdateWorkerBurstReliefLocked();
+    lock.unlock();]=])
+
+            foreach(_idx RANGE 1 7)
+                string(FIND "${_scc_norm}" "${_h21_${_idx}_old}" _pos)
+                if(_pos EQUAL -1)
+                    message(FATAL_ERROR "[NEMC] Dynarmic overlay Hunk 21.${_idx} anchor mismatch in ${_scc_file}")
+                endif()
+                string(REPLACE "${_h21_${_idx}_old}" "${_h21_${_idx}_new}" _scc_norm "${_scc_norm}")
+            endforeach()
+            file(WRITE "${_scc_file}" "${_scc_norm}")
+            message(STATUS "[NEMC] Dynarmic overlay Hunk 21 applied: SharedCodeCache admission=1024*W & dynamic NORMAL-ceiling EcoQoS relief")
+        elseif(_scc_norm MATCHES "self\\.pending\\.size\\(\\) > Impl::kBurstReliefHighWater")
+            string(REPLACE "self.pending.size() > Impl::kBurstReliefHighWater"
+                           "self.pending.size() > SharedCodeCache::Impl::kBurstReliefHighWater"
+                           _scc_norm "${_scc_norm}")
+            file(WRITE "${_scc_file}" "${_scc_norm}")
+            message(STATUS "[NEMC] Dynarmic overlay Hunk 21 updated: qualify SharedCodeCache::Impl::kBurstReliefHighWater")
+        endif()
     endif()
 endfunction()

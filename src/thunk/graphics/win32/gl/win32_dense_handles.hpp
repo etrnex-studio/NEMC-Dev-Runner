@@ -4,10 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -16,56 +19,94 @@
 
 namespace nemc::thunk::graphics::detail {
 
+// Lock-free 2-level paged dense handle table (concurrent reads/writes safe across shared contexts).
 class DenseHandleTable {
 public:
-    static constexpr std::uint32_t kDenseLimit = 1U << 20; // 1M dense entries max (4 MiB)
+    static constexpr std::uint32_t kPageShift = 12U;
+    static constexpr std::size_t kPageSize = std::size_t{1U} << kPageShift; // 4096 entries (16 KiB)
+    static constexpr std::uint32_t kPageMask = static_cast<std::uint32_t>(kPageSize - 1U);
+    static constexpr std::size_t kPageCount = 256U;
+    static constexpr std::uint32_t kDenseLimit = static_cast<std::uint32_t>(kPageCount * kPageSize); // 1M
+
+    DenseHandleTable() noexcept {
+        for (auto& p : pages_) p.store(nullptr, std::memory_order_relaxed);
+    }
+    DenseHandleTable(const DenseHandleTable&) = delete;
+    DenseHandleTable& operator=(const DenseHandleTable&) = delete;
 
     void Set(std::uint32_t guest_id, std::uint32_t host_id) {
         if (guest_id == 0) return;
         if (guest_id < kDenseLimit) {
-            if (guest_id >= dense_.size()) {
-                std::size_t next_sz = std::max<std::size_t>(dense_.size() * 2U, 64U);
-                while (next_sz <= guest_id) next_sz *= 2U;
-                if (next_sz > kDenseLimit) next_sz = kDenseLimit;
-                dense_.resize(next_sz, 0U);
+            const std::size_t pi = static_cast<std::size_t>(guest_id >> kPageShift);
+            auto* page = pages_[pi].load(std::memory_order_acquire);
+            if (!page) {
+                std::lock_guard lk(alloc_mu_);
+                page = pages_[pi].load(std::memory_order_relaxed);
+                if (!page) {
+                    auto owned = std::make_unique<std::atomic<std::uint32_t>[]>(kPageSize);
+                    for (std::size_t i = 0; i < kPageSize; ++i) owned[i].store(0U, std::memory_order_relaxed);
+                    page = owned.get();
+                    owned_pages_.push_back(std::move(owned));
+                    pages_[pi].store(page, std::memory_order_release);
+                }
             }
-            dense_[guest_id] = host_id;
+            page[guest_id & kPageMask].store(host_id, std::memory_order_release);
             return;
         }
+        std::lock_guard lk(alloc_mu_);
         if (host_id == 0) overflow_.erase(guest_id);
         else overflow_[guest_id] = host_id;
+        has_overflow_.store(!overflow_.empty(), std::memory_order_release);
     }
 
     std::uint32_t Take(std::uint32_t guest_id) noexcept {
         if (guest_id == 0) return 0U;
-        if (guest_id < dense_.size()) {
-            const std::uint32_t prev = dense_[guest_id];
-            dense_[guest_id] = 0U;
-            return prev;
+        if (guest_id < kDenseLimit) {
+            auto* page = pages_[static_cast<std::size_t>(guest_id >> kPageShift)].load(std::memory_order_acquire);
+            return page ? page[guest_id & kPageMask].exchange(0U, std::memory_order_acq_rel) : 0U;
         }
-        if (!overflow_.empty()) {
-            if (auto it = overflow_.find(guest_id); it != overflow_.end()) {
-                const std::uint32_t prev = it->second;
-                overflow_.erase(it);
-                return prev;
-            }
+        if (!has_overflow_.load(std::memory_order_acquire)) return 0U;
+        std::lock_guard lk(alloc_mu_);
+        if (auto it = overflow_.find(guest_id); it != overflow_.end()) {
+            const std::uint32_t prev = it->second;
+            overflow_.erase(it);
+            has_overflow_.store(!overflow_.empty(), std::memory_order_release);
+            return prev;
         }
         return 0U;
     }
 
     void Erase(std::uint32_t guest_id) noexcept { (void)Take(guest_id); }
 
+    void Clear() noexcept {
+        std::lock_guard lk(alloc_mu_);
+        for (auto& p : pages_) {
+            if (auto* page = p.load(std::memory_order_relaxed)) {
+                for (std::size_t i = 0; i < kPageSize; ++i) page[i].store(0U, std::memory_order_relaxed);
+            }
+        }
+        overflow_.clear();
+        has_overflow_.store(false, std::memory_order_release);
+    }
+
     [[nodiscard]] std::uint32_t Find(std::uint32_t guest_id) const noexcept {
         if (guest_id == 0) return 0U;
-        if (guest_id < dense_.size()) return dense_[guest_id];
-        if (overflow_.empty()) return 0U;
+        if (guest_id < kDenseLimit) {
+            const auto* page = pages_[static_cast<std::size_t>(guest_id >> kPageShift)].load(std::memory_order_acquire);
+            return page ? page[guest_id & kPageMask].load(std::memory_order_acquire) : 0U;
+        }
+        if (!has_overflow_.load(std::memory_order_acquire)) return 0U;
+        std::lock_guard lk(alloc_mu_);
         auto it = overflow_.find(guest_id);
         return (it != overflow_.end()) ? it->second : 0U;
     }
 
 private:
-    std::vector<std::uint32_t> dense_;
+    std::array<std::atomic<std::atomic<std::uint32_t>*>, kPageCount> pages_;
+    mutable std::mutex alloc_mu_;
+    std::vector<std::unique_ptr<std::atomic<std::uint32_t>[]>> owned_pages_;
     std::unordered_map<std::uint32_t, std::uint32_t> overflow_;
+    std::atomic<bool> has_overflow_{false};
 };
 
 // O(1) flat boolean flag set indexed by guest GL handle (zero hash on hot FBO/tex checks).

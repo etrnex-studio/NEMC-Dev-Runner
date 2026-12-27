@@ -363,7 +363,11 @@ private:
         return (target == 0x8892U) ? 0 : (target == 0x8893U) ? 1 : (target == 0x8A11U) ? 2 : (target == 0x88ECU) ? 3 : -1;
     }
     static constexpr int TexTargetIndex(std::uint32_t target) noexcept {
-        return (target == 0x0DE1U) ? 0 : (target == 0x8513U) ? 1 : (target == 0x806FU) ? 2 : (target == 0x8C1AU) ? 3 : -1;
+        if (target == 0x0DE1U) return 0; // GL_TEXTURE_2D
+        if (target == 0x8513U || (target >= 0x8515U && target <= 0x851AU)) return 1; // GL_TEXTURE_CUBE_MAP & faces
+        if (target == 0x806FU) return 2; // GL_TEXTURE_3D
+        if (target == 0x8C1AU) return 3; // GL_TEXTURE_2D_ARRAY
+        return -1;
     }
     static constexpr std::uint32_t CapBit(std::uint32_t cap) noexcept { return static_cast<std::uint32_t>(GlShadowCapMask(cap)); }
     [[nodiscard]] std::size_t ActiveTexUnitIndex() const noexcept {

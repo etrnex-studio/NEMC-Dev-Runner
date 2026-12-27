@@ -262,14 +262,14 @@ private:
     template <typename GlFn, typename HeadlessFn, typename... Args>
     void LiveTexParam(std::uint32_t target, GlFn fn, HeadlessFn&& fallback, Args... args) noexcept {
         LiveOr([&] {
-            bridge_.state_cache.InvalidateBoundTexParams(target);
+            bridge_.CurrentStateCache().InvalidateBoundTexParams(target);
             bridge_.FwdLiveUnchecked(fn, target, args...);
         }, std::forward<HeadlessFn>(fallback));
     }
     template <typename LiveFn, typename HeadlessFn>
     void LiveCount(std::atomic<std::uint64_t>& ctr, LiveFn&& live, HeadlessFn&& fallback) {
         if (bridge_.IsLiveOnCurrentThreadFast()) {
-            Win32GlesBridge::BumpSingleWriter(ctr);
+            bridge_.BumpCounter(ctr);
             live();
         } else {
             fallback();
@@ -281,7 +281,12 @@ private:
     }
     template <typename LiveFn, typename HeadlessFn>
     void LiveTex(LiveFn&& live, HeadlessFn&& fallback) {
-        LiveCount(bridge_.live_tex_uploads, std::forward<LiveFn>(live), std::forward<HeadlessFn>(fallback));
+        LiveCount(bridge_.live_tex_uploads, [&] {
+            live();
+            if (!bridge_.IsPrimaryLiveOnCurrentThreadFast() && bridge_.fwd.glFlush) {
+                bridge_.fwd.glFlush();
+            }
+        }, std::forward<HeadlessFn>(fallback));
     }
     template <typename LiveFn, typename HeadlessFn>
     void LiveDraw(LiveFn&& live, HeadlessFn&& fallback) noexcept {
@@ -293,9 +298,9 @@ private:
     template <typename LiveFn, typename HeadlessFn>
     void LiveBuf(std::int64_t sz, LiveFn&& live, HeadlessFn&& fallback) {
         if (bridge_.IsLiveOnCurrentThreadFast()) {
-            Win32GlesBridge::BumpSingleWriter(bridge_.live_buf_uploads);
+            bridge_.BumpCounter(bridge_.live_buf_uploads);
             if (sz > 0) {
-                Win32GlesBridge::BumpSingleWriter(bridge_.live_buf_bytes, static_cast<std::uint64_t>(sz));
+                bridge_.BumpCounter(bridge_.live_buf_bytes, static_cast<std::uint64_t>(sz));
             }
             live();
         } else {

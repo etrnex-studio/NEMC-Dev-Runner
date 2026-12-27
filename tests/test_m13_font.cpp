@@ -339,14 +339,14 @@ void TestVfsRetentionPoolReuseAnd11BitInflate() {
         ofs.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
     };
 
-    // 1. AssetLruCache 4-shard 96 MiB post-HUD retention (24 MiB/shard).
+    // 1. AssetLruCache 4-shard 128 MiB post-HUD retention (32 MiB/shard).
     const std::string blob_a(3ULL * 1024 * 1024, 'A'), blob_b(6ULL * 1024 * 1024, '\x3C'), blob_c(10ULL * 1024 * 1024, '\x5A');
     write_bin(tmp_big, nemc::test_fixtures::BuildSyntheticStoredZip({
         {"assets/ui/atlas_a.astc", blob_a}, {"assets/ui/mid6m.bin", blob_b}, {"assets/ui/big10m.bin", blob_c}}));
     nemc::byob::ApkAssetStore store;
     EXPECT(store.Open(tmp_big).ok());
     store.TrimAfterHud();
-    EXPECT(store.cache_max_bytes() == nemc::byob::ApkAssetStore::kPostHudCacheMaxBytes && store.cache_max_bytes() == 96ULL * 1024 * 1024);
+    EXPECT(store.cache_max_bytes() == nemc::byob::ApkAssetStore::kPostHudCacheMaxBytes && store.cache_max_bytes() == 128ULL * 1024 * 1024);
     auto r1 = store.ReadAssetShared("ui/atlas_a.astc"), r2 = store.ReadAssetShared("ui/mid6m.bin"), r3 = store.ReadAssetShared("ui/big10m.bin");
     EXPECT(r1.ok() && r2.ok() && r3.ok() && r3.value()->size() == blob_c.size());
     const std::uint64_t hits_before = store.cache_hits();

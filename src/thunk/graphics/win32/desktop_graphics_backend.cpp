@@ -27,10 +27,8 @@ Win32DesktopGraphicsBackend::~Win32DesktopGraphicsBackend() {
     shader_precompiler_.StopAndJoin();
     {
         std::lock_guard lk(bridge_.mu);
-        bridge_.BindGlShadowStateLocked(nullptr);
-        bridge_.active_win_tid.store(0, std::memory_order_release);
-        bridge_.active = false;
-        bridge_.shader_cache.Shutdown();
+        bridge_.ShutdownResourcesLocked();
+        SecondaryWglRegistry::Instance().ShutdownAllLocked(gpu_);
     }
     headless_->BindGlShadowState(nullptr);
     graphics::astc::ShutdownAstcDecodeRuntime();
@@ -102,7 +100,7 @@ void Win32DesktopGraphicsBackend::BindGlShadowState(GlShadowState* s) noexcept {
 }
 
 bool Win32DesktopGraphicsBackend::IsPrimaryLiveContextOnCurrentThread() const noexcept {
-    if (gpu_.using_angle || gpu_.using_wgl) return bridge_.IsLiveOnCurrentThreadFast();
+    if (gpu_.using_angle || gpu_.using_wgl) return bridge_.IsPrimaryLiveOnCurrentThreadFast();
     return headless_->IsPrimaryLiveContextOnCurrentThread();
 }
 
@@ -220,7 +218,7 @@ std::uint64_t Win32DesktopGraphicsBackend::EglGetCurrentSurface(std::int32_t rd)
 }
 bool Win32DesktopGraphicsBackend::EglSwapBuffers(std::uint64_t d, std::uint64_t s) {
     if (!headless_->EglSwapBuffers(d, s)) return false;
-    if (bridge_.IsLiveOnCurrentThreadFast()) {
+    if (bridge_.IsPrimaryLiveOnCurrentThreadFast() && win_.open.load(std::memory_order_acquire)) {
         bridge_.OnSwapBuffersLive();
         frame_capture_.CaptureFromActiveGlContext(
             win_.width.load(std::memory_order_relaxed),
@@ -239,7 +237,7 @@ bool Win32DesktopGraphicsBackend::EglSwapBuffers(std::uint64_t d, std::uint64_t 
     return true;
 }
 bool Win32DesktopGraphicsBackend::EglSwapInterval(std::uint64_t d, std::int32_t interval) {
-    if (bridge_.IsLiveOnCurrentThreadFast()) {
+    if (bridge_.IsPrimaryLiveOnCurrentThreadFast()) {
         if (gpu_.using_angle && gpu_.angle.eglSwapInterval) {
             (void)gpu_.angle.eglSwapInterval(gpu_.angle_display, 0);
         } else if (gpu_.using_wgl && gpu_.wgl.wglSwapIntervalEXT) {
@@ -269,8 +267,9 @@ const char* Win32DesktopGraphicsBackend::GlGetStringi(std::uint32_t n, std::uint
 }
 std::size_t Win32DesktopGraphicsBackend::GlGetIntegerv(std::uint32_t p, std::int32_t* o, std::size_t c) const noexcept {
     std::size_t w = 0;
-    const bool vp_stale = (p == 0x0BA2U || p == 0x0C10U) && bridge_.viewport_dirty.load(std::memory_order_acquire);
-    if (!vp_stale && bridge_.IsLiveOnCurrentThreadFast() && bridge_.state_cache.TryGetIntegerv(p, o, c, w)) return w;
+    const bool vp_stale = (p == 0x0BA2U || p == 0x0C10U) && bridge_.IsPrimaryLiveOnCurrentThreadFast() &&
+                          bridge_.viewport_dirty.load(std::memory_order_acquire);
+    if (!vp_stale && bridge_.IsLiveOnCurrentThreadFast() && bridge_.CurrentStateCache().TryGetIntegerv(p, o, c, w)) return w;
     return headless_->GlGetIntegerv(p, o, c);
 }
 std::size_t Win32DesktopGraphicsBackend::GlGetFloatv(std::uint32_t p, float* o, std::size_t c) const noexcept {
@@ -278,7 +277,7 @@ std::size_t Win32DesktopGraphicsBackend::GlGetFloatv(std::uint32_t p, float* o, 
 }
 std::size_t Win32DesktopGraphicsBackend::GlGetBooleanv(std::uint32_t p, std::uint8_t* o, std::size_t c) const noexcept {
     std::size_t w = 0;
-    if (bridge_.IsLiveOnCurrentThreadFast() && bridge_.state_cache.TryGetBooleanv(p, o, c, w)) return w;
+    if (bridge_.IsLiveOnCurrentThreadFast() && bridge_.CurrentStateCache().TryGetBooleanv(p, o, c, w)) return w;
     return headless_->GlGetBooleanv(p, o, c);
 }
 void Win32DesktopGraphicsBackend::GlGetShaderPrecisionFormat(std::uint32_t st, std::uint32_t pt,
@@ -300,125 +299,125 @@ void Win32DesktopGraphicsBackend::GlGetInternalformativ(std::uint32_t t, std::ui
 
 void Win32DesktopGraphicsBackend::GlViewport(std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h) noexcept {
     LiveOr([&] {
-        bridge_.SyncViewportDirty();
-        if (bridge_.state_cache.ShouldSetViewport(x, y, w, h)) bridge_.FwdLiveUnchecked(bridge_.fwd.glViewport, x, y, w, h);
+        if (bridge_.IsPrimaryLiveOnCurrentThreadFast()) bridge_.SyncViewportDirty();
+        if (bridge_.CurrentStateCache().ShouldSetViewport(x, y, w, h)) bridge_.FwdLiveUnchecked(bridge_.fwd.glViewport, x, y, w, h);
     }, [&] { headless_->GlViewport(x, y, w, h); });
 }
 void Win32DesktopGraphicsBackend::GlScissor(std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h) noexcept {
     LiveOr([&] {
-        bridge_.SyncViewportDirty();
-        if (bridge_.state_cache.ShouldSetScissor(x, y, w, h)) bridge_.FwdLiveUnchecked(bridge_.fwd.glScissor, x, y, w, h);
+        if (bridge_.IsPrimaryLiveOnCurrentThreadFast()) bridge_.SyncViewportDirty();
+        if (bridge_.CurrentStateCache().ShouldSetScissor(x, y, w, h)) bridge_.FwdLiveUnchecked(bridge_.fwd.glScissor, x, y, w, h);
     }, [&] { headless_->GlScissor(x, y, w, h); });
 }
 void Win32DesktopGraphicsBackend::GlClearColor(float r, float g, float b, float a) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetClearColor(r, g, b, a); }, bridge_.fwd.glClearColor,
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetClearColor(r, g, b, a); }, bridge_.fwd.glClearColor,
                [&] { headless_->GlClearColor(r, g, b, a); }, r, g, b, a);
 }
 void Win32DesktopGraphicsBackend::GlClearDepthf(float d) noexcept {
-    LiveOr([&] { if (bridge_.state_cache.ext.ShouldSetClearDepthf(d)) BridgeClearDepthf(bridge_, d); },
+    LiveOr([&] { if (bridge_.CurrentStateCache().ext.ShouldSetClearDepthf(d)) BridgeClearDepthf(bridge_, d); },
            [&] { headless_->GlClearDepthf(d); });
 }
 void Win32DesktopGraphicsBackend::GlClearStencil(std::int32_t s) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetClearStencil(s); }, bridge_.fwd.glClearStencil,
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetClearStencil(s); }, bridge_.fwd.glClearStencil,
                [&] { headless_->GlClearStencil(s); }, s);
 }
 void Win32DesktopGraphicsBackend::GlColorMask(bool r, bool g, bool b, bool a) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetColorMask(r, g, b, a); }, bridge_.fwd.glColorMask,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetColorMask(r, g, b, a); }, bridge_.fwd.glColorMask,
                [&] { headless_->GlColorMask(r, g, b, a); },
                static_cast<std::uint8_t>(r), static_cast<std::uint8_t>(g),
                static_cast<std::uint8_t>(b), static_cast<std::uint8_t>(a));
 }
 void Win32DesktopGraphicsBackend::GlDepthMask(bool f) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetDepthMask(f); }, bridge_.fwd.glDepthMask,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetDepthMask(f); }, bridge_.fwd.glDepthMask,
                [&] { headless_->GlDepthMask(f); }, static_cast<std::uint8_t>(f));
 }
 void Win32DesktopGraphicsBackend::GlDepthRangef(float n, float f) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetDepthRangef(n, f); }, bridge_.fwd.ext.glDepthRangef,
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetDepthRangef(n, f); }, bridge_.fwd.ext.glDepthRangef,
                [&] { headless_->GlDepthRangef(n, f); }, n, f);
 }
 void Win32DesktopGraphicsBackend::GlBlendColor(float r, float g, float b, float a) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetBlendColor(r, g, b, a); }, bridge_.fwd.ext.glBlendColor,
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetBlendColor(r, g, b, a); }, bridge_.fwd.ext.glBlendColor,
                [&] { headless_->GlBlendColor(r, g, b, a); }, r, g, b, a);
 }
 void Win32DesktopGraphicsBackend::GlEnable(std::uint32_t c) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetCap(c, true); }, bridge_.fwd.glEnable,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetCap(c, true); }, bridge_.fwd.glEnable,
                [&] { headless_->GlEnable(c); }, c);
 }
 void Win32DesktopGraphicsBackend::GlDisable(std::uint32_t c) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetCap(c, false); }, bridge_.fwd.glDisable,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetCap(c, false); }, bridge_.fwd.glDisable,
                [&] { headless_->GlDisable(c); }, c);
 }
 bool Win32DesktopGraphicsBackend::GlIsEnabled(std::uint32_t c) const noexcept {
     if (bridge_.IsLiveOnCurrentThreadFast()) {
         bool en = false;
-        if (bridge_.state_cache.TryIsEnabled(c, en)) return en;
+        if (bridge_.CurrentStateCache().TryIsEnabled(c, en)) return en;
         if (bridge_.fwd.glIsEnabled) return bridge_.fwd.glIsEnabled(c) != 0;
     }
     return headless_->GlIsEnabled(c);
 }
 void Win32DesktopGraphicsBackend::GlBlendFunc(std::uint32_t s, std::uint32_t d) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetBlendFunc(s, d, s, d); }, bridge_.fwd.glBlendFunc,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetBlendFunc(s, d, s, d); }, bridge_.fwd.glBlendFunc,
                [&] { headless_->GlBlendFunc(s, d); }, s, d);
 }
 void Win32DesktopGraphicsBackend::GlBlendFuncSeparate(std::uint32_t sr, std::uint32_t dr,
                                                       std::uint32_t sa, std::uint32_t da) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetBlendFunc(sr, dr, sa, da); }, bridge_.fwd.glBlendFuncSeparate,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetBlendFunc(sr, dr, sa, da); }, bridge_.fwd.glBlendFuncSeparate,
                [&] { headless_->GlBlendFuncSeparate(sr, dr, sa, da); }, sr, dr, sa, da);
 }
 void Win32DesktopGraphicsBackend::GlBlendEquation(std::uint32_t m) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetBlendEquation(m, m); }, bridge_.fwd.glBlendEquation,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetBlendEquation(m, m); }, bridge_.fwd.glBlendEquation,
                [&] { headless_->GlBlendEquation(m); }, m);
 }
 void Win32DesktopGraphicsBackend::GlBlendEquationSeparate(std::uint32_t mr, std::uint32_t ma) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetBlendEquation(mr, ma); }, bridge_.fwd.glBlendEquationSeparate,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetBlendEquation(mr, ma); }, bridge_.fwd.glBlendEquationSeparate,
                [&] { headless_->GlBlendEquationSeparate(mr, ma); }, mr, ma);
 }
 void Win32DesktopGraphicsBackend::GlDepthFunc(std::uint32_t f) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetDepthFunc(f); }, bridge_.fwd.glDepthFunc,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetDepthFunc(f); }, bridge_.fwd.glDepthFunc,
                [&] { headless_->GlDepthFunc(f); }, f);
 }
 void Win32DesktopGraphicsBackend::GlCullFace(std::uint32_t m) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetCullFace(m); }, bridge_.fwd.glCullFace,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetCullFace(m); }, bridge_.fwd.glCullFace,
                [&] { headless_->GlCullFace(m); }, m);
 }
 void Win32DesktopGraphicsBackend::GlFrontFace(std::uint32_t m) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetFrontFace(m); }, bridge_.fwd.glFrontFace,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetFrontFace(m); }, bridge_.fwd.glFrontFace,
                [&] { headless_->GlFrontFace(m); }, m);
 }
 void Win32DesktopGraphicsBackend::GlStencilFunc(std::uint32_t f, std::int32_t r, std::uint32_t m) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetStencilFunc(0x0408U, f, r, m); },
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetStencilFunc(0x0408U, f, r, m); },
                bridge_.fwd.ext.glStencilFunc, [&] { headless_->GlStencilFunc(f, r, m); }, f, r, m);
 }
 void Win32DesktopGraphicsBackend::GlStencilFuncSeparate(std::uint32_t fa, std::uint32_t f,
                                                         std::int32_t r, std::uint32_t m) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetStencilFunc(fa, f, r, m); },
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetStencilFunc(fa, f, r, m); },
                bridge_.fwd.ext.glStencilFuncSeparate, [&] { headless_->GlStencilFuncSeparate(fa, f, r, m); },
                fa, f, r, m);
 }
 void Win32DesktopGraphicsBackend::GlStencilOp(std::uint32_t a, std::uint32_t b, std::uint32_t c) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetStencilOp(0x0408U, a, b, c); },
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetStencilOp(0x0408U, a, b, c); },
                bridge_.fwd.ext.glStencilOp, [&] { headless_->GlStencilOp(a, b, c); }, a, b, c);
 }
 void Win32DesktopGraphicsBackend::GlStencilOpSeparate(std::uint32_t fa, std::uint32_t a,
                                                       std::uint32_t b, std::uint32_t c) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetStencilOp(fa, a, b, c); },
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetStencilOp(fa, a, b, c); },
                bridge_.fwd.ext.glStencilOpSeparate, [&] { headless_->GlStencilOpSeparate(fa, a, b, c); },
                fa, a, b, c);
 }
 void Win32DesktopGraphicsBackend::GlStencilMask(std::uint32_t m) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetStencilMask(0x0408U, m); },
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetStencilMask(0x0408U, m); },
                bridge_.fwd.ext.glStencilMask, [&] { headless_->GlStencilMask(m); }, m);
 }
 void Win32DesktopGraphicsBackend::GlStencilMaskSeparate(std::uint32_t fa, std::uint32_t m) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetStencilMask(fa, m); },
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetStencilMask(fa, m); },
                bridge_.fwd.ext.glStencilMaskSeparate, [&] { headless_->GlStencilMaskSeparate(fa, m); }, fa, m);
 }
 void Win32DesktopGraphicsBackend::GlPolygonOffset(float fa, float u) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetPolygonOffset(fa, u); },
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetPolygonOffset(fa, u); },
                bridge_.fwd.ext.glPolygonOffset, [&] { headless_->GlPolygonOffset(fa, u); }, fa, u);
 }
 void Win32DesktopGraphicsBackend::GlPixelStorei(std::uint32_t p, std::int32_t v) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ext.ShouldSetPixelStorei(p, v); },
+    LiveCached([&] { return bridge_.CurrentStateCache().ext.ShouldSetPixelStorei(p, v); },
                bridge_.fwd.glPixelStorei, [&] { headless_->GlPixelStorei(p, v); }, p, v);
 }
 

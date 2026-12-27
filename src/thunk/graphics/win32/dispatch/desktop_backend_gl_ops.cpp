@@ -200,19 +200,20 @@ void Win32DesktopGraphicsBackend::GlBufferSubData(std::uint32_t t, std::int64_t 
     }, [&] { headless_->GlBufferSubData(t, o, sz, d); });
 }
 void Win32DesktopGraphicsBackend::GlActiveTexture(std::uint32_t tex) noexcept {
-    LiveCached([&] { return bridge_.state_cache.ShouldSetActiveTexture(tex); }, bridge_.fwd.glActiveTexture,
+    LiveCached([&] { return bridge_.CurrentStateCache().ShouldSetActiveTexture(tex); }, bridge_.fwd.glActiveTexture,
                [&] { headless_->GlActiveTexture(tex); }, tex);
 }
 void Win32DesktopGraphicsBackend::GlTexImage2D(std::uint32_t t, std::int32_t l, std::int32_t ifmt, std::int32_t w,
                                                std::int32_t h, std::int32_t b, std::uint32_t f, std::uint32_t ty,
                                                const void* px) {
     LiveTex([&] {
-        const std::uint32_t gtex = bridge_.state_cache.BoundTexGuestId(t);
+        auto& sc = bridge_.CurrentStateCache();
+        const std::uint32_t gtex = sc.BoundTexGuestId(t);
         if (l == 0) {
-            bridge_.state_cache.SetBoundTextureSrgb(t, IsSrgbInternalFmt(ifmt));
+            sc.SetBoundTextureSrgb(t, IsSrgbInternalFmt(ifmt));
             if (gtex != 0) bridge_.astc_tex_mode.Set(gtex, 1U);
         }
-        bridge_.ui_font_mip.OnTexImage2D(t, gtex, l, ifmt, w, h);
+        if (bridge_.IsPrimaryLiveOnCurrentThreadFast()) bridge_.ui_font_mip.OnTexImage2D(t, gtex, l, ifmt, w, h);
         bridge_.FwdLiveUnchecked(bridge_.fwd.glTexImage2D, t, l,
                                  NormalizeWglInternalFmt(bridge_.translate_glsl_es, ifmt, ty), w, h, b,
                                  NormalizeWglTexFormat(bridge_.translate_glsl_es, f),
@@ -223,7 +224,9 @@ void Win32DesktopGraphicsBackend::GlTexSubImage2D(std::uint32_t t, std::int32_t 
                                                   std::int32_t w, std::int32_t h, std::uint32_t f, std::uint32_t ty,
                                                   const void* px) {
     LiveTex([&] {
-        bridge_.ui_font_mip.OnTexSubImage2D(t, bridge_.state_cache.BoundTexGuestId(t), l);
+        if (bridge_.IsPrimaryLiveOnCurrentThreadFast()) {
+            bridge_.ui_font_mip.OnTexSubImage2D(t, bridge_.state_cache.BoundTexGuestId(t), l);
+        }
         bridge_.FwdLiveUnchecked(bridge_.fwd.glTexSubImage2D, t, l, xo, yo, w, h,
                                  NormalizeWglTexFormat(bridge_.translate_glsl_es, f),
                                  NormalizeWglTexType(bridge_.translate_glsl_es, ty), px);
@@ -233,7 +236,9 @@ void Win32DesktopGraphicsBackend::GlCompressedTexImage2D(std::uint32_t t, std::i
                                                          std::int32_t w, std::int32_t h, std::int32_t b,
                                                          std::int32_t isz, const void* d) {
     LiveTex([&] {
-        bridge_.ui_font_mip.OnCompressedUpload(t, bridge_.state_cache.BoundTexGuestId(t));
+        if (bridge_.IsPrimaryLiveOnCurrentThreadFast()) {
+            bridge_.ui_font_mip.OnCompressedUpload(t, bridge_.state_cache.BoundTexGuestId(t));
+        }
         BridgeCompressedTexImage2D(bridge_, t, l, ifmt, w, h, b, isz, d, GlHasUnpackBufferBound());
     }, [&] { headless_->GlCompressedTexImage2D(t, l, ifmt, w, h, b, isz, d); });
 }
@@ -241,31 +246,37 @@ void Win32DesktopGraphicsBackend::GlCompressedTexSubImage2D(std::uint32_t t, std
                                                             std::int32_t yo, std::int32_t w, std::int32_t h,
                                                             std::uint32_t f, std::int32_t isz, const void* d) {
     LiveTex([&] {
-        bridge_.ui_font_mip.OnCompressedUpload(t, bridge_.state_cache.BoundTexGuestId(t));
+        if (bridge_.IsPrimaryLiveOnCurrentThreadFast()) {
+            bridge_.ui_font_mip.OnCompressedUpload(t, bridge_.state_cache.BoundTexGuestId(t));
+        }
         BridgeCompressedTexSubImage2D(bridge_, t, l, xo, yo, w, h, f, isz, d, GlHasUnpackBufferBound());
     }, [&] { headless_->GlCompressedTexSubImage2D(t, l, xo, yo, w, h, f, isz, d); });
 }
 void Win32DesktopGraphicsBackend::GlTexStorage2D(std::uint32_t t, std::int32_t lv, std::uint32_t ifmt,
                                                  std::int32_t w, std::int32_t h) {
     LiveTex([&] {
-        const std::uint32_t gtex = bridge_.state_cache.BoundTexGuestId(t);
-        bridge_.state_cache.SetBoundTextureSrgb(t, IsSrgbInternalFmt(static_cast<std::int32_t>(ifmt)));
+        auto& sc = bridge_.CurrentStateCache();
+        const std::uint32_t gtex = sc.BoundTexGuestId(t);
+        sc.SetBoundTextureSrgb(t, IsSrgbInternalFmt(static_cast<std::int32_t>(ifmt)));
         if (gtex != 0) bridge_.astc_tex_mode.Set(gtex, 1U);
-        const std::int32_t eff_lv = bridge_.ui_font_mip.OnTexStorage2D(t, gtex, lv, ifmt, w, h);
+        const std::int32_t eff_lv = bridge_.IsPrimaryLiveOnCurrentThreadFast()
+            ? bridge_.ui_font_mip.OnTexStorage2D(t, gtex, lv, ifmt, w, h, &bridge_.fwd, &sc) : lv;
         bridge_.FwdLiveUnchecked(bridge_.fwd.ext.glTexStorage2D, t, eff_lv, NormalizeWglStorageFmt(bridge_, ifmt), w, h);
     }, [&] { headless_->GlTexStorage2D(t, lv, ifmt, w, h); });
 }
 void Win32DesktopGraphicsBackend::GlTexParameteri(std::uint32_t t, std::uint32_t p, std::int32_t v) noexcept {
     LiveOr([&] {
-        const std::int32_t eff_v = bridge_.ui_font_mip.FilterTexParameteri(t, bridge_.state_cache.BoundTexGuestId(t), p, v);
-        if (bridge_.state_cache.ShouldSetTexParameteri(t, p, eff_v)) {
+        auto& sc = bridge_.CurrentStateCache();
+        const std::int32_t eff_v = bridge_.IsPrimaryLiveOnCurrentThreadFast()
+            ? bridge_.ui_font_mip.FilterTexParameteri(t, sc.BoundTexGuestId(t), p, v) : v;
+        if (sc.ShouldSetTexParameteri(t, p, eff_v)) {
             bridge_.FwdLiveUnchecked(bridge_.fwd.glTexParameteri, t, p, eff_v);
         }
     }, [&] { headless_->GlTexParameteri(t, p, v); });
 }
 void Win32DesktopGraphicsBackend::GlTexParameterf(std::uint32_t t, std::uint32_t p, float v) noexcept {
     LiveOr([&] {
-        if (bridge_.state_cache.ShouldSetTexParameterf(t, p, v)) {
+        if (bridge_.CurrentStateCache().ShouldSetTexParameterf(t, p, v)) {
             bridge_.FwdLiveUnchecked(bridge_.fwd.glTexParameterf, t, p, v);
         }
     }, [&] { headless_->GlTexParameterf(t, p, v); });
@@ -290,7 +301,7 @@ void Win32DesktopGraphicsBackend::GlTexImage3D(std::uint32_t t, std::int32_t l, 
                                                std::int32_t h, std::int32_t d, std::int32_t b, std::uint32_t f,
                                                std::uint32_t ty, const void* px) {
     LiveTex([&] {
-        if (l == 0) bridge_.state_cache.SetBoundTextureSrgb(t, IsSrgbInternalFmt(ifmt));
+        if (l == 0) bridge_.CurrentStateCache().SetBoundTextureSrgb(t, IsSrgbInternalFmt(ifmt));
         bridge_.FwdLiveUnchecked(bridge_.fwd.ext.glTexImage3D, t, l,
                                  NormalizeWglInternalFmt(bridge_.translate_glsl_es, ifmt, ty), w, h, d, b,
                                  NormalizeWglTexFormat(bridge_.translate_glsl_es, f),
@@ -309,7 +320,7 @@ void Win32DesktopGraphicsBackend::GlTexSubImage3D(std::uint32_t t, std::int32_t 
 void Win32DesktopGraphicsBackend::GlTexStorage3D(std::uint32_t t, std::int32_t lv, std::uint32_t ifmt,
                                                  std::int32_t w, std::int32_t h, std::int32_t d) {
     LiveTex([&] {
-        bridge_.state_cache.SetBoundTextureSrgb(t, IsSrgbInternalFmt(static_cast<std::int32_t>(ifmt)));
+        bridge_.CurrentStateCache().SetBoundTextureSrgb(t, IsSrgbInternalFmt(static_cast<std::int32_t>(ifmt)));
         bridge_.FwdLiveUnchecked(bridge_.fwd.ext.glTexStorage3D, t, lv, NormalizeWglStorageFmt(bridge_, ifmt), w, h, d);
     }, [&] { headless_->GlTexStorage3D(t, lv, ifmt, w, h, d); });
 }
@@ -360,9 +371,12 @@ void Win32DesktopGraphicsBackend::GlVertexAttrib4f(std::uint32_t i, float x, flo
 }
 bool Win32DesktopGraphicsBackend::GlHasUnpackBufferBound() const noexcept {
     return bridge_.IsLiveOnCurrentThreadFast()
-        ? bridge_.state_cache.HasUnpackBufferBound() : headless_->GlHasUnpackBufferBound();
+        ? bridge_.CurrentStateCache().HasUnpackBufferBound() : headless_->GlHasUnpackBufferBound();
 }
-void Win32DesktopGraphicsBackend::GlGenerateMipmap(std::uint32_t t) noexcept { bridge_.FwdVoid(bridge_.fwd.glGenerateMipmap, t); }
+void Win32DesktopGraphicsBackend::GlGenerateMipmap(std::uint32_t t) noexcept {
+    bridge_.FwdVoid(bridge_.fwd.glGenerateMipmap, t);
+    if (bridge_.IsSecondaryLiveOnCurrentThreadFast() && bridge_.fwd.glFlush) bridge_.fwd.glFlush();
+}
 void Win32DesktopGraphicsBackend::GlBindSampler(std::uint32_t u, std::uint32_t s) noexcept { BridgeBindSampler(bridge_, u, s); }
 void Win32DesktopGraphicsBackend::GlSamplerParameteri(std::uint32_t s, std::uint32_t p, std::int32_t v) noexcept {
     BridgeSamplerParamI(bridge_, s, p, v);
@@ -379,7 +393,7 @@ void Win32DesktopGraphicsBackend::GlFramebufferRenderbuffer(std::uint32_t t, std
     BridgeFramebufferRenderbuffer(bridge_, t, a, rt, rb);
 }
 std::uint32_t Win32DesktopGraphicsBackend::PrepareRenderbufferFmt(std::uint32_t ifmt) noexcept {
-    bridge_.state_cache.SetBoundRenderbufferSrgb(IsSrgbInternalFmt(static_cast<std::int32_t>(ifmt)));
+    bridge_.CurrentStateCache().SetBoundRenderbufferSrgb(IsSrgbInternalFmt(static_cast<std::int32_t>(ifmt)));
     return static_cast<std::uint32_t>(
         NormalizeWglInternalFmt(bridge_.translate_glsl_es, static_cast<std::int32_t>(ifmt)));
 }

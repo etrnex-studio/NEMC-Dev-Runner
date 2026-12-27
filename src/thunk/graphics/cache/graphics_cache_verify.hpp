@@ -11,6 +11,7 @@
 #ifdef _WIN32
 #include "thunk/graphics/cache/win32_shader_cache_bridge.hpp"
 #include "thunk/graphics/win32/gl/atlas/ui_font_mipmap.hpp"
+#include "thunk/graphics/win32/gl/cache/win32_gl_bridge_verify.hpp"
 #include "thunk/graphics/win32/gl/win32_dense_handles.hpp"
 #include "thunk/graphics/win32/gl/win32_tex_compat.hpp"
 #endif
@@ -315,6 +316,7 @@ inline bool VerifyDeferredShaderStatusAndAstcTexLock() {
     if (VerifyMockGlProcs::link_status_calls != 1U || bridge.PendingHarvestCount() != 1U || ctrs.programs_linked.load() != 1U) return false;
     bridge.OnDeleteProgram(21U); // deleting pending program removes it cleanly
     if (bridge.PendingHarvestCount() != 0U) return false;
+    if (!VerifyUiTextureLossFixes()) return false;
 #endif
     return true;
 }

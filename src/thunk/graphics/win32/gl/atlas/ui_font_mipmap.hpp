@@ -42,11 +42,8 @@ public:
         switch (static_cast<std::uint32_t>(ifmt)) {
             case 0x8229U: // GL_R8
             case 0x1903U: // GL_RED
-            case 0x1906U: // GL_ALPHA
             case 0x1908U: // GL_RGBA
             case 0x8058U: // GL_RGBA8
-            case 0x1909U: // GL_LUMINANCE
-            case 0x190AU: // GL_LUMINANCE_ALPHA
                 return true;
             default:
                 return false;
@@ -115,12 +112,14 @@ public:
             EraseCandidate(guest_tex);
             return;
         }
-        MarkCandidateDirty(guest_tex, std::min<std::int32_t>(ComputeFullMipLevels(w, h) - 1, kMaxAutoMipLevel), true);
+        (void)MarkCandidateDirty(guest_tex, std::min<std::int32_t>(ComputeFullMipLevels(w, h) - 1, kMaxAutoMipLevel), true, false);
     }
 
     [[nodiscard]] std::int32_t OnTexStorage2D(std::uint32_t target, std::uint32_t guest_tex,
                                               std::int32_t levels, std::uint32_t ifmt,
-                                              std::int32_t w, std::int32_t h) {
+                                              std::int32_t w, std::int32_t h,
+                                              const Win32GlesForwarder* fwd = nullptr,
+                                              Win32GlStateCache* state_cache = nullptr) {
         if (target != kGlTexture2D || guest_tex == 0) return levels;
         if (levels > 1) { Disqualify(guest_tex); return levels; }
         if (!IsEnabled() || levels != 1 || disqualified_.Contains(guest_tex) ||
@@ -129,7 +128,15 @@ public:
             return levels;
         }
         const std::int32_t capped_levels = std::min<std::int32_t>(ComputeFullMipLevels(w, h), kMaxAutoMipLevel + 1);
-        MarkCandidateDirty(guest_tex, capped_levels - 1, true);
+        if (!MarkCandidateDirty(guest_tex, capped_levels - 1, true, true)) {
+            return levels;
+        }
+        // Clamp MAX_LEVEL=0 immediately so sampler objects or default mipmap filters never sample
+        // uninitialized/black mips 1..3 before FlushBeforeDraw runs glGenerateMipmap.
+        if (fwd && fwd->glTexParameteri) {
+            fwd->glTexParameteri(target, kGlTextureMaxLevel, 0);
+            if (state_cache) state_cache->InvalidateTexParamsById(guest_tex);
+        }
         return capped_levels;
     }
 
@@ -284,22 +291,24 @@ private:
         disqualified_.Set(guest_id, true);
         EraseCandidate(guest_id);
     }
-    void MarkCandidateDirty(std::uint32_t guest_id, std::int32_t max_mip_level, bool reset_storage) {
+    [[nodiscard]] bool MarkCandidateDirty(std::uint32_t guest_id, std::int32_t max_mip_level,
+                                          bool reset_storage, bool start_level0_only) {
         if (auto* c = FindCandidate(guest_id)) {
             c->max_mip_level = max_mip_level;
             c->dirty = true;
             if (reset_storage) {
                 c->upgraded = false;
                 c->need_level0_fallback = false;
-                c->sampling_level0_only = false;
+                c->sampling_level0_only = start_level0_only;
                 c->last_gen_frame = 0ULL;
             }
             if (CanRegenNow(*c) && linear_filter_set_.Contains(guest_id)) any_dirty_ = true;
-            return;
+            return true;
         }
-        if (candidates_.size() >= 64U) return;
-        candidates_.push_back(Candidate{guest_id, max_mip_level, true, false, false, false, 0ULL});
+        if (candidates_.size() >= 64U) return false;
+        candidates_.push_back(Candidate{guest_id, max_mip_level, true, false, false, start_level0_only, 0ULL});
         if (linear_filter_set_.Contains(guest_id)) any_dirty_ = true;
+        return true;
     }
 
     std::atomic<bool> enabled_{true};
