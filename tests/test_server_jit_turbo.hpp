@@ -23,10 +23,11 @@
 namespace nemc::test_jit_turbo {
 
 inline void TestTopologyCoreSelection() {
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(6U, 12U) == 8U && nemc::SelectGuestCpuCoresForTopology(8U, 16U) == 8U);
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(4U, 8U) == 6U && nemc::SelectGuestCpuCoresForTopology(6U, 6U) == 6U);
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(7U, 7U) == 7U && nemc::SelectGuestCpuCoresForTopology(8U, 8U) == 8U);
-    EXPECT(nemc::SelectGuestCpuCoresForTopology(2U, 4U) == 6U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(2U, 4U) == 4U && nemc::SelectGuestCpuCoresForTopology(4U, 8U) == 6U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(6U, 12U) == 8U && nemc::SelectGuestCpuCoresForTopology(8U, 16U) == 10U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(12U, 24U) == 12U && nemc::SelectGuestCpuCoresForTopology(16U, 32U) == 12U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(6U, 6U) == 6U && nemc::SelectGuestCpuCoresForTopology(8U, 8U) == 8U &&
+           nemc::SelectGuestCpuCoresForTopology(2U, 2U) == 2U && nemc::SelectGuestCpuCoresForTopology(0U, 0U) == 1U);
     const std::uint32_t detected = nemc::DetectOptimalGuestCoreCount();
     EXPECT(detected >= nemc::kMinDynamicGuestCores && detected <= nemc::kMaxDynamicGuestCores);
 }

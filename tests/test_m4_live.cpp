@@ -3,6 +3,7 @@
 // Covers symbolized Guest fault diagnostics, AGDK GameActivity input ABI, and getLogoStep fix.
 #include "test_fixtures.hpp"
 #include "test_harness.hpp"
+#include "nemc/common/device_profile.hpp"
 #include "nemc/common/input_event.hpp"
 #include "nemc/common/symbolizer.hpp"
 #include "nemc/elf/elf64.hpp"
@@ -17,9 +18,12 @@
 #include "nemc/thunk/thunk_table.hpp"
 
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -313,10 +317,131 @@ void TestDesktopInputDispatchAndLogoStepRegression() {
     EXPECT(resize_call.fn_ptr == 0x500040ULL && resize_call.x_args[5] == 1600ULL && resize_call.x_args[6] == 900ULL);
 }
 
+void TestTrackCScalingAffinityAndCondTimedwait() {
+    // 1. Topology scaling (SMT + non-SMT) across 4/8/12/16/24/32T & dynamic performance core count.
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(2U, 4U) == 4U && nemc::SelectGuestCpuCoresForTopology(4U, 4U) == 4U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(4U, 8U) == 6U && nemc::SelectGuestCpuCoresForTopology(6U, 6U) == 6U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(6U, 12U) == 8U && nemc::SelectGuestCpuCoresForTopology(8U, 8U) == 8U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(8U, 16U) == 10U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(12U, 24U) == 12U && nemc::SelectGuestCpuCoresForTopology(16U, 32U) == 12U);
+    EXPECT(nemc::SelectGuestCpuCoresForTopology(0U, 12U) == 6U && nemc::SelectGuestCpuCoresForTopology(0U, 2U) == 2U);
+    const std::uint32_t perf10 = nemc::DetectGuestPerformanceCoreCount(10U);
+    EXPECT(perf10 >= 2U && perf10 <= 10U);
+
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    nemc::thunk::SetBionicReportedCores(thunks, 10U);
+
+    nemc::jni::FakeJvmConfig jcfg{};
+    jcfg.device_profile.cpu_cores = 10U;
+    nemc::jni::FakeJvm jvm(arena, thunks);
+    EXPECT(jvm.Initialize(jcfg).ok());
+    EXPECT(thunks.Seal().ok());
+
+    auto reg = arena.AllocateRegion(0x8000, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    EXPECT(reg.ok());
+    const nemc::GuestAddr base = reg.value();
+    const std::uint64_t act = jvm.CreateMainActivity();
+    const nemc::GuestAddr env = jvm.jni_env_ptr();
+    EXPECT(arena.WriteBytes(base + 0x00, "getPerformanceCoreCount", 24));
+    EXPECT(arena.WriteBytes(base + 0x40, "()I", 4));
+    const std::uint64_t cls = InvokeJniSlot(arena, thunks, env, 31, act).x[0];
+    const std::uint64_t mid = InvokeJniSlot(arena, thunks, env, 33, cls, base + 0x00, base + 0x40).x[0];
+    EXPECT(mid != 0 && InvokeJniSlot(arena, thunks, env, 49, act, mid).x[0] == perf10);
+
+    // 2. libc!sched_getaffinity bitmask (>64B buffer zeroing + invalid args/errno).
+    auto tls = nemc::thunk::AllocateBionicTls(arena, nemc::kVirtualGuestTid);
+    EXPECT(tls.ok());
+    auto call_with_tls = [&](const char* sym, nemc::GuestAddr tpidr, std::uint64_t a0 = 0,
+                             std::uint64_t a1 = 0, std::uint64_t a2 = 0) {
+        nemc::thunk::GuestCpuState st{};
+        st.tpidr_el0 = tpidr;
+        st.x[0] = a0; st.x[1] = a1; st.x[2] = a2;
+        EXPECT(thunks.Dispatch(thunks.FindThunkId(sym), st));
+        return st.x[0];
+    };
+    auto read_errno = [&](nemc::GuestAddr tpidr) {
+        std::int32_t err = 0;
+        const nemc::GuestAddr slot = call_with_tls("__errno", tpidr);
+        EXPECT(slot != 0 && arena.ReadBytes(slot, &err, sizeof(err)));
+        return err;
+    };
+
+    const nemc::GuestAddr mask_va = base + 0x100;
+    std::memset(arena.HostPtr(mask_va), 0xAA, 128);
+    EXPECT(call_with_tls("sched_getaffinity", tls.value().tpidr_el0, 0, 128, mask_va) == 0ULL);
+    std::uint64_t mask_lo = 0;
+    EXPECT(arena.ReadBytes(mask_va, &mask_lo, 8) && mask_lo == ((1ULL << 10U) - 1ULL));
+    for (std::size_t i = 8; i < 128; ++i) EXPECT(arena.HostPtr(mask_va)[i] == 0U);
+
+    EXPECT(call_with_tls("sched_getaffinity", tls.value().tpidr_el0, 0, 128, 0) == ~0ULL);
+    EXPECT(read_errno(tls.value().tpidr_el0) == 14); // EFAULT
+    EXPECT(call_with_tls("sched_getaffinity", tls.value().tpidr_el0, 0, 4, mask_va) == ~0ULL);
+    EXPECT(read_errno(tls.value().tpidr_el0) == 22); // EINVAL
+    auto ro_reg = arena.AllocateRegion(0x4000, nemc::kPageSize16K, nemc::mem::Prot::Read);
+    EXPECT(ro_reg.ok());
+    EXPECT(call_with_tls("sched_getaffinity", tls.value().tpidr_el0, 0, 128, ro_reg.value()) == ~0ULL);
+    EXPECT(read_errno(tls.value().tpidr_el0) == 14); // EFAULT
+
+    // 3. Concurrent pthread_cond_timedwait with CLOCK_MONOTONIC (lock-free clock_id lookup).
+    const nemc::GuestAddr attr_va = base + 0x200;
+    const nemc::GuestAddr cond_va = base + 0x240;
+    const nemc::GuestAddr mu_va = base + 0x280;
+    std::memset(arena.HostPtr(attr_va), 0, 0x100);
+    EXPECT(call_with_tls("pthread_condattr_init", tls.value().tpidr_el0, attr_va) == 0ULL);
+    EXPECT(call_with_tls("pthread_condattr_setclock", tls.value().tpidr_el0, attr_va, 1ULL) == 0ULL);
+    EXPECT(call_with_tls("pthread_cond_init", tls.value().tpidr_el0, cond_va, attr_va) == 0ULL);
+    EXPECT(call_with_tls("pthread_mutex_init", tls.value().tpidr_el0, mu_va, 0) == 0ULL);
+
+    std::atomic<int> timeouts{0};
+    std::atomic<int> woken{0};
+    std::atomic<bool> ready{false};
+    std::vector<std::thread> waiters;
+    for (int i = 0; i < 4; ++i) {
+        waiters.emplace_back([&, i]() {
+            const nemc::GuestAddr ts_va = base + 0x300 + static_cast<std::uint64_t>(i) * 32ULL;
+            auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const std::int64_t past_ns = std::max<std::int64_t>(0LL, now_ns - 5'000'000LL);
+            const std::int64_t past_ts[2] = {past_ns / 1'000'000'000LL, past_ns % 1'000'000'000LL};
+            EXPECT(arena.WriteBytes(ts_va, past_ts, sizeof(past_ts)));
+            EXPECT(call_with_tls("pthread_mutex_lock", 0, mu_va) == 0ULL);
+            const std::uint64_t rc_to = call_with_tls("pthread_cond_timedwait", 0, cond_va, mu_va, ts_va);
+            EXPECT(call_with_tls("pthread_mutex_unlock", 0, mu_va) == 0ULL);
+            if (rc_to == 110ULL) timeouts.fetch_add(1, std::memory_order_relaxed);
+
+            now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count() + 1'500'000'000LL;
+            const std::int64_t fut_ts[2] = {now_ns / 1'000'000'000LL, now_ns % 1'000'000'000LL};
+            EXPECT(arena.WriteBytes(ts_va, fut_ts, sizeof(fut_ts)));
+            EXPECT(call_with_tls("pthread_mutex_lock", 0, mu_va) == 0ULL);
+            while (!ready.load(std::memory_order_acquire)) {
+                const std::uint64_t rc = call_with_tls("pthread_cond_timedwait", 0, cond_va, mu_va, ts_va);
+                EXPECT(rc == 0ULL);
+            }
+            EXPECT(call_with_tls("pthread_mutex_unlock", 0, mu_va) == 0ULL);
+            woken.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT(call_with_tls("pthread_mutex_lock", 0, mu_va) == 0ULL);
+    ready.store(true, std::memory_order_release);
+    EXPECT(call_with_tls("pthread_cond_broadcast", 0, cond_va) == 0ULL);
+    EXPECT(call_with_tls("pthread_mutex_unlock", 0, mu_va) == 0ULL);
+    for (auto& w : waiters) w.join();
+    EXPECT(timeouts.load() == 4 && woken.load() == 4);
+    EXPECT(call_with_tls("pthread_cond_destroy", tls.value().tpidr_el0, cond_va) == 0ULL);
+    EXPECT(call_with_tls("pthread_condattr_destroy", tls.value().tpidr_el0, attr_va) == 0ULL);
+}
+
 } // namespace
 
 void RunM4LiveTests() {
     TestElfSymbolizerAndFaultDiagnostics();
     TestGles3FullPipelineThunks();
     TestDesktopInputDispatchAndLogoStepRegression();
+    TestTrackCScalingAffinityAndCondTimedwait();
 }

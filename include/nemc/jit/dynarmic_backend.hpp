@@ -50,6 +50,8 @@ public:
     void FlushCodeCachePersistence() override;
     void DisableShutdownPersistence() noexcept override;
     void SetLoadingPhase(bool loading) noexcept override;
+    [[nodiscard]] bool IsLoadingPhase() const noexcept;
+    [[nodiscard]] std::uint32_t AdaptiveDirectIrSlotCount() const noexcept;
     void NotifyHudScreenReached() noexcept override;
     void TickIdlePrewarm(std::uint64_t budget_us) noexcept override;
     [[nodiscard]] std::uint64_t DirectIrPostHudReoptCount() const noexcept override;

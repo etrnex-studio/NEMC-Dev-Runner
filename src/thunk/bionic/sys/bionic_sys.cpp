@@ -126,7 +126,14 @@ void RegisterTimeAndIdentity(const std::shared_ptr<BionicContext>& ctx,
     (void)t.Register("getpagesize", "libc.so", [](GuestCpuState& st) { st.x[0] = kPageSize4K; }, false);
     (void)t.Register("getprogname", "libc.so", [ctx](GuestCpuState& st) { st.x[0] = ctx->data.progname_va; }, false);
     (void)t.Register("getauxval", "libc.so", [](GuestCpuState& st) {
-        st.x[0] = (st.x[0] == 6) ? kPageSize4K : ((st.x[0] == 16) ? 0x3ULL : 0ULL);
+#if defined(_M_X64) || defined(__x86_64__)
+        // AT_PAGESZ (6) = 4 KiB; AT_HWCAP (16) = FP (0x1) | ASIMD (0x2) | CRC32 (0x80) | ATOMICS (0x100).
+        constexpr std::uint64_t kHwcap = 0x183ULL;
+#else
+        // AT_PAGESZ (6) = 4 KiB; AT_HWCAP (16) = FP (0x1) | ASIMD (0x2) | CRC32 (0x80).
+        constexpr std::uint64_t kHwcap = 0x83ULL;
+#endif
+        st.x[0] = (st.x[0] == 6) ? kPageSize4K : ((st.x[0] == 16) ? kHwcap : 0ULL);
     }, false);
     (void)t.Register("sysconf", "libc.so", [ctx](GuestCpuState& st) {
         const std::uint64_t cores = ctx->ReportedCpuCores();

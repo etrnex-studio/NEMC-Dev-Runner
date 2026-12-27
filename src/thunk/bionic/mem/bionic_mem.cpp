@@ -295,21 +295,24 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
         if ((flags & 0x10ULL) != 0 && hint != 0) {
             const std::uint64_t fixed_len = AlignUp(req_len, kPageSize4K);
             if ((flags & 0x20ULL) != 0 && arena_prot == mem::Prot::None) {
-                if (!ctx->arena.DecommitRegion(hint, fixed_len)) {
+                bool had_exec = false;
+                if (!ctx->arena.DecommitRegion(hint, fixed_len, &had_exec)) {
                     ctx->SetGuestErrno(st, 12);
                     st.x[0] = ~0ULL;
                     return;
                 }
-                InvalidateCodeIfBound(*ctx, hint, fixed_len);
+                if (had_exec) InvalidateCodeIfBound(*ctx, hint, fixed_len);
                 st.x[0] = hint;
                 return;
             }
+            const bool had_exec = ctx->arena.HasEverExecOverlap(hint, fixed_len);
             auto prot_res = ctx->arena.Protect(hint, req_len, arena_prot);
             if (!prot_res) { ctx->SetGuestErrno(st, 12); st.x[0] = ~0ULL; return; }
+            if ((raw_prot & 0x4ULL) != 0) ctx->arena.MarkEverExec(hint, fixed_len);
             if (mem::HasProt(arena_prot, mem::Prot::Write) && ctx->arena.IsWritable(hint, fixed_len)) {
                 std::memset(ctx->arena.HostPtr(hint), 0, static_cast<std::size_t>(fixed_len));
             }
-            InvalidateCodeIfBound(*ctx, hint, fixed_len);
+            if (had_exec || (raw_prot & 0x4ULL) != 0) InvalidateCodeIfBound(*ctx, hint, fixed_len);
             st.x[0] = hint;
             return;
         }
@@ -339,7 +342,10 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
             }
             if (arena_prot != mem::Prot::RW) (void)ctx->arena.Protect(va, aligned_len, arena_prot);
         }
-        if ((raw_prot & 0x4ULL) != 0) InvalidateCodeIfBound(*ctx, va, aligned_len);
+        if ((raw_prot & 0x4ULL) != 0) {
+            ctx->arena.MarkEverExec(va, aligned_len);
+            InvalidateCodeIfBound(*ctx, va, aligned_len);
+        }
         st.x[0] = va;
     }, false, 6);
     (void)t.Register("msync", "libc.so", [shared_maps](GuestCpuState& st) {
@@ -352,7 +358,8 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
         shared_maps->FlushRange(addr, len, true);
         if (addr != 0 && len > 0) {
             const std::uint64_t aligned = AlignUp(len, kPageSize4K);
-            if (ctx->arena.DecommitRegion(addr, aligned).ok()) {
+            bool had_exec = false;
+            if (ctx->arena.DecommitRegion(addr, aligned, &had_exec).ok() && had_exec) {
                 InvalidateCodeIfBound(*ctx, addr, aligned);
             }
         }
@@ -364,6 +371,7 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
         if (ok && (raw_prot & 0x4ULL) != 0 && st.x[0] != 0 && st.x[1] > 0) {
             const GuestAddr start = AlignDown(st.x[0], kPageSize4K);
             const GuestAddr end = AlignUp(st.x[0] + st.x[1], kPageSize4K);
+            ctx->arena.MarkEverExec(start, end - start);
             InvalidateCodeIfBound(*ctx, start, end - start);
         }
         st.x[0] = ok ? 0ULL : static_cast<std::uint64_t>(-1LL);
@@ -388,7 +396,8 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
         }
         if (old_va != 0 && old_len > 0) {
             const std::uint64_t aligned = AlignUp(old_len, kPageSize4K);
-            if (ctx->arena.DecommitRegion(old_va, aligned).ok()) {
+            bool had_exec = false;
+            if (ctx->arena.DecommitRegion(old_va, aligned, &had_exec).ok() && had_exec) {
                 InvalidateCodeIfBound(*ctx, old_va, aligned);
             }
         }

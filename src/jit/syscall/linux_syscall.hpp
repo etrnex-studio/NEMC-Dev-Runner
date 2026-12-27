@@ -7,6 +7,7 @@
 #include "nemc/mem/fastmem_arena.hpp"
 #include "nemc/thunk/thunk_table.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -28,6 +29,8 @@ public:
 
     using CodeInvalidationFn = std::function<void(GuestAddr, std::size_t)>;
     void SetCodeInvalidationCallback(CodeInvalidationFn fn) { invalidate_code_cb_ = std::move(fn); }
+    void SetStopRequestedFlag(const std::atomic<bool>* stop_flag) noexcept { stop_requested_ = stop_flag; }
+    static void WakeAllFutexWaiters() noexcept;
 
     [[nodiscard]] SyscallOutcome Dispatch(std::uint32_t swinum,
                                           thunk::GuestCpuState& state,
@@ -53,6 +56,7 @@ private:
     GuestAddr brk_limit_ = 0;
     std::uint64_t prng_state_ = 0x9E3779B97F4A7C15ULL;
     CodeInvalidationFn invalidate_code_cb_;
+    const std::atomic<bool>* stop_requested_ = nullptr;
 };
 
 } // namespace nemc::jit

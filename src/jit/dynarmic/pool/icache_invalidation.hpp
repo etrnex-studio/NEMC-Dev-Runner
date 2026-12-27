@@ -165,6 +165,7 @@ inline std::unique_ptr<SyscallT> CreateSyscallDispatcherWithInvalidation(ImplT& 
             InvalidateBackendAllCode(*static_cast<ImplT*>(p));
         });
     auto disp = std::make_unique<SyscallT>(*impl.arena);
+    disp->SetStopRequestedFlag(&impl.global_stop);
     disp->SetCodeInvalidationCallback([&impl](GuestAddr a, std::size_t n) {
         InvalidateBackendCodeRange(impl, a, n);
     });

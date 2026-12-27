@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Bounded hot-recycling + OS-decommitting large Guest allocator (>=256 KiB).
-// Keeps hot 256 KiB..4 MiB spans RW-committed (zero TLB shootdowns) within a 48 MiB budget.
+// Keeps hot 256 KiB..4 MiB spans RW-committed (zero TLB shootdowns) within a 128 MiB budget.
 #pragma once
 
 #include "thunk/bionic/bionic_internal.hpp"
@@ -18,8 +18,8 @@ namespace nemc::thunk::bionic::detail {
 
 inline constexpr std::size_t   kLargeAllocThreshold     = 256ULL * 1024;
 inline constexpr std::uint64_t kLargeHotMaxBlockBytes   = 4ULL * 1024 * 1024;
-inline constexpr std::uint64_t kLargeHotBudgetBytes     = 32ULL * 1024 * 1024;
-inline constexpr std::size_t   kMaxHotLargeSpans        = 64;
+inline constexpr std::uint64_t kLargeHotBudgetBytes     = 128ULL * 1024 * 1024;
+inline constexpr std::size_t   kMaxHotLargeSpans        = 128;
 inline constexpr std::size_t   kMaxCachedLargeSpans     = 64;
 
 inline void SubAtomicClamped(std::atomic<std::uint64_t>& target, std::uint64_t delta) noexcept {

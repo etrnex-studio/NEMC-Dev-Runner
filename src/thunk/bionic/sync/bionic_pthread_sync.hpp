@@ -138,13 +138,13 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
                 std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(st.x[0] + 8ULL))
                     .store(0U, std::memory_order_release);
             }
-            (void)GetOrCreateCond(*ctx, st.x[0]);
-            std::lock_guard lk(ctx->sync_mu);
             int clk = 0;
             if (st.x[1] != 0) {
+                std::lock_guard lk(ctx->sync_mu);
                 if (auto it = ctx->condattr_clocks.find(st.x[1]); it != ctx->condattr_clocks.end()) clk = it->second;
             }
-            ctx->cond_clocks[st.x[0]] = clk;
+            auto cv = GetOrCreateCond(*ctx, st.x[0]);
+            cv->clock_id.store(clk, std::memory_order_release);
         }
         st.x[0] = 0;
     }, false, 2);
@@ -154,7 +154,6 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
                 .store(0U, std::memory_order_release);
         }
         ctx->conds.Erase(st.x[0]);
-        { std::lock_guard lk(ctx->sync_mu); ctx->cond_clocks.erase(st.x[0]); }
         st.x[0] = 0;
     }, false, 1);
     (void)t.Register("pthread_cond_signal", "libc.so", [ctx](GuestCpuState& st) {
@@ -187,12 +186,8 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
         if (st.x[0] == 0 || st.x[1] == 0 || !ctx->arena.IsWritable(st.x[1], 4)) { st.x[0] = 22; return; }
         std::int64_t sec = 0, nsec = 0;
         if (!ReadTimespec(*ctx, st.x[2], sec, nsec)) { st.x[0] = 22; return; }
-        int clk = 0;
-        {
-            std::lock_guard lk(ctx->sync_mu);
-            if (auto it = ctx->cond_clocks.find(st.x[0]); it != ctx->cond_clocks.end()) clk = it->second;
-        }
         auto cv = GetOrCreateCond(*ctx, st.x[0]);
+        const int clk = cv->clock_id.load(std::memory_order_acquire);
         auto mu = GetOrCreateMutex(*ctx, st.x[1]);
         auto* cw = ctx->arena.IsWritable(st.x[0] + 8ULL, 4)
             ? reinterpret_cast<std::uint32_t*>(st.x[0] + 8ULL) : nullptr;

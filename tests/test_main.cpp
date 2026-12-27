@@ -218,6 +218,7 @@ int main() {
         RunServerJitTests();
         RunModMountTests();
         RunAudioAAudioTests();
+        RunArm64LseAtomicsTests();
 #ifdef NEMC_HAS_DYNARMIC
         std::cout << "[PASS] All NEMC-Dev-Runner core + live Dynarmic ARM64 JIT tests passed!\n";
 #else

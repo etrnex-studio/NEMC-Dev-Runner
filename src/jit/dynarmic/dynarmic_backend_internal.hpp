@@ -39,6 +39,7 @@ inline constexpr std::size_t kMaxProcessorSlots = 128;
 inline constexpr std::uint64_t kNestedStackGuardBytes = 128ULL;
 inline constexpr std::size_t kSharedCacheWorkerCodeBytes = 16ULL * 1024 * 1024;
 inline constexpr std::size_t kSharedCacheNestedCodeBytes = 8ULL * 1024 * 1024;
+inline constexpr std::uint64_t kAdaptiveDirectIrCodeCacheBytes = 32ULL * 1024 * 1024;
 
 struct ThreadExecState {
     std::size_t processor_id = 0;
@@ -49,6 +50,8 @@ struct ThreadExecState {
     std::size_t active_depth = 0;
     std::atomic<bool> prefer_direct_ir{false};
     std::atomic<bool> is_server_thread{false};
+    std::atomic<bool> is_compute_worker{false};
+    std::atomic<bool> is_background_utility{false};
     std::atomic<bool> adaptive_direct_ir_slot{false};
     std::atomic<bool> promote_requested{false};
     std::atomic<bool> pending_post_hud_reopt{false};
@@ -65,6 +68,10 @@ struct ThreadExecState {
     std::atomic<std::uint64_t> stat_burst_promoted{0};
     std::atomic<bool> has_pending_burst_promotions{false};
     std::atomic<std::uint64_t> post_hud_start_ms{0};
+    std::atomic<std::uint64_t> last_worker_drip_ms{0};
+    std::atomic<std::uint64_t> last_cpu_sample_ms{0};
+    std::atomic<std::uint64_t> last_thread_cpu_us{0};
+    std::atomic<std::uint32_t> post_hud_active_samples{0};
     std::atomic<bool> stop_requested{false};
 
 #ifdef NEMC_HAS_DYNARMIC
@@ -100,6 +107,29 @@ struct ThreadExecState {
         ReleaseNestedSlots();
         depth0_unit.reset();
 #endif
+    }
+
+    void ResetForInit(std::size_t proc_id, std::uint64_t tid) noexcept {
+        processor_id = proc_id;
+        guest_tid = tid;
+        prefer_direct_ir.store(false, std::memory_order_relaxed);
+        is_server_thread.store(false, std::memory_order_relaxed);
+        is_compute_worker.store(false, std::memory_order_relaxed);
+        is_background_utility.store(false, std::memory_order_relaxed);
+        adaptive_direct_ir_slot.store(false, std::memory_order_relaxed);
+        promote_requested.store(false, std::memory_order_release);
+        pending_post_hud_reopt.store(false, std::memory_order_release);
+        post_hud_active.store(false, std::memory_order_release);
+        idle_drip_requested.store(false, std::memory_order_release);
+        swap_self_driven.store(false, std::memory_order_release);
+        stats_harvested.store(false, std::memory_order_release);
+        idle_drip_budget_us.store(500ULL, std::memory_order_release);
+        idle_prewarm_cursor.store(0U, std::memory_order_release);
+        last_worker_drip_ms.store(0ULL, std::memory_order_relaxed);
+        last_cpu_sample_ms.store(0ULL, std::memory_order_relaxed);
+        last_thread_cpu_us.store(0ULL, std::memory_order_relaxed);
+        post_hud_active_samples.store(0U, std::memory_order_relaxed);
+        stop_requested.store(false, std::memory_order_release);
     }
 };
 
@@ -143,10 +173,12 @@ struct DynarmicBackend::Impl {
     bool pending_fp_args = false;
     std::array<float, 2> pending_s_args{0.0f, 0.0f};
     std::atomic<bool> global_stop{false};
+    std::atomic<bool> loading_phase{false};
     std::atomic<bool> post_hud_reopt_dispatched{false};
     std::atomic<std::uint64_t> post_hud_reopt_count{0};
     std::atomic<GuestAddr> active_gl_tls{0};
     std::atomic<std::uint32_t> adaptive_direct_ir_count{0};
+    std::atomic<std::uint64_t> last_adaptive_promote_ms{0};
     std::atomic<bool> shutdown_persistence_disabled{false};
     DirectHotPrewarmState hot_prewarm;
     detail::FaultReportSink fault_report_sink;
@@ -160,6 +192,21 @@ struct DynarmicBackend::Impl {
     std::uint64_t next_guest_tid = kVirtualGuestTid + 1;
     GuestThreadStats thread_stats{};
     std::string last_worker_error;
+
+    bool ApplyThreadNameFlags(ThreadExecState& st, bool is_server, bool is_bg_util,
+                              bool is_compute) noexcept {
+        st.is_background_utility.store(is_bg_util, std::memory_order_relaxed);
+        st.is_compute_worker.store(is_compute, std::memory_order_release);
+        if (is_server) {
+            st.is_server_thread.store(true, std::memory_order_relaxed);
+            st.promote_requested.store(true, std::memory_order_release);
+            if (st.adaptive_direct_ir_slot.exchange(false, std::memory_order_acq_rel)) {
+                adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
+            }
+            return true;
+        }
+        return false;
+    }
 
     Result<std::uint64_t> DispatchStubOnly(GuestAddr entry_pc, GuestAddr stack_top,
                                            GuestAddr tpidr_el0, const std::array<std::uint64_t, 8>& args) {
@@ -198,7 +245,10 @@ struct DynarmicBackend::Impl {
     JitWorkerPool jit_pool;
     JitWatchdog watchdog;
 
-    [[nodiscard]] std::unique_ptr<PooledJitUnit> CreatePooledUnit(std::size_t processor_id, bool is_worker, bool direct_ir = false);
+    [[nodiscard]] std::unique_ptr<PooledJitUnit> CreatePooledUnit(std::size_t processor_id,
+                                                                  bool is_worker,
+                                                                  bool direct_ir = false,
+                                                                  bool adaptive_direct_ir = false);
     void EnsureSlot(ThreadExecState& state, std::size_t depth, bool is_worker);
     Result<std::uint64_t> ExecuteAtDepth(ThreadExecState& state,
                                          std::size_t depth,

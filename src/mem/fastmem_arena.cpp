@@ -24,6 +24,101 @@ std::uint64_t AllocateArenaId() noexcept {
     return next_arena_id.fetch_add(1, std::memory_order_relaxed);
 }
 
+bool RangeHasEverExec(const std::vector<MappingRecord>& mappings,
+                      GuestAddr start,
+                      GuestAddr end) noexcept {
+    if (end <= start || mappings.empty()) return false;
+    auto it = std::upper_bound(
+        mappings.begin(), mappings.end(), start,
+        [](GuestAddr target, const MappingRecord& rec) { return target < rec.base; });
+    if (it != mappings.begin()) --it;
+    while (it != mappings.end() && it->base < end) {
+        const GuestAddr rec_end = it->base + it->size;
+        if (rec_end > start && it->ever_exec) return true;
+        ++it;
+    }
+    return false;
+}
+
+void UpdateMappingsRangeWithExec(std::vector<MappingRecord>& mappings,
+                                 GuestAddr start,
+                                 GuestAddr end,
+                                 Prot prot,
+                                 bool clear_ever_exec) {
+    const bool mark_exec = HasProt(prot, Prot::Exec);
+    std::vector<MappingRecord> updated;
+    updated.reserve(mappings.size() + 2);
+    auto append_coalesced = [&updated](const MappingRecord& rec) {
+        if (rec.size == 0) return;
+        if (!updated.empty()) {
+            auto& back = updated.back();
+            if (back.prot == rec.prot && back.ever_exec == rec.ever_exec &&
+                back.base + back.size == rec.base) {
+                back.size += rec.size;
+                return;
+            }
+        }
+        updated.push_back(rec);
+    };
+    for (const auto& rec : mappings) {
+        const GuestAddr rec_end = rec.base + rec.size;
+        if (rec_end <= start || rec.base >= end) {
+            append_coalesced(rec);
+            continue;
+        }
+        if (rec.base < start) {
+            append_coalesced(MappingRecord{rec.base, start - rec.base, rec.prot, rec.ever_exec});
+        }
+        const GuestAddr ov_start = std::max(rec.base, start);
+        const GuestAddr ov_end = std::min(rec_end, end);
+        const bool next_exec = clear_ever_exec ? mark_exec : (rec.ever_exec || mark_exec);
+        append_coalesced(MappingRecord{ov_start, ov_end - ov_start, prot, next_exec});
+        if (rec_end > end) {
+            append_coalesced(MappingRecord{end, rec_end - end, rec.prot, rec.ever_exec});
+        }
+    }
+    mappings = std::move(updated);
+}
+
+bool MarkRangeEverExec(std::vector<MappingRecord>& mappings,
+                       GuestAddr start,
+                       GuestAddr end) {
+    bool changed = false;
+    std::vector<MappingRecord> updated;
+    updated.reserve(mappings.size() + 2);
+    auto append_coalesced = [&updated](const MappingRecord& rec) {
+        if (rec.size == 0) return;
+        if (!updated.empty()) {
+            auto& back = updated.back();
+            if (back.prot == rec.prot && back.ever_exec == rec.ever_exec &&
+                back.base + back.size == rec.base) {
+                back.size += rec.size;
+                return;
+            }
+        }
+        updated.push_back(rec);
+    };
+    for (const auto& rec : mappings) {
+        const GuestAddr rec_end = rec.base + rec.size;
+        if (rec_end <= start || rec.base >= end || rec.ever_exec) {
+            append_coalesced(rec);
+            continue;
+        }
+        changed = true;
+        if (rec.base < start) {
+            append_coalesced(MappingRecord{rec.base, start - rec.base, rec.prot, rec.ever_exec});
+        }
+        const GuestAddr ov_start = std::max(rec.base, start);
+        const GuestAddr ov_end = std::min(rec_end, end);
+        append_coalesced(MappingRecord{ov_start, ov_end - ov_start, rec.prot, true});
+        if (rec_end > end) {
+            append_coalesced(MappingRecord{end, rec_end - end, rec.prot, rec.ever_exec});
+        }
+    }
+    if (changed) mappings = std::move(updated);
+    return changed;
+}
+
 } // namespace
 
 FastmemArena::FastmemArena() noexcept : arena_id_(AllocateArenaId()) {}
@@ -156,12 +251,14 @@ Result<GuestAddr> FastmemArena::AllocateRegion(std::uint64_t size,
     }
 
     cursor_ = next_cursor;
-    mappings_.push_back(MappingRecord{aligned_addr, aligned_size, initial_prot});
+    mappings_.push_back(MappingRecord{
+        aligned_addr, aligned_size, initial_prot, HasProt(initial_prot, Prot::Exec)});
     PublishSnapshotLocked();
     return Result<GuestAddr>::Ok(aligned_addr);
 }
 
-Result<void> FastmemArena::DecommitRegion(GuestAddr addr, std::uint64_t size) {
+Result<void> FastmemArena::DecommitRegion(GuestAddr addr, std::uint64_t size, bool* out_had_exec) {
+    if (out_had_exec) *out_had_exec = false;
     if (size == 0) return Result<void>::Ok();
     std::unique_lock<std::shared_mutex> lock(mu_);
     if (!ContainsReservedLocked(addr, size)) return Result<void>::Err("DecommitRegion outside FastmemArena");
@@ -170,11 +267,43 @@ Result<void> FastmemArena::DecommitRegion(GuestAddr addr, std::uint64_t size) {
     if (end <= start) return Result<void>::Ok();
     const std::uint64_t len = end - start;
     if (!CheckRangeLocked(start, len, false, false)) return Result<void>::Err("DecommitRegion includes unmapped memory");
-    if (detail::IsRangeUniformProt(mappings_, start, end, Prot::None)) return Result<void>::Ok();
+    const bool had_exec = RangeHasEverExec(mappings_, start, end);
+    if (detail::IsRangeUniformProt(mappings_, start, end, Prot::None)) {
+        if (had_exec) {
+            UpdateMappingsRangeWithExec(mappings_, start, end, Prot::None, true);
+            PublishSnapshotLocked();
+        }
+        if (out_had_exec) *out_had_exec = had_exec;
+        return Result<void>::Ok();
+    }
     if (auto res = detail::OsDecommitRange(start, len); !res) return res;
-    detail::UpdateMappingsRange(mappings_, start, end, Prot::None);
+    UpdateMappingsRangeWithExec(mappings_, start, end, Prot::None, true);
     PublishSnapshotLocked();
+    if (out_had_exec) *out_had_exec = had_exec;
     return Result<void>::Ok();
+}
+
+bool FastmemArena::HasEverExecOverlap(GuestAddr addr, std::uint64_t size) const noexcept {
+    if (size == 0) return false;
+    const GuestAddr end = (size > std::numeric_limits<GuestAddr>::max() - addr)
+        ? std::numeric_limits<GuestAddr>::max()
+        : (addr + size);
+    return WithMappings([&](std::uint64_t, GuestAddr, std::uint64_t, const auto& m) noexcept {
+        return RangeHasEverExec(m, addr, end);
+    });
+}
+
+void FastmemArena::MarkEverExec(GuestAddr addr, std::uint64_t size) {
+    if (size == 0) return;
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    if (!ContainsReservedLocked(addr, size)) return;
+    const GuestAddr start = AlignDown(addr, kPageSize4K);
+    const GuestAddr raw_end = addr + size;
+    if (raw_end < addr || raw_end > std::numeric_limits<std::uint64_t>::max() - kPageSize4K) return;
+    const GuestAddr end = AlignUp(raw_end, kPageSize4K);
+    if (MarkRangeEverExec(mappings_, start, end)) {
+        PublishSnapshotLocked();
+    }
 }
 
 Result<void> FastmemArena::DiscardPages(GuestAddr addr, std::uint64_t size) {
@@ -187,7 +316,7 @@ Result<void> FastmemArena::DiscardPages(GuestAddr addr, std::uint64_t size) {
     const std::uint64_t len = end - start;
     if (!CheckRangeLocked(start, len, true, true)) return Result<void>::Ok();
     if (auto res = detail::OsDiscardWritableRange(start, len); !res) {
-        detail::UpdateMappingsRange(mappings_, start, end, Prot::None);
+        UpdateMappingsRangeWithExec(mappings_, start, end, Prot::None, false);
         PublishSnapshotLocked();
         return res;
     }
@@ -224,7 +353,7 @@ Result<void> FastmemArena::Protect(GuestAddr addr, std::uint64_t size, Prot prot
         if (auto res = detail::OsProtectNoAccess(start, end, mappings_); !res) return res;
     }
 
-    detail::UpdateMappingsRange(mappings_, start, end, prot);
+    UpdateMappingsRangeWithExec(mappings_, start, end, prot, false);
     PublishSnapshotLocked();
     return Result<void>::Ok();
 }

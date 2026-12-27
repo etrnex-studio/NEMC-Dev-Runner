@@ -120,8 +120,21 @@ std::uint32_t ClampGuestCpuCoresForHost(std::uint32_t host_cores) noexcept {
 
 std::uint32_t SelectGuestCpuCoresForTopology(std::uint32_t physical_cores,
                                              std::uint32_t logical_cores) noexcept {
-    const std::uint32_t target = (logical_cores >= 12U) ? 8U : physical_cores;
-    return std::clamp<std::uint32_t>(target, kMinDynamicGuestCores, kMaxDynamicGuestCores);
+    if (physical_cores > 0U) {
+        if (physical_cores < kMinDynamicGuestCores) {
+            return std::clamp<std::uint32_t>(
+                std::max(physical_cores, std::min<std::uint32_t>(logical_cores, kMinDynamicGuestCores)),
+                1U, kMinDynamicGuestCores);
+        }
+        const std::uint32_t target = (logical_cores > physical_cores)
+            ? std::max(physical_cores, std::min<std::uint32_t>(logical_cores - 2U, physical_cores + 2U))
+            : physical_cores;
+        return std::clamp<std::uint32_t>(target, kMinDynamicGuestCores, kMaxDynamicGuestCores);
+    }
+    if (logical_cores == 0U) return 1U;
+    if (logical_cores < kMinDynamicGuestCores) return logical_cores;
+    return std::clamp<std::uint32_t>(std::max<std::uint32_t>(1U, logical_cores / 2U),
+                                     kMinDynamicGuestCores, kMaxDynamicGuestCores);
 }
 
 std::uint32_t DetectOptimalGuestCoreCount() noexcept {
@@ -134,6 +147,18 @@ std::uint32_t DetectOptimalGuestCoreCount() noexcept {
     const std::uint32_t hw = static_cast<std::uint32_t>(std::thread::hardware_concurrency());
     const std::uint32_t est_physical = (hw >= 2U) ? (hw / 2U) : hw;
     return SelectGuestCpuCoresForTopology(est_physical, hw);
+}
+
+std::uint32_t DetectGuestPerformanceCoreCount(std::uint32_t reported_cores) noexcept {
+    const std::uint32_t max_cores = std::clamp<std::uint32_t>(reported_cores, 1U, kMaxDynamicGuestCores);
+    const auto topo = QueryHostCpuTopology();
+    if (topo.is_hybrid && topo.p_core_logical_count > 0U) {
+        const std::uint32_t p_phys = (topo.physical_cores > topo.e_core_logical_count)
+            ? static_cast<std::uint32_t>(topo.physical_cores - topo.e_core_logical_count)
+            : static_cast<std::uint32_t>(topo.p_core_logical_count);
+        return std::clamp<std::uint32_t>(p_phys, std::min<std::uint32_t>(2U, max_cores), max_cores);
+    }
+    return max_cores;
 }
 
 DeviceProfile DeviceProfile::DeriveDeterministic(std::string_view seed,

@@ -104,7 +104,7 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
     const auto run_fs_start = std::filesystem::file_time_type::clock::now();
     std::uint64_t js_cb_handle = 0;
 
-    constexpr int kLoadingSwapPacingFps = 250; // 4 ms swap pacing during boot/loading (down from 16 ms).
+    constexpr int kLoadingSwapPacingFps = 30; // 33 ms swap pacing during boot/loading to free cores for chunk workers.
     int active_swap_cap_fps = 0;
     if (cpu_) cpu_->SetLoadingPhase(true);
     if (graphics_) {
@@ -329,7 +329,9 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
             }
         }
         if (run_opts.windowed && graphics_) {
-            const bool want_lobby_pacing = !summary.is_in_game && summary.cocos_surface_active;
+            const bool want_lobby_pacing =
+                !summary.is_in_game &&
+                (summary.cocos_surface_active || (summary.engine_ready && !summary.enter_world_requested));
             const bool want_loading_pacing = !summary.reached_hud_screen && !want_lobby_pacing;
             const int want_cap_fps = want_lobby_pacing
                 ? run_opts.lobby_fps_cap

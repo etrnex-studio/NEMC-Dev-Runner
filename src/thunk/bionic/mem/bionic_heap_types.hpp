@@ -13,7 +13,7 @@
 
 namespace nemc::thunk::bionic {
 
-inline constexpr std::size_t kHeapShards = 8;
+inline constexpr std::size_t kHeapShards = 32;
 inline constexpr std::size_t kHeapBins   = 64;
 
 struct LargeSpanEntry {

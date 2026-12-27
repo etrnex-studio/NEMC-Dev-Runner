@@ -43,3 +43,4 @@ void RunUxInputCliTests();
 void RunServerJitTests();
 void RunModMountTests();
 void RunAudioAAudioTests();
+void RunArm64LseAtomicsTests();

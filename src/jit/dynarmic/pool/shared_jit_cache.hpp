@@ -33,6 +33,20 @@ inline std::size_t RoundDownPow2(std::size_t v) noexcept {
     return p;
 }
 
+inline std::size_t ComputeAutoSharedCacheWorkers(std::size_t capacity_bytes,
+                                                 std::size_t region_size,
+                                                 std::size_t hardware_threads) noexcept {
+    const std::size_t region_slots = (region_size > 0U) ? (capacity_bytes / region_size) : 2U;
+    const std::size_t max_workers_for_cap =
+        (region_slots > 1U) ? (region_slots - 1U) : std::size_t{1};
+    // Keep compact <=64 MiB caches at 3 workers so live/retired regions retain >=5 slots;
+    // Dynarmic SharedCodeCache enforces worker_count <= 4.
+    const std::size_t cap_ceiling = (capacity_bytes <= 64U * 1024U * 1024U) ? std::size_t{3} : std::size_t{4};
+    const std::size_t scaled = std::clamp<std::size_t>(
+        std::max<std::size_t>(1U, hardware_threads) / 2U, std::size_t{3}, cap_ceiling);
+    return std::min(scaled, max_workers_for_cap);
+}
+
 inline std::shared_ptr<Dynarmic::A64::SharedCodeCache> CreateSharedCodeCache(
     const CpuBackendConfig& cfg) {
     if (!cfg.enable_shared_code_cache) return {};
@@ -50,10 +64,11 @@ inline std::shared_ptr<Dynarmic::A64::SharedCodeCache> CreateSharedCodeCache(
         sc.max_pending_jobs = 32768U;
         const std::size_t max_workers_for_cap =
             std::max<std::size_t>(1U, (sc.capacity_bytes / sc.region_size) - 1U);
-        const std::size_t desired_workers = (cfg.shared_worker_count > 0U)
-            ? std::clamp<std::size_t>(cfg.shared_worker_count, 1U, 4U)
-            : 3U;
-        sc.worker_count = std::min(desired_workers, max_workers_for_cap);
+        sc.worker_count = (cfg.shared_worker_count > 0U)
+            ? std::min(std::clamp<std::size_t>(cfg.shared_worker_count, 1U, 4U), max_workers_for_cap)
+            : ComputeAutoSharedCacheWorkers(
+                  sc.capacity_bytes, sc.region_size,
+                  static_cast<std::size_t>(std::thread::hardware_concurrency()));
         const std::size_t req_blocks = std::clamp<std::size_t>(cfg.shared_max_blocks, 65536U, 4194304U);
         sc.max_blocks = RoundDownPow2(req_blocks);
         if (!cfg.jit_cache_dir.empty()) {

@@ -121,7 +121,12 @@ std::uint64_t LinuxSyscallDispatcher::HandleMmap(std::uint64_t addr,
     constexpr std::uint64_t kMapAnonymous = 0x20ULL;
     if ((flags & kMapAnonymous) == 0) return kErrNoEntry;
     const auto alloc = arena_.AllocateRegion(len, kPageSize16K, DecodeLinuxProt(prot));
-    return alloc ? alloc.value() : kErrNoMem;
+    if (!alloc) return kErrNoMem;
+    if ((prot & 0x4ULL) != 0) {
+        arena_.MarkEverExec(alloc.value(), AlignUp(len, kPageSize16K));
+        if (invalidate_code_cb_) invalidate_code_cb_(alloc.value(), static_cast<std::size_t>(AlignUp(len, kPageSize16K)));
+    }
+    return alloc.value();
 }
 
 std::uint64_t LinuxSyscallDispatcher::HandleMprotect(std::uint64_t addr,
@@ -129,8 +134,9 @@ std::uint64_t LinuxSyscallDispatcher::HandleMprotect(std::uint64_t addr,
                                                      std::uint64_t prot) {
     if (len == 0) return 0;
     if (!arena_.Protect(addr, len, DecodeLinuxProt(prot))) return kErrInval;
-    if ((prot & 0x4ULL) != 0 && invalidate_code_cb_) {
-        invalidate_code_cb_(addr, static_cast<std::size_t>(len));
+    if ((prot & 0x4ULL) != 0) {
+        arena_.MarkEverExec(addr, len);
+        if (invalidate_code_cb_) invalidate_code_cb_(addr, static_cast<std::size_t>(len));
     }
     return 0ULL;
 }

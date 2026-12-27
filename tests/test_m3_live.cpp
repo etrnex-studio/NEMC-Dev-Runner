@@ -11,6 +11,7 @@
 #include "nemc/thunk/thunk_table.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -300,10 +301,109 @@ void TestDynarmicRealMultiThreadPthreadJoinAndAtomics() {
 
 #endif // NEMC_HAS_DYNARMIC
 
+void TestFastmemEverExecAndMunmapGating() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+
+    // 1. Pure-RW region + split -> DecommitRegion reports had_exec == false.
+    auto rw_reg = arena.AllocateRegion(0x8000, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    EXPECT(rw_reg.ok() && !arena.HasEverExecOverlap(rw_reg.value(), 0x8000));
+    EXPECT(arena.Protect(rw_reg.value() + 0x4000, 0x4000, nemc::mem::Prot::Read).ok());
+    EXPECT(!arena.HasEverExecOverlap(rw_reg.value(), 0x8000));
+    bool rw_had_exec = true;
+    EXPECT(arena.DecommitRegion(rw_reg.value(), 0x8000, &rw_had_exec).ok() && !rw_had_exec);
+
+    // 2. Mixed region: upper half RX -> RW -> split -> unmap; lower half stays pure RW.
+    auto mix_reg = arena.AllocateRegion(0x8000, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    EXPECT(mix_reg.ok());
+    const nemc::GuestAddr lo = mix_reg.value();
+    const nemc::GuestAddr hi = lo + 0x4000;
+    EXPECT(arena.Protect(hi, 0x4000, nemc::mem::Prot::RX).ok());
+    EXPECT(!arena.HasEverExecOverlap(lo, 0x4000) && arena.HasEverExecOverlap(hi, 0x4000));
+    EXPECT(arena.HasEverExecOverlap(lo, 0x8000));
+    EXPECT(arena.Protect(hi, 0x4000, nemc::mem::Prot::RW).ok());
+    EXPECT(!arena.HasEverExecOverlap(lo, 0x4000) && arena.HasEverExecOverlap(hi, 0x4000));
+    EXPECT(arena.Protect(hi, 0x2000, nemc::mem::Prot::Read).ok());
+    EXPECT(arena.HasEverExecOverlap(hi, 0x2000) && arena.HasEverExecOverlap(hi + 0x2000, 0x2000));
+    bool lo_exec = true, hi_exec = false, repeat_exec = true;
+    EXPECT(arena.DecommitRegion(lo, 0x4000, &lo_exec).ok() && !lo_exec);
+    EXPECT(arena.DecommitRegion(hi, 0x4000, &hi_exec).ok() && hi_exec);
+    EXPECT(arena.DecommitRegion(hi, 0x4000, &repeat_exec).ok() && !repeat_exec);
+
+    // 3. Direct RX -> Prot::None -> DecommitRegion still reports had_exec == true.
+    auto rx_reg = arena.AllocateRegion(0x4000, nemc::kPageSize16K, nemc::mem::Prot::RX);
+    EXPECT(rx_reg.ok() && arena.HasEverExecOverlap(rx_reg.value(), 0x4000));
+    EXPECT(arena.Protect(rx_reg.value(), 0x4000, nemc::mem::Prot::None).ok());
+    EXPECT(arena.HasEverExecOverlap(rx_reg.value(), 0x4000));
+    bool none_exec = false;
+    EXPECT(arena.DecommitRegion(rx_reg.value(), 0x4000, &none_exec).ok() && none_exec);
+
+    // 4. Verify bionic_mem.cpp munmap/mremap/MAP_FIXED only invalidate JIT cache when ever_exec == true.
+    struct CountingSpawner final : nemc::IGuestThreadSpawner {
+        std::atomic<std::uint32_t> invalidations{0};
+        nemc::Result<nemc::GuestThreadInfo> SpawnThread(const nemc::GuestThreadSpawnRequest&) override {
+            return nemc::Result<nemc::GuestThreadInfo>::Err("unused");
+        }
+        nemc::Result<std::uint64_t> JoinThread(std::uint64_t) override { return nemc::Result<std::uint64_t>::Err("unused"); }
+        nemc::Result<void> DetachThread(std::uint64_t) override { return nemc::Result<void>::Ok(); }
+        void ExitCurrentThread(std::uint64_t) noexcept override {}
+        bool SetThreadName(std::uint64_t, std::string_view) override { return true; }
+        std::string GetThreadName(std::uint64_t) const override { return {}; }
+        std::uint64_t GetGuestTid(std::uint64_t) const noexcept override { return nemc::kVirtualGuestTid; }
+        void RequestStopAllThreads() noexcept override {}
+        void JoinAllThreads() noexcept override {}
+        void InvalidateGuestCodeRange(nemc::GuestAddr, std::size_t) noexcept override {
+            invalidations.fetch_add(1U, std::memory_order_relaxed);
+        }
+        bool IsStopRequested() const noexcept override { return false; }
+        std::string LastWorkerError() const override { return {}; }
+        nemc::GuestThreadStats ThreadStats() const noexcept override { return {}; }
+    };
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    CountingSpawner spawner;
+    thunks.SetThreadSpawner(&spawner);
+    auto call = [&](const char* sym, std::uint64_t a0, std::uint64_t a1, std::uint64_t a2 = 0,
+                    std::uint64_t a3 = 0, std::uint64_t a4 = ~0ULL, std::uint64_t a5 = 0) {
+        nemc::thunk::GuestCpuState st{};
+        st.x[0] = a0; st.x[1] = a1; st.x[2] = a2; st.x[3] = a3; st.x[4] = a4; st.x[5] = a5;
+        EXPECT(thunks.Dispatch(thunks.FindThunkId(sym), st));
+        return st.x[0];
+    };
+    constexpr std::uint64_t kProtRW = 0x3ULL, kProtRX = 0x5ULL, kMapAnon = 0x22ULL, kMapFixedAnon = 0x32ULL;
+    const nemc::GuestAddr p_rw = call("mmap", 0, 0x4000, kProtRW, kMapAnon);
+    EXPECT(p_rw != ~0ULL && spawner.invalidations.load() == 0U);
+    EXPECT(call("mmap", p_rw, 0x4000, kProtRW, kMapFixedAnon) == p_rw && spawner.invalidations.load() == 0U);
+    const nemc::GuestAddr p_remapped = call("mremap", p_rw, 0x4000, 0x8000, 1ULL);
+    EXPECT(p_remapped != ~0ULL && spawner.invalidations.load() == 0U);
+    EXPECT(call("munmap", p_remapped, 0x8000) == 0ULL && spawner.invalidations.load() == 0U);
+
+    const nemc::GuestAddr p_code = call("mmap", 0, 0x4000, kProtRW, kMapAnon);
+    EXPECT(p_code != ~0ULL && spawner.invalidations.load() == 0U);
+    EXPECT(call("mprotect", p_code, 0x4000, kProtRX) == 0ULL && spawner.invalidations.load() == 1U);
+    EXPECT(call("mprotect", p_code, 0x4000, kProtRW) == 0ULL && spawner.invalidations.load() == 1U);
+    EXPECT(call("munmap", p_code, 0x4000) == 0ULL && spawner.invalidations.load() == 2U);
+
+    // 5. W^X-downgraded RWX (PROT_READ|PROT_WRITE|PROT_EXEC) MUST mark ever_exec and invalidate on munmap.
+    constexpr std::uint64_t kProtRWX = 0x7ULL;
+    const nemc::GuestAddr p_rwx = call("mmap", 0, 0x4000, kProtRWX, kMapAnon);
+    EXPECT(p_rwx != ~0ULL && arena.IsWritable(p_rwx, 0x4000) && arena.HasEverExecOverlap(p_rwx, 0x4000));
+    EXPECT(spawner.invalidations.load() == 3U);
+    EXPECT(call("munmap", p_rwx, 0x4000) == 0ULL && spawner.invalidations.load() == 4U);
+
+    const nemc::GuestAddr p_rwx2 = call("mmap", 0, 0x4000, kProtRW, kMapAnon);
+    EXPECT(p_rwx2 != ~0ULL && spawner.invalidations.load() == 4U);
+    EXPECT(call("mprotect", p_rwx2, 0x4000, kProtRWX) == 0ULL && arena.HasEverExecOverlap(p_rwx2, 0x4000));
+    EXPECT(spawner.invalidations.load() == 5U);
+    EXPECT(call("munmap", p_rwx2, 0x4000) == 0ULL && spawner.invalidations.load() == 6U);
+}
+
 } // namespace
 
 void RunM3LiveTests() {
     TestConcurrentFastmemAndFakeJvm();
+    TestFastmemEverExecAndMunmapGating();
 #ifdef NEMC_HAS_DYNARMIC
     TestDynarmicEightArgAbi();
     TestDynarmicRealMultiThreadPthreadJoinAndAtomics();

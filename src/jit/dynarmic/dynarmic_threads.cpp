@@ -28,25 +28,33 @@ void FinalizeDetachedCleanup(mem::FastmemArena* arena, GuestAddr tls_va, std::th
 } // namespace
 
 #ifdef NEMC_HAS_DYNARMIC
-std::unique_ptr<PooledJitUnit> DynarmicBackend::Impl::CreatePooledUnit(std::size_t processor_id, bool is_worker, bool direct_ir) {
+std::unique_ptr<PooledJitUnit> DynarmicBackend::Impl::CreatePooledUnit(
+    std::size_t processor_id, bool is_worker, bool direct_ir, bool adaptive_direct_ir) {
     auto unit = std::make_unique<PooledJitUnit>();
     unit->processor_id = processor_id;
     detail::InitBoundedJitSlot(*this, unit->callbacks, unit->jit, processor_id, unit->tpidr_el0,
-                               unit->tpidrro_el0, kVirtualGuestTid, &unit->thread_stop, 0, is_worker, direct_ir);
+                               unit->tpidrro_el0, kVirtualGuestTid, &unit->thread_stop, 0, is_worker,
+                               direct_ir, adaptive_direct_ir);
     return unit;
 }
 
 void DynarmicBackend::Impl::EnsureSlot(ThreadExecState& state, std::size_t depth, bool is_worker) {
-    if (state.promote_requested.load(std::memory_order_acquire)) {
-        state.prefer_direct_ir.store(true, std::memory_order_relaxed);
-        if (depth == 0 && !state.depth0_unit) state.promote_requested.store(false, std::memory_order_release);
+    const bool promote_pending = state.promote_requested.load(std::memory_order_acquire);
+    if (depth == 0 && !state.depth0_unit && promote_pending) {
+        state.prefer_direct_ir.store(true, std::memory_order_release);
+        state.promote_requested.store(false, std::memory_order_release);
     }
-    const bool direct_ir = state.prefer_direct_ir.load(std::memory_order_relaxed);
+    const bool direct_ir = state.prefer_direct_ir.load(std::memory_order_acquire) || promote_pending;
+    const bool adaptive_direct_ir = state.adaptive_direct_ir_slot.load(std::memory_order_relaxed);
     if (depth == 0) {
         if (!state.depth0_unit) {
-            auto unit = CreatePooledUnit(state.processor_id, is_worker, direct_ir);
+            auto unit = CreatePooledUnit(state.processor_id, is_worker, direct_ir, adaptive_direct_ir);
             std::lock_guard<std::mutex> lk(threads_mu);
             state.depth0_unit = std::move(unit);
+            if (direct_ir && post_hud_reopt_dispatched.load(std::memory_order_acquire)) {
+                state.post_hud_active.store(true, std::memory_order_release);
+                state.post_hud_start_ms.store(detail::SteadyNowMs(), std::memory_order_release);
+            }
         }
         return;
     }
@@ -55,7 +63,8 @@ void DynarmicBackend::Impl::EnsureSlot(ThreadExecState& state, std::size_t depth
         std::unique_ptr<FastmemCallbacks> cb;
         std::unique_ptr<Dynarmic::A64::Jit> jit;
         detail::InitBoundedJitSlot(*this, cb, jit, state.processor_id, state.tpidr_el0,
-                                   state.tpidrro_el0, state.guest_tid, &state.stop_requested, depth, is_worker, direct_ir);
+                                   state.tpidrro_el0, state.guest_tid, &state.stop_requested, depth,
+                                   is_worker, direct_ir, adaptive_direct_ir);
         std::lock_guard<std::mutex> lk(threads_mu);
         slot.callbacks = std::move(cb);
         slot.jit = std::move(jit);
@@ -139,19 +148,17 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
     entry->exec.tpidr_el0 = tls_va; entry->exec.tpidrro_el0 = tls_va;
     entry->exec.depth0_unit = std::move(borrowed_unit);
 
+    Impl* impl_ptr = impl_.get();
+    const GuestAddr start_pc = req.start_routine;
+    const std::uint64_t arg = req.arg;
+
     {
         std::lock_guard<std::mutex> lk(impl_->threads_mu);
         impl_->threads[entry->handle] = entry;
         ++impl_->thread_stats.threads_spawned;
         ++impl_->thread_stats.active_threads;
         if (req.detached) ++impl_->thread_stats.threads_detached;
-    }
-
-    Impl* impl_ptr = impl_.get();
-    const GuestAddr start_pc = req.start_routine;
-    const std::uint64_t arg = req.arg;
-
-    entry->worker = std::thread([impl_ptr, entry, start_pc, arg]() {
+        entry->worker = std::thread([impl_ptr, entry, start_pc, arg]() {
         if (entry->guest_tid == kVirtualGuestTid + 1) (void)ApplyCurrentThreadQos(ThreadQosTier::CriticalLatency);
         ExecutionStats worker_stats{};
         auto res = impl_ptr->ExecuteAtDepth(
@@ -171,6 +178,9 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
                 retiring_nested[d].jit = std::move(entry->exec.nested_slots[d].jit);
                 retiring_nested[d].callbacks = std::move(entry->exec.nested_slots[d].callbacks);
             }
+            if (entry->exec.adaptive_direct_ir_slot.exchange(false, std::memory_order_acq_rel)) {
+                impl_ptr->adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
+            }
         }
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
         if (retiring_unit && retiring_unit->jit &&
@@ -187,9 +197,6 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
         const bool kept_in_pool = entry->exec.prefer_direct_ir.load(std::memory_order_relaxed) ? false
             : impl_ptr->jit_pool.Return(std::move(retiring_unit), pool_over_cap);
         retiring_unit.reset();
-        if (entry->exec.adaptive_direct_ir_slot.exchange(false, std::memory_order_acq_rel)) {
-            impl_ptr->adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
-        }
         {
             std::lock_guard<std::mutex> d_lk(entry->done_mu);
             if (res) entry->retval = res.value(); else entry->error_msg = res.error();
@@ -235,7 +242,8 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
         }
         if (pending_fault_report) (void)impl_ptr->fault_report_sink.WriteOnce(*pending_fault_report);
         FinalizeDetachedCleanup(decommit_tls ? impl_ptr->arena : nullptr, entry->handle, detached_self);
-    });
+        });
+    }
     return Result<GuestThreadInfo>::Ok(GuestThreadInfo{entry->handle, guest_tid, tls_va});
 #endif
 }
@@ -306,47 +314,44 @@ void DynarmicBackend::ExitCurrentThread(std::uint64_t retval) noexcept {
 bool DynarmicBackend::SetThreadName(std::uint64_t thread_handle, std::string_view name) {
     const ThreadQosTier tier = ClassifyGuestThreadTier(name);
     const bool is_server = IsServerThreadName(name);
+    const bool is_bg_util = (tier == ThreadQosTier::BackgroundUtility);
+    const bool is_compute = !is_server && !is_bg_util && IsComputeWorkerThreadName(name);
     const bool is_active_gl = (thread_handle != 0 &&
                                impl_->active_gl_tls.load(std::memory_order_acquire) == thread_handle);
+    auto keep_crit = [&](const ThreadExecState& s) noexcept {
+        return is_active_gl ||
+               (impl_->cfg.gl_shadow_guest_va != 0 && s.guest_tid == kVirtualGuestTid + 1) ||
+               is_server ||
+               (s.prefer_direct_ir.load(std::memory_order_relaxed) &&
+                !s.adaptive_direct_ir_slot.load(std::memory_order_relaxed));
+    };
     if (ThreadExecState* cur = CurrentThreadExecState(); cur && cur->tpidr_el0 == thread_handle) {
-        const bool keep_critical = is_active_gl || (cur->guest_tid == kVirtualGuestTid + 1) ||
-                                   is_server ||
-                                   (cur->prefer_direct_ir.load(std::memory_order_relaxed) &&
-                                    !cur->adaptive_direct_ir_slot.load(std::memory_order_relaxed));
-        (void)ApplyCurrentThreadQos(keep_critical ? ThreadQosTier::CriticalLatency : tier);
-        if (is_server) {
-            cur->is_server_thread.store(true, std::memory_order_relaxed);
-            cur->prefer_direct_ir.store(true, std::memory_order_relaxed);
-            cur->promote_requested.store(true, std::memory_order_release);
-            if (cur->adaptive_direct_ir_slot.exchange(false, std::memory_order_acq_rel)) {
-                impl_->adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
-            }
+        (void)ApplyCurrentThreadQos(keep_crit(*cur) ? ThreadQosTier::CriticalLatency : tier);
+        if (impl_->ApplyThreadNameFlags(*cur, is_server, is_bg_util, is_compute)) {
 #ifdef NEMC_HAS_DYNARMIC
             if (auto* cb = cur->ActiveCallbacks(0)) cb->RequestPromoteDirectIr();
 #endif
         }
     }
-    std::lock_guard<std::mutex> lk(impl_->threads_mu);
-    impl_->thread_names[thread_handle] = std::string(name);
-    if (auto it = impl_->threads.find(thread_handle); it != impl_->threads.end()) {
+    bool wake_watchdog = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->threads_mu);
+        impl_->thread_names[thread_handle] = std::string(name);
+        if (auto it = impl_->threads.find(thread_handle); it != impl_->threads.end()) {
 #ifdef _WIN32
-        if (it->second->worker.joinable()) {
-            const bool keep_critical = is_active_gl || (it->second->guest_tid == kVirtualGuestTid + 1) ||
-                                       is_server ||
-                                       (it->second->exec.prefer_direct_ir.load(std::memory_order_relaxed) &&
-                                        !it->second->exec.adaptive_direct_ir_slot.load(std::memory_order_relaxed));
-            (void)ApplyNativeThreadQos(it->second->worker.native_handle(),
-                                       keep_critical ? ThreadQosTier::CriticalLatency : tier);
-        }
-#endif
-        if (is_server) {
-            it->second->exec.is_server_thread.store(true, std::memory_order_relaxed);
-            it->second->exec.promote_requested.store(true, std::memory_order_release);
-            if (it->second->exec.adaptive_direct_ir_slot.exchange(false, std::memory_order_acq_rel)) {
-                impl_->adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
+            if (it->second->worker.joinable()) {
+                (void)ApplyNativeThreadQos(it->second->worker.native_handle(),
+                                           keep_crit(it->second->exec) ? ThreadQosTier::CriticalLatency : tier);
             }
+#endif
+            wake_watchdog = impl_->ApplyThreadNameFlags(it->second->exec, is_server, is_bg_util, is_compute);
         }
     }
+#ifdef NEMC_HAS_DYNARMIC
+    if (wake_watchdog) impl_->watchdog.Wake();
+#else
+    (void)wake_watchdog;
+#endif
     return true;
 }
 
@@ -419,8 +424,10 @@ void DynarmicBackend::InvalidateGuestCodeRange(GuestAddr addr, std::size_t len) 
 #endif
 }
 
-std::uint32_t MaxAdaptiveDirectIrThreads() noexcept {
-    return kMaxAdaptiveDirectIrThreads;
+std::uint32_t MaxAdaptiveDirectIrThreads() noexcept { return ResolveAdaptiveDirectIrCap(); }
+std::uint32_t ComputeAdaptiveDirectIrThreadsForHost(std::uint32_t n) noexcept { return ComputeAdaptiveDirectIrCap(n); }
+bool CanAdaptivelyPromoteDirectIr(bool loading, bool already, std::uint32_t cur, bool avail, std::uint64_t reclaimed) noexcept {
+    return ShouldPromoteAdaptiveDirectIr(loading, already, cur, avail, reclaimed);
 }
 
 } // namespace nemc::jit

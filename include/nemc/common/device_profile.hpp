@@ -12,13 +12,14 @@ namespace nemc {
 inline constexpr std::uint32_t kDefaultGuestCoreCount = 6;
 inline constexpr std::uint32_t kDefaultGuestPerfCoreCount = 4;
 inline constexpr std::uint32_t kDefaultGuestCpuCores = kDefaultGuestCoreCount;
-inline constexpr std::uint32_t kMinDynamicGuestCores = 6;
-inline constexpr std::uint32_t kMaxDynamicGuestCores = 8;
+inline constexpr std::uint32_t kMinDynamicGuestCores = 4;
+inline constexpr std::uint32_t kMaxDynamicGuestCores = 12;
 
 [[nodiscard]] std::uint32_t ClampGuestCpuCoresForHost(std::uint32_t host_cores) noexcept;
 [[nodiscard]] std::uint32_t SelectGuestCpuCoresForTopology(std::uint32_t physical_cores,
                                                            std::uint32_t logical_cores) noexcept;
 [[nodiscard]] std::uint32_t DetectOptimalGuestCoreCount() noexcept;
+[[nodiscard]] std::uint32_t DetectGuestPerformanceCoreCount(std::uint32_t reported_cores) noexcept;
 
 struct DeviceProfile {
     // 1. Deterministic local sandbox identity derived from seed / workspace path.

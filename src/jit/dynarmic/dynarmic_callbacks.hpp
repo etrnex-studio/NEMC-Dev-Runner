@@ -3,12 +3,123 @@
 // Enforces W^X/committed bounds checks, atomic exclusive CAS, V0-V31 sync, HLT thunks, and SVC.
 #pragma once
 
+#include "nemc/common/host_thread_qos.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <string_view>
+#include <thread>
 
 namespace nemc::jit {
 
-inline constexpr std::uint32_t kMaxAdaptiveDirectIrThreads = 2U;
+inline constexpr std::uint32_t kMinAdaptiveDirectIrThreads = 4U;
+inline constexpr std::uint32_t kMaxAdaptiveDirectIrThreadsCeiling = 10U;
 inline constexpr std::uint64_t kAdaptiveReclaimedSegmentsThreshold = 2ULL;
+inline constexpr std::uint64_t kAdaptiveCompiledBlocksThreshold = 1024ULL;
+inline constexpr std::uint64_t kAdaptiveCpuSampleIntervalMs = 100ULL;
+inline constexpr std::uint64_t kAdaptiveCpuUtilThresholdPermille = 350ULL; // >= 35% real OS CPU
+inline constexpr std::uint32_t kAdaptiveActiveSamplesThreshold = 5U;       // 5 x 100ms = 500ms sustained
+inline constexpr std::uint64_t kAdaptivePromoteStaggerMs = 400ULL;
+
+[[nodiscard]] constexpr std::uint32_t ComputeAdaptiveDirectIrCap(std::uint32_t physical_cores) noexcept {
+    if (physical_cores >= kMaxAdaptiveDirectIrThreadsCeiling) return kMaxAdaptiveDirectIrThreadsCeiling;
+    const std::uint32_t target = physical_cores + 2U;
+    if (target <= kMinAdaptiveDirectIrThreads) return kMinAdaptiveDirectIrThreads;
+    if (target >= kMaxAdaptiveDirectIrThreadsCeiling) return kMaxAdaptiveDirectIrThreadsCeiling;
+    return target;
+}
+
+[[nodiscard]] inline std::uint32_t ResolveAdaptiveDirectIrCap() noexcept {
+    static const std::uint32_t cap = []() noexcept {
+        const auto topo = QueryHostCpuTopology();
+        std::uint32_t phys = static_cast<std::uint32_t>(topo.physical_cores);
+        if (phys == 0U) {
+            const std::uint32_t logical = static_cast<std::uint32_t>(std::thread::hardware_concurrency());
+            phys = std::max<std::uint32_t>(1U, logical / 2U);
+        }
+        return ComputeAdaptiveDirectIrCap(phys);
+    }();
+    return cap;
+}
+
+[[nodiscard]] inline bool IsAdaptivePromoteStaggerReady(
+    const std::atomic<std::uint64_t>& last_promo_ms,
+    std::uint64_t now_ms,
+    std::uint64_t stagger_ms = kAdaptivePromoteStaggerMs) noexcept {
+    const std::uint64_t prev = last_promo_ms.load(std::memory_order_acquire);
+    return prev == 0ULL || now_ms < prev || (now_ms - prev) >= stagger_ms;
+}
+
+[[nodiscard]] inline bool IsComputeWorkerThreadName(std::string_view name) noexcept {
+    auto contains_icase = [name](std::string_view needle) noexcept -> bool {
+        if (needle.empty() || name.size() < needle.size()) return false;
+        for (std::size_t i = 0; i + needle.size() <= name.size(); ++i) {
+            bool ok = true;
+            for (std::size_t j = 0; j < needle.size(); ++j) {
+                auto a = static_cast<unsigned char>(name[i + j]);
+                auto b = static_cast<unsigned char>(needle[j]);
+                if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+                if (a != b) { ok = false; break; }
+            }
+            if (ok) return true;
+        }
+        return false;
+    };
+    return contains_icase("workerpool") || contains_icase("worker_pool") ||
+           contains_icase("asyncworker") || contains_icase("chunk") ||
+           contains_icase("terrain") || contains_icase("mesh") ||
+           contains_icase("taskgroup");
+}
+
+[[nodiscard]] constexpr bool ShouldPromoteAdaptiveDirectIrWithCap(
+    bool loading_phase,
+    bool already_adaptive,
+    std::uint32_t current_adaptive_count,
+    std::uint32_t max_adaptive_threads,
+    bool cache_stats_available,
+    std::uint64_t baseline_reclaimed_segments,
+    std::uint64_t compiled_blocks = 0ULL) noexcept {
+    if (loading_phase || already_adaptive) return false;
+    if (current_adaptive_count >= max_adaptive_threads) return false;
+    if (!cache_stats_available) return false;
+    return baseline_reclaimed_segments >= kAdaptiveReclaimedSegmentsThreshold ||
+           compiled_blocks >= kAdaptiveCompiledBlocksThreshold;
+}
+
+[[nodiscard]] inline bool ShouldPromoteAdaptiveDirectIr(
+    bool loading_phase,
+    bool already_adaptive,
+    std::uint32_t current_adaptive_count,
+    bool cache_stats_available,
+    std::uint64_t baseline_reclaimed_segments,
+    std::uint64_t compiled_blocks = 0ULL) noexcept {
+    return ShouldPromoteAdaptiveDirectIrWithCap(
+        loading_phase, already_adaptive, current_adaptive_count, ResolveAdaptiveDirectIrCap(),
+        cache_stats_available, baseline_reclaimed_segments, compiled_blocks);
+}
+
+[[nodiscard]] inline bool TryClaimAdaptiveDirectIrSlot(
+    std::atomic<std::uint32_t>& budget,
+    std::atomic<bool>& slot_flag,
+    const std::atomic<bool>* loading_phase_flag,
+    std::uint32_t cap = ResolveAdaptiveDirectIrCap()) noexcept {
+    if (loading_phase_flag && loading_phase_flag->load(std::memory_order_acquire)) return false;
+    if (slot_flag.load(std::memory_order_acquire)) return false;
+    std::uint32_t cur = budget.load(std::memory_order_relaxed);
+    while (cur < cap) {
+        if (loading_phase_flag && loading_phase_flag->load(std::memory_order_acquire)) return false;
+        if (budget.compare_exchange_weak(
+                cur, cur + 1U, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            if (!slot_flag.exchange(true, std::memory_order_acq_rel)) return true;
+            budget.fetch_sub(1U, std::memory_order_acq_rel);
+            return false;
+        }
+    }
+    return false;
+}
 
 } // namespace nemc::jit
 
@@ -64,10 +175,10 @@ public:
                      const detail::CodeInvalidationSink* code_invalidation_sink = nullptr);
 
     void BindJit(Dynarmic::A64::Jit* jit) noexcept { jit_ = jit; }
-    void SetUsingSharedCache(bool v) noexcept { using_shared_cache_ = v; }
-    [[nodiscard]] bool using_shared_cache() const noexcept { return using_shared_cache_; }
+    void SetUsingSharedCache(bool v) noexcept { using_shared_cache_.store(v, std::memory_order_release); }
+    [[nodiscard]] bool using_shared_cache() const noexcept { return using_shared_cache_.load(std::memory_order_acquire); }
     void RequestPromoteDirectIr() noexcept {
-        if (!using_shared_cache_) return;
+        if (!using_shared_cache()) return;
         promote_direct_ir_.store(true, std::memory_order_release);
         if (jit_) jit_->HaltExecution(Dynarmic::HaltReason::UserDefined3);
     }
@@ -82,18 +193,19 @@ public:
                              const std::atomic<bool>* post_hud_flag = nullptr,
                              const std::atomic<std::size_t>* prewarm_cursor = nullptr,
                              std::size_t prewarm_total = 0U,
-                             std::atomic<bool>* swap_self_driven = nullptr) noexcept {
-        external_promote_ = external_promote;
-        adaptive_budget_ = adaptive_budget;
-        adaptive_slot_flag_ = adaptive_slot_flag;
-        external_reopt_ = external_reopt;
-        idle_drip_flag_ = idle_drip_flag;
-        post_hud_flag_ = post_hud_flag;
+                             std::atomic<bool>* swap_self_driven = nullptr,
+                             const std::atomic<bool>* loading_phase_flag = nullptr,
+                             const std::atomic<bool>* background_utility_flag = nullptr,
+                             std::atomic<std::uint64_t>* last_adaptive_promote_ms = nullptr) noexcept {
+        external_promote_ = external_promote; adaptive_budget_ = adaptive_budget;
+        adaptive_slot_flag_ = adaptive_slot_flag; external_reopt_ = external_reopt;
+        idle_drip_flag_ = idle_drip_flag; post_hud_flag_ = post_hud_flag;
         prewarm_cursor_ = prewarm_cursor;
         prewarm_total_ = (prewarm_cursor && prewarm_cursor->load(std::memory_order_relaxed) >= prewarm_total)
-                             ? 0U
-                             : prewarm_total;
-        swap_self_driven_ = swap_self_driven;
+                             ? 0U : prewarm_total;
+        swap_self_driven_ = swap_self_driven; loading_phase_flag_ = loading_phase_flag;
+        background_utility_flag_ = background_utility_flag;
+        last_adaptive_promote_ms_ = last_adaptive_promote_ms;
     }
     void DisableIdleDrip() noexcept { prewarm_total_ = 0U; }
     [[nodiscard]] bool ConsumePromoteDirectIr() noexcept {
@@ -189,25 +301,59 @@ private:
     }
 
     void CheckDirectIrPromotion() noexcept {
-        if (!using_shared_cache_ || !jit_ || promote_direct_ir_.load(std::memory_order_relaxed)) return;
+        if (!using_shared_cache() || !jit_ || promote_direct_ir_.load(std::memory_order_relaxed)) return;
         if (external_promote_ && external_promote_->load(std::memory_order_acquire)) {
             RequestPromoteDirectIr();
             return;
         }
-        if (!adaptive_budget_ || !adaptive_slot_flag_ ||
-            adaptive_slot_flag_->load(std::memory_order_acquire)) {
+        if (!adaptive_budget_ || !adaptive_slot_flag_) return;
+        if (background_utility_flag_ && background_utility_flag_->load(std::memory_order_relaxed)) return;
+        const bool in_loading = loading_phase_flag_ && loading_phase_flag_->load(std::memory_order_acquire);
+        if (in_loading || adaptive_slot_flag_->load(std::memory_order_acquire)) return;
+        const std::uint32_t max_adaptive = ResolveAdaptiveDirectIrCap();
+        const std::uint32_t cur_snapshot = adaptive_budget_->load(std::memory_order_relaxed);
+        if (cur_snapshot >= max_adaptive) return;
+        const auto stats = jit_->GetCacheStatistics();
+        if (!ShouldPromoteAdaptiveDirectIrWithCap(
+                in_loading, false, cur_snapshot, max_adaptive, stats.available,
+                stats.baseline_reclaimed_segments, stats.compiled_blocks)) {
             return;
         }
-        if (adaptive_budget_->load(std::memory_order_relaxed) >= kMaxAdaptiveDirectIrThreads) return;
-        const auto stats = jit_->GetCacheStatistics();
-        if (!stats.available || stats.baseline_reclaimed_segments < kAdaptiveReclaimedSegmentsThreshold) return;
-        std::uint32_t cur = adaptive_budget_->load(std::memory_order_relaxed);
-        while (cur < kMaxAdaptiveDirectIrThreads) {
-            if (adaptive_budget_->compare_exchange_weak(
-                    cur, cur + 1U, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                adaptive_slot_flag_->store(true, std::memory_order_release);
-                RequestPromoteDirectIr();
-                return;
+        const auto now_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        if (last_adaptive_promote_ms_ && !IsAdaptivePromoteStaggerReady(*last_adaptive_promote_ms_, now_ms)) return;
+        if (TryClaimAdaptiveDirectIrSlot(*adaptive_budget_, *adaptive_slot_flag_, loading_phase_flag_, max_adaptive)) {
+            if (last_adaptive_promote_ms_) last_adaptive_promote_ms_->store(now_ms, std::memory_order_release);
+            RequestPromoteDirectIr();
+        }
+    }
+
+    void MaybeTriggerDirectIrDrip(bool immediate_burst) noexcept {
+        if (!idle_drip_flag_ || !post_hud_flag_ || !post_hud_flag_->load(std::memory_order_relaxed)) return;
+        if (!immediate_burst && swap_self_driven_ && swap_self_driven_->load(std::memory_order_relaxed)) return;
+        if (prewarm_total_ > 0U && prewarm_cursor_ &&
+            prewarm_cursor_->load(std::memory_order_relaxed) >= prewarm_total_) {
+            prewarm_total_ = 0U;
+        }
+        const bool need_burst =
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+            (jit_ && jit_->HasPendingBurstPromotions());
+#else
+            false;
+#endif
+        if (need_burst && immediate_burst) {
+            last_idle_drip_ = std::chrono::steady_clock::now();
+            idle_drip_flag_->store(true, std::memory_order_release);
+            if (jit_) jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
+            return;
+        }
+        if (need_burst || prewarm_total_ > 0U) {
+            const auto now = std::chrono::steady_clock::now();
+            if (last_idle_drip_ == std::chrono::steady_clock::time_point{} ||
+                now - last_idle_drip_ >= std::chrono::milliseconds(16)) {
+                last_idle_drip_ = now;
+                idle_drip_flag_->store(true, std::memory_order_release);
+                if (jit_) jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
             }
         }
     }
@@ -257,7 +403,7 @@ private:
     bool returned_cleanly_ = false;
     bool exited_via_svc_ = false;
     bool thread_exited_ = false;
-    bool using_shared_cache_ = false;
+    std::atomic<bool> using_shared_cache_{false};
     std::atomic<bool> promote_direct_ir_{false};
     const std::atomic<bool>* external_promote_ = nullptr;
     const std::atomic<bool>* external_reopt_ = nullptr;
@@ -269,6 +415,9 @@ private:
     std::chrono::steady_clock::time_point last_idle_drip_{};
     std::atomic<std::uint32_t>* adaptive_budget_ = nullptr;
     std::atomic<bool>* adaptive_slot_flag_ = nullptr;
+    const std::atomic<bool>* loading_phase_flag_ = nullptr;
+    const std::atomic<bool>* background_utility_flag_ = nullptr;
+    std::atomic<std::uint64_t>* last_adaptive_promote_ms_ = nullptr;
     std::atomic<bool> cancelled_{false};
     std::atomic<bool> timed_out_{false};
     std::uint64_t thread_exit_retval_ = 0;

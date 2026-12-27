@@ -247,6 +247,31 @@ void RegisterBionicPthreadSubmodule(const std::shared_ptr<BionicContext>& ctx) {
     (void)t.Register("sched_yield", "libc.so", [](GuestCpuState& st) { std::this_thread::yield(); st.x[0] = 0; }, false);
     (void)t.Register("sched_get_priority_min", "libc.so", [](GuestCpuState& st) { st.x[0] = 1; });
     (void)t.Register("sched_get_priority_max", "libc.so", [](GuestCpuState& st) { st.x[0] = 99; });
+    (void)t.Register("sched_getaffinity", "libc.so", [ctx](GuestCpuState& st) {
+        const std::uint64_t cpusetsize = st.x[1];
+        const GuestAddr mask_va = st.x[2];
+        if (mask_va == 0) {
+            ctx->SetGuestErrno(st, 14); // EFAULT
+            st.x[0] = static_cast<std::uint64_t>(-1LL);
+            return;
+        }
+        if (cpusetsize < sizeof(std::uint64_t) || cpusetsize > (1ULL << 20)) {
+            ctx->SetGuestErrno(st, 22); // EINVAL
+            st.x[0] = static_cast<std::uint64_t>(-1LL);
+            return;
+        }
+        if (!ctx->arena.IsWritable(mask_va, cpusetsize)) {
+            ctx->SetGuestErrno(st, 14); // EFAULT
+            st.x[0] = static_cast<std::uint64_t>(-1LL);
+            return;
+        }
+        std::uint8_t* dst = ctx->arena.HostPtr(mask_va);
+        std::memset(dst, 0, static_cast<std::size_t>(cpusetsize));
+        const std::uint32_t cores = ctx->ReportedCpuCores();
+        const std::uint64_t mask = (cores >= 64U) ? ~0ULL : ((1ULL << cores) - 1ULL);
+        std::memcpy(dst, &mask, sizeof(mask));
+        st.x[0] = 0;
+    }, false, 3);
 
     (void)t.Register("pthread_mutexattr_init", "libc.so", [ctx](GuestCpuState& st) {
         if (st.x[0] != 0) { std::lock_guard lk(ctx->sync_mu); ctx->mutexattr_types[st.x[0]] = 0; }
@@ -265,7 +290,7 @@ void RegisterBionicPthreadSubmodule(const std::shared_ptr<BionicContext>& ctx) {
     static constexpr const char* kAttrStubs[] = {
         "pthread_attr_getstack", "pthread_attr_setschedparam", "pthread_getattr_np",
         "pthread_getschedparam", "pthread_setschedparam", "pthread_kill", "pthread_sigmask",
-        "sched_getaffinity", "sched_setaffinity", "setpriority",
+        "sched_setaffinity", "setpriority",
     };
     for (const char* s : kAttrStubs) {
         (void)t.Register(s, "libc.so", [s](GuestCpuState& st) {

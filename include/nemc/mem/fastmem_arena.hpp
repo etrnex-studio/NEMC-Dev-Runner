@@ -35,6 +35,7 @@ struct MappingRecord {
     GuestAddr base = 0;
     std::uint64_t size = 0;
     Prot prot = Prot::None;
+    bool ever_exec = false;
 };
 
 // 0-offset 1:1 Host-direct low-47-bit virtual address arena (fastmem_pointer = nullptr).
@@ -61,7 +62,17 @@ public:
     [[nodiscard]] Result<void> Protect(GuestAddr addr, std::uint64_t size, Prot prot);
 
     // Decommits whole 4 KiB pages strictly within [addr, addr + size) back to the OS (Prot::None).
-    [[nodiscard]] Result<void> DecommitRegion(GuestAddr addr, std::uint64_t size);
+    // If out_had_exec is non-null, reports whether any page in the decommitted range ever had Prot::Exec.
+    [[nodiscard]] Result<void> DecommitRegion(GuestAddr addr,
+                                              std::uint64_t size,
+                                              bool* out_had_exec = nullptr);
+
+    // Returns true if any mapping overlapping [addr, addr + size) ever had Prot::Exec.
+    [[nodiscard]] bool HasEverExecOverlap(GuestAddr addr, std::uint64_t size) const noexcept;
+
+    // Marks overlapping mappings in [addr, addr + size) as ever_exec without changing host W^X protection.
+    // Used when Guest RWX requests are downgraded to RW for W^X yet Guest may execute from those pages.
+    void MarkEverExec(GuestAddr addr, std::uint64_t size);
 
     // Releases physical pages for writable range while keeping RW mapping zero-filled (MADV_DONTNEED).
     [[nodiscard]] Result<void> DiscardPages(GuestAddr addr, std::uint64_t size);

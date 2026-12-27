@@ -159,6 +159,7 @@ inline Dynarmic::A64::UserConfig BuildDynarmicUserConfig(
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
     , std::shared_ptr<Dynarmic::A64::SharedCodeCache> shared_cache = {}
     , bool direct_ir = false
+    , bool enable_direct_burst_guard = true
 #endif
 ) noexcept {
     Dynarmic::A64::UserConfig uc{};
@@ -225,9 +226,10 @@ inline Dynarmic::A64::UserConfig BuildDynarmicUserConfig(
         uc.baseline_cache_segment_size = (1ULL * 1024 * 1024);
         return uc;
     }
-    // Direct-linked private Tier-1 IR mode (RenderThread/MC_SERVER & --no-shared-jit):
-    // Detached from SharedCodeCache; fast single-block Translate during loading -> ClearCache -> Superblocks post-HUD.
+    // Direct-linked private Tier-1 IR mode (RenderThread/MC_SERVER & adaptive compute workers):
+    // Detached from SharedCodeCache; adaptive compute workers disable Burst-Guard to emit Superblocks directly.
     uc.enable_baseline_hot_optimization = false;
+    uc.enable_direct_burst_guard = enable_direct_burst_guard;
 #endif
 
     std::uint64_t cache_sz = std::clamp<std::uint64_t>(
@@ -253,7 +255,8 @@ inline void SwapSlotToDirectIrJit(std::unique_ptr<Dynarmic::A64::Jit>& slot_jit,
                                   std::uint64_t* tpidr_el0,
                                   const std::uint64_t* tpidrro_el0,
                                   std::size_t depth,
-                                  std::mutex* swap_mu = nullptr) {
+                                  std::mutex* swap_mu = nullptr,
+                                  bool enable_direct_burst_guard = true) {
     if (!slot_jit) return;
     const auto regs = slot_jit->GetRegisters();
     const auto vecs = slot_jit->GetVectors();
@@ -262,9 +265,12 @@ inline void SwapSlotToDirectIrJit(std::unique_ptr<Dynarmic::A64::Jit>& slot_jit,
     const Dynarmic::A64::UserConfig uc = BuildDynarmicUserConfig(
         cfg, callbacks, processor_id, monitor, tpidr_el0, tpidrro_el0, depth, false
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
-        , std::shared_ptr<Dynarmic::A64::SharedCodeCache>{}, true
+        , std::shared_ptr<Dynarmic::A64::SharedCodeCache>{}, true, enable_direct_burst_guard
 #endif
     );
+#ifndef NEMC_HAS_SHARED_CODE_CACHE
+    (void)enable_direct_burst_guard;
+#endif
     auto fresh = std::make_unique<Dynarmic::A64::Jit>(uc);
     fresh->Reset();
     fresh->ClearExclusiveState();

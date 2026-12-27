@@ -37,6 +37,7 @@ struct CondState {
     std::mutex mu;
     std::condition_variable cv;
     std::uint64_t seq = 0;
+    std::atomic<int> clock_id{0};
 };
 
 using RwlockState = GuestRwlock;
@@ -202,7 +203,6 @@ struct BionicContext : std::enable_shared_from_this<BionicContext> {
     std::mutex sync_mu;
     std::unordered_map<GuestAddr, int> mutexattr_types;
     std::unordered_map<GuestAddr, int> condattr_clocks;
-    std::unordered_map<GuestAddr, int> cond_clocks;
     std::unordered_map<GuestAddr, std::shared_ptr<OnceState>> once_controls;
     std::unordered_map<GuestAddr, ThreadAttrState> thread_attrs;
     std::unordered_map<std::uint64_t, std::string> thread_names;

@@ -224,29 +224,11 @@ void FastmemCallbacks::AddTicks(std::uint64_t ticks) {
             if (jit_) jit_->HaltExecution(Dynarmic::HaltReason::UserDefined2);
             return;
         }
-        if (using_shared_cache_) CheckDirectIrPromotion();
+        if (using_shared_cache()) CheckDirectIrPromotion();
         else if (external_reopt_ && external_reopt_->load(std::memory_order_acquire)) {
             if (jit_) jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
-        } else if (idle_drip_flag_ && post_hud_flag_ && post_hud_flag_->load(std::memory_order_relaxed)) {
-            if (prewarm_total_ > 0U && prewarm_cursor_ &&
-                prewarm_cursor_->load(std::memory_order_relaxed) >= prewarm_total_) {
-                prewarm_total_ = 0U;
-            }
-            const bool need_burst =
-#ifdef NEMC_HAS_SHARED_CODE_CACHE
-                (jit_ && jit_->HasPendingBurstPromotions());
-#else
-                false;
-#endif
-            if (need_burst || prewarm_total_ > 0U) {
-                const auto now = std::chrono::steady_clock::now();
-                if (last_idle_drip_ == std::chrono::steady_clock::time_point{} ||
-                    now - last_idle_drip_ >= std::chrono::milliseconds(16)) {
-                    last_idle_drip_ = now;
-                    idle_drip_flag_->store(true, std::memory_order_release);
-                    if (jit_) jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
-                }
-            }
+        } else {
+            MaybeTriggerDirectIrDrip(false);
         }
     }
 }
@@ -305,37 +287,16 @@ void FastmemCallbacks::DispatchThunk(Dynarmic::A64::VAddr pc, ThunkId id, bool a
         return;
     }
     ++thunk_calls_;
-    if (using_shared_cache_) {
+    if (using_shared_cache()) {
         if (external_promote_ && external_promote_->load(std::memory_order_relaxed)) RequestPromoteDirectIr();
-        else if ((thunk_calls_ & 0xFFFU) == 0U) CheckDirectIrPromotion();
+        else if ((thunk_calls_ & 0xFFU) == 0U) CheckDirectIrPromotion();
     } else if (external_reopt_ && external_reopt_->load(std::memory_order_relaxed)) {
         jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
     } else if (id == egl_swap_buffers_id_ && id != 0) {
         if (swap_self_driven_) swap_self_driven_->store(true, std::memory_order_relaxed);
-        if (idle_drip_flag_ && post_hud_flag_ && post_hud_flag_->load(std::memory_order_relaxed)) {
-            if (prewarm_total_ > 0U && prewarm_cursor_ &&
-                prewarm_cursor_->load(std::memory_order_relaxed) >= prewarm_total_) {
-                prewarm_total_ = 0U;
-            }
-            const bool need_burst =
-#ifdef NEMC_HAS_SHARED_CODE_CACHE
-                (jit_ && jit_->HasPendingBurstPromotions());
-#else
-                false;
-#endif
-            if (need_burst) {
-                idle_drip_flag_->store(true, std::memory_order_release);
-                jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
-            } else if (prewarm_total_ > 0U) {
-                const auto now = std::chrono::steady_clock::now();
-                if (last_idle_drip_ == std::chrono::steady_clock::time_point{} ||
-                    now - last_idle_drip_ >= std::chrono::milliseconds(16)) {
-                    last_idle_drip_ = now;
-                    idle_drip_flag_->store(true, std::memory_order_release);
-                    jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
-                }
-            }
-        }
+        MaybeTriggerDirectIrDrip(true);
+    } else if ((thunk_calls_ & 0xFFU) == 0U) {
+        MaybeTriggerDirectIrDrip(false);
     }
     if (trace_thunks_) {
         if (const auto* desc = thunks_.Lookup(id)) log::Info("ThunkTrace", desc->library + "!" + desc->symbol);
