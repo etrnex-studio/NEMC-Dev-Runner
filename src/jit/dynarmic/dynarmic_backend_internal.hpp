@@ -42,6 +42,7 @@ inline constexpr std::size_t kSharedCacheNestedCodeBytes = 8ULL * 1024 * 1024;
 inline constexpr std::uint64_t kAdaptiveDirectIrCodeCacheBytes = 32ULL * 1024 * 1024;
 inline constexpr std::size_t kPostHudSharedCacheTargetBytes = 288ULL * 1024 * 1024;
 inline constexpr std::uint64_t kPostHudSharedCacheShrinkGraceMs = 5000ULL;
+inline constexpr std::uint64_t kLobbyAdaptiveDemoteDelayMs = 3000ULL;
 
 struct ThreadExecState {
     std::size_t processor_id = 0;
@@ -57,7 +58,9 @@ struct ThreadExecState {
     std::atomic<bool> is_background_utility{false};
     std::atomic<bool> adaptive_direct_ir_slot{false};
     std::atomic<bool> promote_requested{false};
+    std::atomic<bool> demote_to_shared_requested{false};
     std::atomic<bool> pending_post_hud_reopt{false};
+    std::atomic<bool> initial_post_hud_reopt_done{false};
     std::atomic<bool> post_hud_active{false};
     std::atomic<bool> idle_drip_requested{false};
     std::atomic<bool> swap_self_driven{false};
@@ -123,7 +126,9 @@ struct ThreadExecState {
         is_background_utility.store(false, std::memory_order_relaxed);
         adaptive_direct_ir_slot.store(false, std::memory_order_relaxed);
         promote_requested.store(false, std::memory_order_release);
+        demote_to_shared_requested.store(false, std::memory_order_release);
         pending_post_hud_reopt.store(false, std::memory_order_release);
+        initial_post_hud_reopt_done.store(false, std::memory_order_release);
         post_hud_active.store(false, std::memory_order_release);
         idle_drip_requested.store(false, std::memory_order_release);
         swap_self_driven.store(false, std::memory_order_release);
@@ -194,17 +199,24 @@ struct DynarmicBackend::Impl {
     // to eliminate false sharing across 50-60 guest threads calling AddTicks/thunks.
     alignas(64) std::atomic<bool> global_stop{false};
     std::atomic<bool> loading_phase{false};
+    std::atomic<bool> in_world_active{true};
+    std::atomic<bool> adaptive_promotion_suppressed{false};
     alignas(64) std::atomic<bool> post_hud_reopt_dispatched{false};
     std::atomic<std::uint64_t> post_hud_reopt_count{0};
     std::atomic<GuestAddr> active_gl_tls{0};
     std::atomic<std::uint32_t> adaptive_direct_ir_count{0};
     std::atomic<std::uint64_t> last_adaptive_promote_ms{0};
     std::atomic<std::uint64_t> hud_reached_ms{0};
+    std::atomic<std::uint64_t> lobby_exited_ms{0};
+    std::atomic<std::uint64_t> lobby_demote_delay_ms{kLobbyAdaptiveDemoteDelayMs};
+    std::atomic<bool> lobby_demotion_dispatched{false};
     std::atomic<bool> shared_cache_shrunk{false};
     std::atomic<std::uint64_t> render_prewarm_handoff_count{0};
     std::atomic<std::uint64_t> code_invalidation_epoch{0};
     std::atomic<bool> shutdown_persistence_disabled{false};
     std::size_t adaptive_sample_cursor = 0;
+    mutable std::mutex exit_hook_mu;
+    ICpuBackend::GuestThreadExitHook thread_exit_hook;
     DirectHotPrewarmState hot_prewarm;
     detail::FaultReportSink fault_report_sink;
     detail::CodeInvalidationSink code_invalidation_sink;

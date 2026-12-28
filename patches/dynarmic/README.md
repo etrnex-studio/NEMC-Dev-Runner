@@ -6,7 +6,7 @@ by [`cmake/apply_dynarmic_patches.cmake`](../../cmake/apply_dynarmic_patches.cma
 
 This replaces the legacy 5,472-line CMake string-template overlays
 (`dynarmic_m12_overlay.cmake`, `dynarmic_v020_overlay.cmake`, `dynarmic_v030_overlay.cmake`)
-with 8 atomic, reviewable C++ commits that work identically for both
+with 9 atomic, reviewable C++ commits that work identically for both
 `NEMC_DYNARMIC_SHARED_CACHE=ON/OFF` and x86_64/ARM64 hosts.
 
 ## Patch Stack
@@ -21,6 +21,7 @@ with 8 atomic, reviewable C++ commits that work identically for both
 | 0006 | `x64/direct_ir` | 2-way 512 KiB Direct-IR / 128 KiB Tier-0 FDT, per-site bimorphic PIC, inline Invariant-TSC `CNTPCT`, `FlatPtr` scratch buffers & `PrepareShared*` unlock |
 | 0007 | `a64/x64` | Direct-IR Adaptive Burst-Guard (lazy `burst_counters`), `ResetCallRegisters`, `PrewarmHotBlocks`, heat-ranked `SnapshotHotLocations` & ARM64 backend fallback stubs |
 | 0008 | `x64/fastmem` | Compact 12-byte offset `std::vector<CompactFastmemPatch>` replacing 56B/bucket `tsl::robin_map` on non-recompiling A64 fastmem sites (eliminates 266–616 MiB RAM bloat & mid-frame rehash stalls, VEH/SEH-safe lazy introsort + `lower_bound`) |
+| 0009 | `x64/tables` | Replace 112B/bucket `EmitX64::patch_information` `tsl::robin_map` (+ 4 per-target `std::vector`s -> 56/112/224 MiB `Host_Private_RW`) with compact 16B open-addressed head table + 8B intrusive `PatchSiteNode` pool; shrink `EmitX64::block_descriptors` to 8B offset+size (32B->24B/bucket) & raise `block_descriptors`/`PageRangeIndex` load factor to 0.75; release map/vector capacity on `ClearCache()` (`rehash(0)`/`shrink_to_fit()`) and `MEM_DECOMMIT` unused RWX tail in `BlockOfCode::ClearCache()` |
 
 ## Updating the Patch Series
 

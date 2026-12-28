@@ -87,20 +87,11 @@ public:
         return rebased_locations_.size();
     }
 
-#if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
-    void HarvestFromJit(const Dynarmic::A64::Jit& jit, bool accumulate_retired_stats = false) {
-        if (accumulate_retired_stats) {
-            const auto st = jit.GetDirectTierStats();
-            harvested_post_hud_.fetch_add(st.post_hud_compiled_blocks, std::memory_order_relaxed);
-            harvested_prewarmed_.fetch_add(st.prewarmed_blocks, std::memory_order_relaxed);
-            harvested_clears_.fetch_add(st.full_clears, std::memory_order_relaxed);
-            harvested_burst_fast_.fetch_add(st.burst_fast_blocks, std::memory_order_relaxed);
-            harvested_burst_promoted_.fetch_add(st.burst_promoted_blocks, std::memory_order_relaxed);
-        }
-        const auto raw = jit.SnapshotHotLocations();
+    void MergeHarvestedEntries(std::span<const std::pair<std::uint64_t, std::uint32_t>> raw) {
         if (raw.empty()) return;
         std::lock_guard<std::mutex> lk(mu_);
         if (images_.empty()) return;
+        harvested_entries_.reserve(harvested_entries_.size() + raw.size());
         for (const auto& [loc, hits] : raw) {
             const std::uint64_t pc = loc & kPcMask56;
             if ((pc & 3ULL) != 0ULL) continue;
@@ -118,6 +109,31 @@ public:
                 }
             }
         }
+        CompactHarvestedEntriesLocked();
+    }
+
+    [[nodiscard]] std::size_t HarvestedEntryCount() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return harvested_entries_.size();
+    }
+
+    [[nodiscard]] std::vector<DirectHotPcEntry> SnapshotHarvestedEntries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return harvested_entries_;
+    }
+
+#if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
+    void HarvestFromJit(const Dynarmic::A64::Jit& jit, bool accumulate_retired_stats = false) {
+        if (accumulate_retired_stats) {
+            const auto st = jit.GetDirectTierStats();
+            harvested_post_hud_.fetch_add(st.post_hud_compiled_blocks, std::memory_order_relaxed);
+            harvested_prewarmed_.fetch_add(st.prewarmed_blocks, std::memory_order_relaxed);
+            harvested_clears_.fetch_add(st.full_clears, std::memory_order_relaxed);
+            harvested_burst_fast_.fetch_add(st.burst_fast_blocks, std::memory_order_relaxed);
+            harvested_burst_promoted_.fetch_add(st.burst_promoted_blocks, std::memory_order_relaxed);
+        }
+        const auto raw = jit.SnapshotHotLocations();
+        MergeHarvestedEntries(raw);
     }
 
     std::size_t DrainSlice(Dynarmic::A64::Jit& jit,
@@ -217,6 +233,43 @@ public:
     }
 
 private:
+    void CompactHarvestedEntriesLocked() {
+        if (harvested_entries_.empty()) return;
+        std::sort(harvested_entries_.begin(), harvested_entries_.end(),
+                  [](const DirectHotPcEntry& a, const DirectHotPcEntry& b) {
+                      return std::tie(a.image_index, a.rva_offset, a.flags_hi) <
+                             std::tie(b.image_index, b.rva_offset, b.flags_hi);
+                  });
+        std::size_t write = 0U;
+        for (const auto& entry : harvested_entries_) {
+            if (write > 0U &&
+                harvested_entries_[write - 1U].image_index == entry.image_index &&
+                harvested_entries_[write - 1U].rva_offset == entry.rva_offset &&
+                harvested_entries_[write - 1U].flags_hi == entry.flags_hi) {
+                harvested_entries_[write - 1U].hit_count =
+                    std::max(harvested_entries_[write - 1U].hit_count, entry.hit_count);
+            } else {
+                harvested_entries_[write++] = entry;
+            }
+        }
+        harvested_entries_.resize(write);
+        if (harvested_entries_.size() > kMaxDirectHotPcEntries) {
+            std::nth_element(
+                harvested_entries_.begin(),
+                harvested_entries_.begin() + static_cast<std::ptrdiff_t>(kMaxDirectHotPcEntries),
+                harvested_entries_.end(),
+                [](const DirectHotPcEntry& a, const DirectHotPcEntry& b) {
+                    if (a.hit_count != b.hit_count) return a.hit_count > b.hit_count;
+                    return std::tie(a.image_index, a.rva_offset, a.flags_hi) <
+                           std::tie(b.image_index, b.rva_offset, b.flags_hi);
+                });
+            harvested_entries_.resize(kMaxDirectHotPcEntries);
+        }
+        if (harvested_entries_.capacity() > kMaxDirectHotPcEntries * 2U) {
+            harvested_entries_.shrink_to_fit();
+        }
+    }
+
     mutable std::mutex mu_;
     std::vector<CodeImageDescriptor> images_;
     std::vector<DirectHotPcEntry> loaded_entries_;

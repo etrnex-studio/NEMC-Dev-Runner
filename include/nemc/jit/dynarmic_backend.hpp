@@ -62,6 +62,13 @@ public:
     [[nodiscard]] std::size_t ThreadSlotCacheUsedBytes(std::uint64_t thread_handle) const noexcept;
     [[nodiscard]] std::size_t ThreadSlotCacheCapacityBytes(std::uint64_t thread_handle) const noexcept;
     void NotifyHudScreenReached() noexcept override;
+    void NotifyWorldExitedToLobby() noexcept override;
+    void NotifyWorldLoadingStarted() noexcept override;
+    void SetAdaptivePromotionSuppressed(bool suppressed) noexcept override;
+    void SetThreadExitHook(GuestThreadExitHook hook) override;
+    [[nodiscard]] bool IsInWorldActive() const noexcept;
+    [[nodiscard]] bool IsAdaptivePromotionSuppressed() const noexcept;
+    void SetLobbyAdaptiveDemoteDelayMsForTest(std::uint64_t delay_ms) noexcept;
     void TickIdlePrewarm(std::uint64_t budget_us) noexcept override;
     [[nodiscard]] std::uint64_t DirectIrPostHudReoptCount() const noexcept override;
     [[nodiscard]] DirectIrTierStats GetDirectIrTierStats() const noexcept override;

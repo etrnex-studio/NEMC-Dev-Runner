@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -158,6 +159,11 @@ public:
     virtual void DisableShutdownPersistence() noexcept {}
     virtual void SetLoadingPhase(bool loading) noexcept { (void)loading; }
     virtual void NotifyHudScreenReached() noexcept { SetLoadingPhase(false); }
+    virtual void NotifyWorldExitedToLobby() noexcept {}
+    virtual void NotifyWorldLoadingStarted() noexcept {}
+    virtual void SetAdaptivePromotionSuppressed(bool suppressed) noexcept { (void)suppressed; }
+    using GuestThreadExitHook = std::function<void(GuestAddr)>;
+    virtual void SetThreadExitHook(GuestThreadExitHook hook) { (void)hook; }
     virtual void TickIdlePrewarm(std::uint64_t budget_us) noexcept { (void)budget_us; }
     [[nodiscard]] virtual std::uint64_t DirectIrPostHudReoptCount() const noexcept { return 0; }
     [[nodiscard]] virtual DirectIrTierStats GetDirectIrTierStats() const noexcept { return {}; }

@@ -116,12 +116,18 @@ inline constexpr std::uint64_t kPostHudAdaptiveCooldownMs = 1500ULL;
     std::atomic<std::uint32_t>& budget,
     std::atomic<bool>& slot_flag,
     const std::atomic<bool>* loading_phase_flag,
-    std::uint32_t cap = ResolveAdaptiveDirectIrCap()) noexcept {
+    std::uint32_t cap = ResolveAdaptiveDirectIrCap(),
+    const std::atomic<bool>* in_world_active_flag = nullptr,
+    const std::atomic<bool>* adaptive_suppressed_flag = nullptr) noexcept {
     if (loading_phase_flag && loading_phase_flag->load(std::memory_order_acquire)) return false;
+    if (in_world_active_flag && !in_world_active_flag->load(std::memory_order_acquire)) return false;
+    if (adaptive_suppressed_flag && adaptive_suppressed_flag->load(std::memory_order_acquire)) return false;
     if (slot_flag.load(std::memory_order_acquire)) return false;
     std::uint32_t cur = budget.load(std::memory_order_relaxed);
     while (cur < cap) {
         if (loading_phase_flag && loading_phase_flag->load(std::memory_order_acquire)) return false;
+        if (in_world_active_flag && !in_world_active_flag->load(std::memory_order_acquire)) return false;
+        if (adaptive_suppressed_flag && adaptive_suppressed_flag->load(std::memory_order_acquire)) return false;
         if (budget.compare_exchange_weak(
                 cur, cur + 1U, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             if (!slot_flag.exchange(true, std::memory_order_acq_rel)) return true;
@@ -209,7 +215,10 @@ public:
                              const std::atomic<bool>* background_utility_flag = nullptr,
                              std::atomic<std::uint64_t>* last_adaptive_promote_ms = nullptr,
                              std::atomic<bool>* deferred_primary_flag = nullptr,
-                             const std::atomic<std::uint64_t>* hud_reached_ms = nullptr) noexcept {
+                             const std::atomic<std::uint64_t>* hud_reached_ms = nullptr,
+                             const std::atomic<bool>* in_world_active_flag = nullptr,
+                             const std::atomic<bool>* external_demote = nullptr,
+                             const std::atomic<bool>* adaptive_suppressed_flag = nullptr) noexcept {
         external_promote_ = external_promote; adaptive_budget_ = adaptive_budget;
         adaptive_slot_flag_ = adaptive_slot_flag; external_reopt_ = external_reopt;
         idle_drip_flag_ = idle_drip_flag; post_hud_flag_ = post_hud_flag;
@@ -221,6 +230,9 @@ public:
         last_adaptive_promote_ms_ = last_adaptive_promote_ms;
         deferred_primary_flag_ = deferred_primary_flag;
         hud_reached_ms_ = hud_reached_ms;
+        in_world_active_flag_ = in_world_active_flag;
+        external_demote_ = external_demote;
+        adaptive_suppressed_flag_ = adaptive_suppressed_flag;
     }
     void SetPrewarmTotal(std::size_t prewarm_total) noexcept {
         prewarm_total_ = (prewarm_cursor_ && prewarm_cursor_->load(std::memory_order_relaxed) >= prewarm_total)
@@ -263,6 +275,9 @@ public:
         last_adaptive_promote_ms_ = other.last_adaptive_promote_ms_;
         deferred_primary_flag_ = other.deferred_primary_flag_;
         hud_reached_ms_ = other.hud_reached_ms_;
+        in_world_active_flag_ = other.in_world_active_flag_;
+        external_demote_ = other.external_demote_;
+        adaptive_suppressed_flag_ = other.adaptive_suppressed_flag_;
         icache_coalescer_.Reset();
         other.BindThreadPromotion(nullptr, nullptr, nullptr, nullptr);
     }
@@ -367,6 +382,8 @@ private:
         if (!adaptive_budget_ || !adaptive_slot_flag_) return;
         if (deferred_primary_flag_ && deferred_primary_flag_->load(std::memory_order_acquire)) return;
         if (background_utility_flag_ && background_utility_flag_->load(std::memory_order_relaxed)) return;
+        if (in_world_active_flag_ && !in_world_active_flag_->load(std::memory_order_acquire)) return;
+        if (adaptive_suppressed_flag_ && adaptive_suppressed_flag_->load(std::memory_order_acquire)) return;
         const bool in_loading = loading_phase_flag_ && loading_phase_flag_->load(std::memory_order_acquire);
         if (in_loading || adaptive_slot_flag_->load(std::memory_order_acquire)) return;
         const std::uint32_t max_adaptive = ResolveAdaptiveDirectIrCap();
@@ -382,7 +399,8 @@ private:
             std::chrono::steady_clock::now().time_since_epoch()).count());
         if (!IsPostHudAdaptiveCooldownElapsed(hud_reached_ms_, now_ms)) return;
         if (last_adaptive_promote_ms_ && !IsAdaptivePromoteStaggerReady(*last_adaptive_promote_ms_, now_ms)) return;
-        if (TryClaimAdaptiveDirectIrSlot(*adaptive_budget_, *adaptive_slot_flag_, loading_phase_flag_, max_adaptive)) {
+        if (TryClaimAdaptiveDirectIrSlot(*adaptive_budget_, *adaptive_slot_flag_, loading_phase_flag_,
+                                         max_adaptive, in_world_active_flag_, adaptive_suppressed_flag_)) {
             if (last_adaptive_promote_ms_) last_adaptive_promote_ms_->store(now_ms, std::memory_order_release);
             RequestPromoteDirectIr();
         }
@@ -480,6 +498,9 @@ private:
     std::atomic<std::uint64_t>* last_adaptive_promote_ms_ = nullptr;
     std::atomic<bool>* deferred_primary_flag_ = nullptr;
     const std::atomic<std::uint64_t>* hud_reached_ms_ = nullptr;
+    const std::atomic<bool>* in_world_active_flag_ = nullptr;
+    const std::atomic<bool>* external_demote_ = nullptr;
+    const std::atomic<bool>* adaptive_suppressed_flag_ = nullptr;
     std::atomic<bool> cancelled_{false};
     std::atomic<bool> timed_out_{false};
     std::uint64_t thread_exit_retval_ = 0;

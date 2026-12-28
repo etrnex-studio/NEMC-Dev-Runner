@@ -8,6 +8,7 @@
 #include "jit/dynarmic/pool/shared_jit_cache.hpp"
 #include "nemc/common/host_thread_qos.hpp"
 #include "nemc/common/log.hpp"
+#include "nemc/thunk/android_ndk_shim.hpp"
 #include "nemc/thunk/bionic_shim.hpp"
 #include "nemc/thunk/graphics_backend.hpp"
 
@@ -90,6 +91,7 @@ void DynarmicBackend::Impl::EnsureSlot(ThreadExecState& state, std::size_t depth
             }
             if (direct_ir && post_hud_reopt_dispatched.load(std::memory_order_acquire)) {
                 state.post_hud_active.store(true, std::memory_order_release);
+                state.initial_post_hud_reopt_done.store(true, std::memory_order_release);
                 state.post_hud_start_ms.store(detail::SteadyNowMs(), std::memory_order_release);
                 if (was_deferred_primary) post_hud_reopt_count.fetch_add(1U, std::memory_order_acq_rel);
             }
@@ -249,6 +251,15 @@ Result<GuestThreadInfo> DynarmicBackend::SpawnThread(const GuestThreadSpawnReque
             CurrentThreadExecState() = &entry->exec;
             thunk::CleanupBionicThreadExit(*impl_ptr->thunks, entry->handle);
             CurrentThreadExecState() = prev_tl;
+            thunk::CleanupAndroidLooperThreadExit(*impl_ptr->thunks, entry->handle);
+            ICpuBackend::GuestThreadExitHook exit_hook;
+            {
+                std::lock_guard<std::mutex> h_lk(impl_ptr->exit_hook_mu);
+                exit_hook = impl_ptr->thread_exit_hook;
+            }
+            if (exit_hook) {
+                try { exit_hook(entry->handle); } catch (...) {}
+            }
             thunk::FlushBionicThreadHeapCache(*impl_ptr->thunks, entry->handle);
         }
         // Release any bound secondary WGL/EGL context explicitly on guest worker exit
@@ -570,6 +581,18 @@ std::uint64_t RenderDirectIrPrewarmHandoffCount(const ICpuBackend& backend) noex
 }
 bool CanAdaptivelyPromoteDirectIr(bool loading, bool already, std::uint32_t cur, bool avail, std::uint64_t reclaimed) noexcept {
     return ShouldPromoteAdaptiveDirectIr(loading, already, cur, avail, reclaimed);
+}
+std::vector<DirectHotPcEntry> MergeHarvestedDirectHotEntriesForTest(
+    std::span<const CodeImageDescriptor> images,
+    std::span<const std::vector<std::pair<std::uint64_t, std::uint32_t>>> batches) {
+    DirectHotPrewarmState st;
+    for (const auto& img : images) {
+        st.RegisterCodeImage(img.identity, img.base_va, img.size);
+    }
+    for (const auto& batch : batches) {
+        st.MergeHarvestedEntries(batch);
+    }
+    return st.SnapshotHarvestedEntries();
 }
 
 } // namespace nemc::jit

@@ -61,7 +61,10 @@ Result<std::uint64_t> DynarmicBackend::Impl::ExecuteAtDepth(
             &state.swap_self_driven, &loading_phase, &state.is_background_utility,
             is_worker ? &last_adaptive_promote_ms : nullptr,
             &state.deferred_primary_direct_ir,
-            &hud_reached_ms);
+            &hud_reached_ms,
+            &in_world_active,
+            &state.demote_to_shared_requested,
+            &adaptive_promotion_suppressed);
     }
     cb->ResetCallState(max_ticks, timeout_ms);
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
@@ -91,6 +94,7 @@ Result<std::uint64_t> DynarmicBackend::Impl::ExecuteAtDepth(
     const std::atomic<bool>* pflag = (depth == 0) ? &state.promote_requested : nullptr;
     const std::atomic<bool>* rflag = (depth == 0) ? &state.pending_post_hud_reopt : nullptr;
     const std::atomic<bool>* dflag = (depth == 0) ? &state.idle_drip_requested : nullptr;
+    const std::atomic<bool>* demflag = (depth == 0) ? &state.demote_to_shared_requested : nullptr;
     const bool check_ticks = cfg.enable_cycle_counting;
     while (!cb->returned_cleanly() && !cb->exited_via_svc() && !cb->thread_exited() &&
            !cb->cancelled() && !cb->timed_out() && cb->fault_message().empty() &&
@@ -99,7 +103,7 @@ Result<std::uint64_t> DynarmicBackend::Impl::ExecuteAtDepth(
         {
             const std::atomic<bool>* tstop = (depth == 0) ? &state.depth0_unit->thread_stop : &state.stop_requested;
             ScopedWatchdogRegistration wd_reg(use_wd ? &watchdog : nullptr, jit_ptr, cb, tstop,
-                                              timeout_ms, pflag, rflag, dflag);
+                                              timeout_ms, pflag, rflag, dflag, demflag);
             detail::ScopedJitVehActive veh_scope;
             (void)jit_ptr->Run();
         }
@@ -108,6 +112,26 @@ Result<std::uint64_t> DynarmicBackend::Impl::ExecuteAtDepth(
             if (depth == 0 && state.depth0_unit &&
                 !global_stop.load(std::memory_order_acquire) && !cb->cancelled()) {
                 detail::PromoteDepth0ToDirectIr(*this, state, cb, jit_ptr);
+            } else {
+                jit_ptr->ClearHalt(Dynarmic::HaltReason::UserDefined3);
+            }
+        } else if (depth == 0 && state.demote_to_shared_requested.exchange(false, std::memory_order_acq_rel)) {
+            if (state.depth0_unit && !global_stop.load(std::memory_order_acquire) && !cb->cancelled()) {
+                if (!cb->using_shared_cache() &&
+                    state.adaptive_direct_ir_slot.load(std::memory_order_acquire) &&
+                    !in_world_active.load(std::memory_order_acquire)) {
+                    detail::DemoteDepth0ToSharedCache(*this, state, cb, jit_ptr);
+                } else if (cb->using_shared_cache()) {
+                    // Owning worker releases an aborted pre-Lobby adaptive slot cleanly.
+                    std::lock_guard<std::mutex> lk(threads_mu);
+                    if (state.adaptive_direct_ir_slot.exchange(false, std::memory_order_acq_rel)) {
+                        adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
+                    }
+                    state.promote_requested.store(false, std::memory_order_release);
+                    jit_ptr->ClearHalt(Dynarmic::HaltReason::UserDefined3);
+                } else {
+                    jit_ptr->ClearHalt(Dynarmic::HaltReason::UserDefined3);
+                }
             } else {
                 jit_ptr->ClearHalt(Dynarmic::HaltReason::UserDefined3);
             }
@@ -276,6 +300,10 @@ bool IsAdaptiveDirectIrSuppressedByLoadingPhase(const ICpuBackend& backend) noex
 }
 
 void DynarmicBackend::NotifyHudScreenReached() noexcept {
+    impl_->in_world_active.store(true, std::memory_order_seq_cst);
+    impl_->adaptive_promotion_suppressed.store(false, std::memory_order_release);
+    impl_->lobby_exited_ms.store(0ULL, std::memory_order_release);
+    impl_->lobby_demotion_dispatched.store(false, std::memory_order_release);
     // Store hud_reached_ms BEFORE clearing loading_phase so adaptive cooldown checks
     // never observe loading_phase == false with hud_reached_ms == 0.
     std::uint64_t expected_hud = 0ULL;
@@ -292,6 +320,56 @@ void DynarmicBackend::NotifyHudScreenReached() noexcept {
 #ifdef NEMC_HAS_DYNARMIC
     detail::NotifyBackendHudScreenReached(*impl_);
 #endif
+}
+
+void DynarmicBackend::NotifyWorldExitedToLobby() noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    detail::NotifyBackendWorldExitedToLobby(*impl_);
+#else
+    impl_->in_world_active.store(false, std::memory_order_seq_cst);
+    impl_->adaptive_promotion_suppressed.store(false, std::memory_order_release);
+    impl_->post_hud_reopt_dispatched.store(false, std::memory_order_release);
+    impl_->shared_cache_shrunk.store(false, std::memory_order_release);
+    impl_->hud_reached_ms.store(0ULL, std::memory_order_release);
+#endif
+}
+
+void DynarmicBackend::NotifyWorldLoadingStarted() noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    detail::NotifyBackendWorldLoadingStarted(*impl_);
+#else
+    impl_->in_world_active.store(true, std::memory_order_seq_cst);
+    impl_->adaptive_promotion_suppressed.store(false, std::memory_order_release);
+#endif
+    SetLoadingPhase(true);
+}
+
+void DynarmicBackend::SetAdaptivePromotionSuppressed(bool suppressed) noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    const bool prev = impl_->adaptive_promotion_suppressed.exchange(suppressed, std::memory_order_seq_cst);
+    if (suppressed && !prev) {
+        detail::SuppressPendingAdaptivePromotions(*impl_);
+    }
+#else
+    impl_->adaptive_promotion_suppressed.store(suppressed, std::memory_order_seq_cst);
+#endif
+}
+
+void DynarmicBackend::SetThreadExitHook(GuestThreadExitHook hook) {
+    std::lock_guard<std::mutex> lk(impl_->exit_hook_mu);
+    impl_->thread_exit_hook = std::move(hook);
+}
+
+bool DynarmicBackend::IsInWorldActive() const noexcept {
+    return impl_->in_world_active.load(std::memory_order_acquire);
+}
+
+bool DynarmicBackend::IsAdaptivePromotionSuppressed() const noexcept {
+    return impl_->adaptive_promotion_suppressed.load(std::memory_order_acquire);
+}
+
+void DynarmicBackend::SetLobbyAdaptiveDemoteDelayMsForTest(std::uint64_t delay_ms) noexcept {
+    impl_->lobby_demote_delay_ms.store(delay_ms, std::memory_order_release);
 }
 
 std::uint32_t AdaptiveDirectIrActiveCount(const ICpuBackend& backend) noexcept {
@@ -442,11 +520,16 @@ Result<void> DynarmicBackend::Initialize(mem::FastmemArena& arena,
     impl_->active_policy = (cfg.policy == ExecutionPolicy::Auto) ? SelectDefaultExecutionPolicy() : cfg.policy;
     impl_->global_stop.store(false, std::memory_order_release);
     impl_->loading_phase.store(false, std::memory_order_release);
+    impl_->in_world_active.store(true, std::memory_order_release);
+    impl_->adaptive_promotion_suppressed.store(false, std::memory_order_release);
     impl_->post_hud_reopt_dispatched.store(false, std::memory_order_release);
     impl_->post_hud_reopt_count.store(0, std::memory_order_release);
     impl_->adaptive_direct_ir_count.store(0, std::memory_order_release);
     impl_->last_adaptive_promote_ms.store(0ULL, std::memory_order_release);
     impl_->hud_reached_ms.store(0ULL, std::memory_order_release);
+    impl_->lobby_exited_ms.store(0ULL, std::memory_order_release);
+    impl_->lobby_demote_delay_ms.store(kLobbyAdaptiveDemoteDelayMs, std::memory_order_release);
+    impl_->lobby_demotion_dispatched.store(false, std::memory_order_release);
     impl_->shared_cache_shrunk.store(false, std::memory_order_release);
     impl_->render_prewarm_handoff_count.store(0ULL, std::memory_order_release);
     impl_->code_invalidation_epoch.store(0ULL, std::memory_order_release);

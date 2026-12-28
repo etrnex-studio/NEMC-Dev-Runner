@@ -224,7 +224,9 @@ void FastmemCallbacks::AddTicks(std::uint64_t ticks) {
             if (jit_) jit_->HaltExecution(Dynarmic::HaltReason::UserDefined2);
             return;
         }
-        if (using_shared_cache()) CheckDirectIrPromotion();
+        if (external_demote_ && external_demote_->load(std::memory_order_acquire)) {
+            if (jit_) jit_->HaltExecution(Dynarmic::HaltReason::UserDefined3);
+        } else if (using_shared_cache()) CheckDirectIrPromotion();
         else if (external_reopt_ && external_reopt_->load(std::memory_order_acquire)) {
             if (jit_) jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
         } else {
@@ -298,7 +300,9 @@ void FastmemCallbacks::DispatchThunk(Dynarmic::A64::VAddr pc, ThunkId id, bool a
         return;
     }
     ++thunk_calls_;
-    if (using_shared_cache()) {
+    if (external_demote_ && external_demote_->load(std::memory_order_relaxed)) {
+        jit_->HaltExecution(Dynarmic::HaltReason::UserDefined3);
+    } else if (using_shared_cache()) {
         if (external_promote_ && external_promote_->load(std::memory_order_relaxed)) RequestPromoteDirectIr();
         else if ((thunk_calls_ & 0xFFU) == 0U) CheckDirectIrPromotion();
     } else if (external_reopt_ && external_reopt_->load(std::memory_order_relaxed)) {
