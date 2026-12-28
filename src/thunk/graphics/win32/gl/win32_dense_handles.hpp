@@ -143,6 +143,12 @@ public:
         if (!overflow_.empty() && overflow_.erase(id) > 0) --active_count_;
     }
 
+    void Clear() noexcept {
+        dense_.clear();
+        overflow_.clear();
+        active_count_ = 0;
+    }
+
     [[nodiscard]] bool Contains(std::uint32_t id) const noexcept {
         if (active_count_ == 0 || id == 0) return false;
         if (id < dense_.size()) return dense_[id] != 0;

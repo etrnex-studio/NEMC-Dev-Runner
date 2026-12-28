@@ -7,7 +7,9 @@
 #include "nemc/thunk/graphics_backend.hpp"
 #include "thunk/graphics/cache/win32_shader_precompiler.hpp"
 #include "thunk/graphics/frame_interval_tracker.hpp"
+#include "thunk/graphics/headless/gl_guest_id_pool.hpp"
 #include "thunk/graphics/win32/gl/win32_gles_bridge.hpp"
+#include "thunk/graphics/win32/gl/win32_tex_compat.hpp"
 #include "thunk/graphics/win32/win32_egl_loader.hpp"
 #include "thunk/graphics/win32/win32_frame_capture.hpp"
 #include "thunk/graphics/win32/win32_window.hpp"
@@ -282,6 +284,7 @@ private:
     template <typename LiveFn, typename HeadlessFn>
     void LiveTex(LiveFn&& live, HeadlessFn&& fallback) {
         LiveCount(bridge_.live_tex_uploads, [&] {
+            MaybeTrimThreadLocalTexScratch();
             live();
             if (!bridge_.IsPrimaryLiveOnCurrentThreadFast() && bridge_.fwd.glFlush) {
                 bridge_.fwd.glFlush();
@@ -308,6 +311,28 @@ private:
         }
     }
 
+    void DeleteLiveObjectsFiltered(GlObjectKind k, std::int32_t n, const std::uint32_t* ids) {
+        if (n <= 0 || !ids) return;
+        const auto ns = ToGlIdNamespace(k);
+        std::uint32_t stack_ids[16]{};
+        std::vector<std::uint32_t> heap_ids;
+        std::int32_t live_n = 0;
+        for (std::int32_t i = 0; i < n; ++i) {
+            if (!id_pool_->BeginDelete(ns, ids[i])) continue;
+            if (live_n < 16 && heap_ids.empty()) stack_ids[live_n++] = ids[i];
+            else {
+                if (heap_ids.empty()) heap_ids.assign(stack_ids, stack_ids + live_n);
+                heap_ids.push_back(ids[i]);
+                ++live_n;
+            }
+        }
+        if (live_n == 0) return;
+        const std::uint32_t* ptr = heap_ids.empty() ? stack_ids : heap_ids.data();
+        headless_->GlDeleteObjects(k, live_n, ptr);
+        bridge_.DeleteObjects(k, live_n, ptr);
+    }
+
+    std::shared_ptr<GlGuestIdPool> id_pool_;
     std::unique_ptr<IGraphicsBackend> headless_;
     std::string title_;
     Win32SurfaceWindow win_;

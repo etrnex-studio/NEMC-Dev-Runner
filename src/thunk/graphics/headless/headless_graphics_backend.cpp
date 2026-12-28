@@ -15,8 +15,11 @@ namespace {
 
 class HeadlessGraphicsBackend final : public IGraphicsBackend {
 public:
-    HeadlessGraphicsBackend(std::uint32_t width, std::uint32_t height, bool track_swap_timing = true)
-        : egl_(width, height), gles_(egl_.width(), egl_.height()), track_swap_timing_(track_swap_timing) {}
+    HeadlessGraphicsBackend(std::uint32_t width, std::uint32_t height, bool track_swap_timing = true,
+                            std::shared_ptr<graphics::detail::GlGuestIdPool> shared_id_pool = nullptr)
+        : egl_(width, height),
+          gles_(egl_.width(), egl_.height(), std::move(shared_id_pool)),
+          track_swap_timing_(track_swap_timing) {}
 
     std::string BackendName() const override { return "HeadlessGLES3"; }
     std::uint32_t WindowWidth() const noexcept override { std::lock_guard lk(mu_); return egl_.width(); }
@@ -282,8 +285,9 @@ private:
 namespace graphics::detail {
 
 std::unique_ptr<IGraphicsBackend> CreateHeadlessGraphicsBackendInternal(
-    std::uint32_t width, std::uint32_t height, bool track_swap_timing) {
-    return std::make_unique<HeadlessGraphicsBackend>(width, height, track_swap_timing);
+    std::uint32_t width, std::uint32_t height, bool track_swap_timing,
+    std::shared_ptr<GlGuestIdPool> shared_id_pool) {
+    return std::make_unique<HeadlessGraphicsBackend>(width, height, track_swap_timing, std::move(shared_id_pool));
 }
 
 } // namespace graphics::detail

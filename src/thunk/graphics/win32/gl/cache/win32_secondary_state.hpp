@@ -60,15 +60,18 @@ public:
     [[nodiscard]] bool Register(DWORD tid) noexcept {
         if (tid == 0) return false;
         std::lock_guard lk(mu_);
+        const std::uint64_t cur_epoch = recycle_epoch_.load(std::memory_order_acquire);
         for (auto& slot : slots_) {
             if (slot.tid.load(std::memory_order_relaxed) == tid) {
                 slot.state_cache.Reset();
+                slot.seen_recycle_epoch = cur_epoch;
                 return true;
             }
         }
         for (auto& slot : slots_) {
             if (slot.tid.load(std::memory_order_relaxed) == 0) {
                 slot.state_cache.Reset();
+                slot.seen_recycle_epoch = cur_epoch;
                 slot.tid.store(tid, std::memory_order_release);
                 bound_count_.fetch_add(1U, std::memory_order_release);
                 return true;
@@ -106,18 +109,30 @@ public:
         return false;
     }
 
+    void NotifyPrimaryObjectRecycled() noexcept {
+        if (HasAnyBound()) {
+            recycle_epoch_.fetch_add(1ULL, std::memory_order_release);
+        }
+    }
+
     [[nodiscard]] Win32GlStateCache* FindStateCache(DWORD tid) noexcept {
         if (tid == 0 || !HasAnyBound()) return nullptr;
         for (auto& slot : slots_) {
-            if (slot.tid.load(std::memory_order_acquire) == tid) return &slot.state_cache;
+            if (slot.tid.load(std::memory_order_acquire) == tid) {
+                SyncSlotRecycleEpoch(slot);
+                return &slot.state_cache;
+            }
         }
         return nullptr;
     }
 
     [[nodiscard]] const Win32GlStateCache* FindStateCache(DWORD tid) const noexcept {
         if (tid == 0 || !HasAnyBound()) return nullptr;
-        for (const auto& slot : slots_) {
-            if (slot.tid.load(std::memory_order_acquire) == tid) return &slot.state_cache;
+        for (auto& slot : slots_) {
+            if (slot.tid.load(std::memory_order_acquire) == tid) {
+                SyncSlotRecycleEpoch(slot);
+                return &slot.state_cache;
+            }
         }
         return nullptr;
     }
@@ -125,11 +140,21 @@ public:
 private:
     struct Slot {
         std::atomic<DWORD> tid{0};
+        std::uint64_t seen_recycle_epoch = 0;
         Win32GlStateCache state_cache;
     };
 
+    void SyncSlotRecycleEpoch(Slot& slot) const noexcept {
+        const std::uint64_t epoch = recycle_epoch_.load(std::memory_order_acquire);
+        if (slot.seen_recycle_epoch != epoch) {
+            slot.seen_recycle_epoch = epoch;
+            slot.state_cache.InvalidateRecycledObjectCaches();
+        }
+    }
+
     std::atomic<std::uint32_t> bound_count_{0};
-    std::array<Slot, kMaxSecondarySlots> slots_;
+    std::atomic<std::uint64_t> recycle_epoch_{0};
+    mutable std::array<Slot, kMaxSecondarySlots> slots_;
     mutable std::mutex mu_;
     std::shared_ptr<DetachGate> gate_;
 };
@@ -167,20 +192,23 @@ struct Win32DeferredDeleteItem {
 
 class Win32DeferredDeleteQueue {
 public:
-    static constexpr std::size_t kMaxPending = 65536U;
-
     [[nodiscard]] bool HasPending() const noexcept { return has_pending_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::size_t PendingCount() const noexcept {
+        std::lock_guard lk(mu_);
+        return items_.size();
+    }
     void Push(Win32DeferredDeleteItem item) {
         std::lock_guard lk(mu_);
-        if (items_.size() < kMaxPending) {
-            items_.push_back(item);
-            has_pending_.store(true, std::memory_order_release);
-        }
+        items_.push_back(item);
+        has_pending_.store(true, std::memory_order_release);
     }
     void PushObjects(GlObjectKind k, std::int32_t n, const std::uint32_t* guest_ids) {
+        if (n <= 0 || !guest_ids) return;
         std::lock_guard lk(mu_);
+        const std::size_t need = items_.size() + static_cast<std::size_t>(n);
+        if (need > items_.capacity()) items_.reserve(need);
         for (std::int32_t i = 0; i < n; ++i) {
-            if (guest_ids[i] != 0 && items_.size() < kMaxPending) {
+            if (guest_ids[i] != 0) {
                 items_.push_back({Win32DeferredDeleteItem::Kind::Object, k, guest_ids[i]});
             }
         }
@@ -188,12 +216,14 @@ public:
     }
     void Clear() noexcept {
         std::lock_guard lk(mu_);
-        items_.clear();
+        std::vector<Win32DeferredDeleteItem>{}.swap(items_);
         has_pending_.store(false, std::memory_order_release);
     }
     void TakeAll(std::vector<Win32DeferredDeleteItem>& out) {
         std::lock_guard lk(mu_);
-        out.swap(items_);
+        out = std::move(items_);
+        items_.clear();
+        std::vector<Win32DeferredDeleteItem>{}.swap(items_);
         has_pending_.store(false, std::memory_order_release);
     }
 

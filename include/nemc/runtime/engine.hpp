@@ -25,10 +25,14 @@
 #include "nemc/thunk/thunk_table.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -260,7 +264,9 @@ public:
     void CleanupEphemeralProfileOnly() noexcept;
 
 private:
+    void CancelAndJoinHudCleanupThread() noexcept;
     void JoinHudCleanupThread() noexcept;
+    void LaunchCleanupTask(std::chrono::milliseconds delay, std::function<void()> task) noexcept;
     void ResetState() noexcept;
     [[nodiscard]] Result<BootProbeSummary> RunBootProbeInternal(const EngineOptions& opts);
 
@@ -280,6 +286,9 @@ private:
     std::unique_ptr<LobbyMockBridge> lobby_bridge_;
     std::unique_ptr<elf::Linker> linker_;
     std::unique_ptr<jit::ICpuBackend> cpu_;
+    std::mutex cleanup_mu_;
+    std::condition_variable cleanup_cv_;
+    bool cleanup_cancel_requested_ = false;
     std::thread hud_cleanup_thread_;
 };
 

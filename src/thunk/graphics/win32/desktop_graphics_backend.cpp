@@ -20,7 +20,10 @@ namespace graphics::detail {
 Win32DesktopGraphicsBackend::Win32DesktopGraphicsBackend(std::uint32_t width,
                                                          std::uint32_t height,
                                                          std::string_view title)
-    : headless_(CreateHeadlessGraphicsBackendInternal(width, height, /*track_swap_timing=*/false)), title_(title) {
+    : id_pool_(std::make_shared<GlGuestIdPool>()),
+      headless_(CreateHeadlessGraphicsBackendInternal(width, height, /*track_swap_timing=*/false, id_pool_)),
+      title_(title) {
+    bridge_.SetGuestIdPool(id_pool_.get());
     InitWin32DesktopSurfaceAndGpu(win_, gpu_, bridge_, width, height, title_);
 }
 
@@ -91,6 +94,7 @@ void Win32DesktopGraphicsBackend::SetLobbySwapPacing(bool active, int max_fps) n
 void Win32DesktopGraphicsBackend::NotifyHudScreenReached() noexcept {
     frame_timing_.NotifyHudReached();
     pending_hud_render_trim_.store(true, std::memory_order_release);
+    RequestAllThreadsTexScratchTrim();
     graphics::astc::TrimAstcLruCacheAfterHud();
     std::filesystem::path recipes_path;
     try {
@@ -236,6 +240,7 @@ bool Win32DesktopGraphicsBackend::EglSwapBuffers(std::uint64_t d, std::uint64_t 
             pending_hud_render_trim_.exchange(false, std::memory_order_acq_rel)) {
             ShrinkThreadLocalTexScratchBuffers();
         }
+        MaybeTrimThreadLocalTexScratch();
         bridge_.OnSwapBuffersLive();
         frame_capture_.CaptureFromActiveGlContext(
             win_.width.load(std::memory_order_relaxed),

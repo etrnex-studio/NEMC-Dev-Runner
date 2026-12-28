@@ -7,6 +7,7 @@
 
 #include "nemc/thunk/graphics_backend.hpp"
 #include "thunk/graphics/cache/win32_shader_cache_bridge.hpp"
+#include "thunk/graphics/headless/gl_guest_id_pool.hpp"
 #include "thunk/graphics/win32/gl/atlas/ui_font_mipmap.hpp"
 #include "thunk/graphics/win32/gl/cache/win32_buffer_streamer.hpp"
 #include "thunk/graphics/win32/gl/cache/win32_secondary_state.hpp"
@@ -47,6 +48,9 @@ public:
     std::atomic<std::uint64_t> elided_calls_mirror{0};
     std::atomic<bool> viewport_dirty{false};
     std::atomic<GlShadowState*> shadow_state{nullptr};
+    GlGuestIdPool* id_pool = nullptr;
+
+    void SetGuestIdPool(GlGuestIdPool* pool) noexcept { id_pool = pool; }
 
     static void BumpSingleWriter(std::atomic<std::uint64_t>& c, std::uint64_t n = 1) noexcept {
         c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
@@ -242,7 +246,11 @@ public:
     }
     void DeleteShader(std::uint32_t guest_id) {
         if (IsPrimaryLiveOnCurrentThreadFast()) { DeleteShaderLive(guest_id); return; }
-        if (guest_id != 0 && fwd.loaded) deferred_deletes_.Push({Win32DeferredDeleteItem::Kind::Shader, GlObjectKind::Buffer, guest_id});
+        if (guest_id != 0 && fwd.loaded) {
+            deferred_deletes_.Push({Win32DeferredDeleteItem::Kind::Shader, GlObjectKind::Buffer, guest_id});
+            return;
+        }
+        if (id_pool) id_pool->CompleteDelete(GlIdNamespace::ShaderProgram, guest_id);
     }
 
     template <typename Fn, typename... Args>
@@ -266,12 +274,21 @@ public:
         if (!IsLiveOnCurrentThreadFast() || !fwd.glCreateProgram) return;
         DrainDeferredDeletes();
         if (const std::uint32_t h = fwd.glCreateProgram(); h != 0) programs_.Set(g, h);
+        CurrentStateCache().InvalidateProgram(g);
+        if (IsPrimaryLiveOnCurrentThreadFast()) {
+            loc_cache.InvalidateProgram(g);
+            secondary_ctx.NotifyPrimaryObjectRecycled();
+        }
         BumpForwarded();
     }
     void DeleteProgram(std::uint32_t g) {
         if (IsPrimaryLiveOnCurrentThreadFast()) { DeleteProgramLive(g); return; }
         if (IsSecondaryLiveOnCurrentThreadFast()) CurrentStateCache().InvalidateProgram(g);
-        if (g != 0 && fwd.loaded) deferred_deletes_.Push({Win32DeferredDeleteItem::Kind::Program, GlObjectKind::Buffer, g});
+        if (g != 0 && fwd.loaded) {
+            deferred_deletes_.Push({Win32DeferredDeleteItem::Kind::Program, GlObjectKind::Buffer, g});
+            return;
+        }
+        if (id_pool) id_pool->CompleteDelete(GlIdNamespace::ShaderProgram, g);
     }
     bool TryIsProgram(std::uint32_t g, bool& o) const noexcept { return TryIsHandle(programs_, fwd.glIsProgram, g, o); }
     void AttachShader(std::uint32_t p, std::uint32_t s) {
@@ -322,6 +339,9 @@ public:
         else return;
         auto& tbl = obj_tables_[static_cast<std::size_t>(k)];
         for (std::int32_t i = 0; i < n; ++i) { if (host_ids[i] != 0) tbl.Set(guest_ids[i], host_ids[i]); }
+        // Clear any stale per-context cached parameters/bindings/flags for recycled guest IDs.
+        CurrentStateCache().InvalidateObjects(k, n, guest_ids);
+        if (IsPrimaryLiveOnCurrentThreadFast()) secondary_ctx.NotifyPrimaryObjectRecycled();
         BumpForwarded();
     }
 
@@ -337,7 +357,11 @@ public:
             // Non-shared container objects (FBO/VAO/Query) are context-local: delete on owning secondary thread.
             if (IsNonSharedContainerObject(k)) { DeleteObjectsHostOnly(k, n, guest_ids, false); return; }
         }
-        if (fwd.loaded) deferred_deletes_.PushObjects(k, n, guest_ids);
+        if (fwd.loaded) {
+            deferred_deletes_.PushObjects(k, n, guest_ids);
+            return;
+        }
+        RecycleObjects(k, n, guest_ids);
     }
 
     bool TryIsObject(GlObjectKind k, std::uint32_t guest_id, bool& out) const noexcept {
@@ -388,17 +412,26 @@ public:
     }
 
 private:
+    void RecycleObjects(GlObjectKind k, std::int32_t n, const std::uint32_t* guest_ids) noexcept {
+        if (!id_pool || n <= 0 || !guest_ids) return;
+        const auto ns = ToGlIdNamespace(k);
+        for (std::int32_t i = 0; i < n; ++i) id_pool->CompleteDelete(ns, guest_ids[i]);
+    }
     void DeleteShaderLive(std::uint32_t guest_id) {
         shader_cache.OnDeleteShader(guest_id); shader_types_.Erase(guest_id);
         if (const std::uint32_t h = shaders_.Take(guest_id); h != 0 && fwd.glDeleteShader) { fwd.glDeleteShader(h); BumpForwarded(); }
+        if (id_pool) id_pool->CompleteDelete(GlIdNamespace::ShaderProgram, guest_id);
     }
     void DeleteProgramLive(std::uint32_t g) {
         state_cache.InvalidateProgram(g); loc_cache.InvalidateProgram(g); shader_cache.OnDeleteProgram(g);
+        secondary_ctx.NotifyPrimaryObjectRecycled();
         if (const std::uint32_t h = programs_.Take(g); h != 0 && fwd.glDeleteProgram) { fwd.glDeleteProgram(h); BumpForwarded(); }
+        if (id_pool) id_pool->CompleteDelete(GlIdNamespace::ShaderProgram, g);
     }
     void DeleteObjectsLive(GlObjectKind k, std::int32_t n, const std::uint32_t* guest_ids) {
         if (k == GlObjectKind::Texture) { ui_font_mip.OnDeleteTextures(n, guest_ids); for (std::int32_t i = 0; i < n; ++i) astc_tex_mode.Erase(guest_ids[i]); }
         state_cache.InvalidateObjects(k, n, guest_ids);
+        secondary_ctx.NotifyPrimaryObjectRecycled();
         DeleteObjectsHostOnly(k, n, guest_ids, true);
     }
     void DeleteObjectsHostOnly(GlObjectKind k, std::int32_t n, const std::uint32_t* guest_ids, bool is_primary) {
@@ -413,16 +446,19 @@ private:
             if (cnt < 16 && heap_ids.empty()) stack_ids[cnt++] = h;
             else { if (heap_ids.empty()) heap_ids.assign(stack_ids, stack_ids + cnt); heap_ids.push_back(h); ++cnt; }
         }
-        if (cnt == 0) return;
-        const std::uint32_t* ptr = heap_ids.empty() ? stack_ids : heap_ids.data();
-        if (k == GlObjectKind::Buffer && fwd.glDeleteBuffers) fwd.glDeleteBuffers(cnt, ptr);
-        else if (k == GlObjectKind::Texture && fwd.glDeleteTextures) fwd.glDeleteTextures(cnt, ptr);
-        else if (k == GlObjectKind::Framebuffer && fwd.glDeleteFramebuffers) fwd.glDeleteFramebuffers(cnt, ptr);
-        else if (k == GlObjectKind::Renderbuffer && fwd.glDeleteRenderbuffers) fwd.glDeleteRenderbuffers(cnt, ptr);
-        else if (k == GlObjectKind::VertexArray && fwd.glDeleteVertexArrays) fwd.glDeleteVertexArrays(cnt, ptr);
-        else if (k == GlObjectKind::Sampler && fwd.ext.glDeleteSamplers) fwd.ext.glDeleteSamplers(cnt, ptr);
-        else if (k == GlObjectKind::Query && fwd.ext.glDeleteQueries) fwd.ext.glDeleteQueries(cnt, ptr);
-        BumpForwarded();
+        if (cnt > 0) {
+            const std::uint32_t* ptr = heap_ids.empty() ? stack_ids : heap_ids.data();
+            if (k == GlObjectKind::Buffer && fwd.glDeleteBuffers) fwd.glDeleteBuffers(cnt, ptr);
+            else if (k == GlObjectKind::Texture && fwd.glDeleteTextures) fwd.glDeleteTextures(cnt, ptr);
+            else if (k == GlObjectKind::Framebuffer && fwd.glDeleteFramebuffers) fwd.glDeleteFramebuffers(cnt, ptr);
+            else if (k == GlObjectKind::Renderbuffer && fwd.glDeleteRenderbuffers) fwd.glDeleteRenderbuffers(cnt, ptr);
+            else if (k == GlObjectKind::VertexArray && fwd.glDeleteVertexArrays) fwd.glDeleteVertexArrays(cnt, ptr);
+            else if (k == GlObjectKind::Sampler && fwd.ext.glDeleteSamplers) fwd.ext.glDeleteSamplers(cnt, ptr);
+            else if (k == GlObjectKind::Query && fwd.ext.glDeleteQueries) fwd.ext.glDeleteQueries(cnt, ptr);
+            BumpForwarded();
+        }
+        // Only recycle guest IDs AFTER host deletion has completed.
+        RecycleObjects(k, n, guest_ids);
     }
 
     template <typename Fn>

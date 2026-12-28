@@ -149,8 +149,9 @@ public:
         auto it = shaders_.find(guest_id);
         if (it == shaders_.end()) return;
         for (auto& [pid, pr] : programs_) {
-            if (!pr.linked && std::find(pr.attached.begin(), pr.attached.end(), guest_id) != pr.attached.end()) {
-                pr.snapshots[guest_id] = it->second;
+            if (!pr.linked && !pr.snapshots.contains(guest_id) &&
+                std::find(pr.attached.begin(), pr.attached.end(), guest_id) != pr.attached.end()) {
+                pr.snapshots.emplace(guest_id, it->second);
             }
         }
         shaders_.erase(it);
@@ -159,6 +160,7 @@ public:
     void OnAttachShader(std::uint32_t prog_id, std::uint32_t sh_id) {
         auto& pr = programs_[prog_id];
         pr.linked = false;
+        pr.snapshots.erase(sh_id);
         if (std::find(pr.attached.begin(), pr.attached.end(), sh_id) == pr.attached.end()) {
             pr.attached.push_back(sh_id);
         }
@@ -337,8 +339,9 @@ private:
         stages.reserve(pr.attached.size());
         for (std::uint32_t sh_id : pr.attached) {
             const ShaderRec* rec = nullptr;
-            if (auto it = shaders_.find(sh_id); it != shaders_.end()) rec = &it->second;
-            else if (auto sit = pr.snapshots.find(sh_id); sit != pr.snapshots.end()) rec = &sit->second;
+            // Check deleted-while-attached snapshot FIRST so recycled guest IDs never alias new shaders.
+            if (auto sit = pr.snapshots.find(sh_id); sit != pr.snapshots.end()) rec = &sit->second;
+            else if (auto it = shaders_.find(sh_id); it != shaders_.end()) rec = &it->second;
             if (!rec || rec->source.empty()) return;
             stages.push_back(ShaderRecipeStage{rec->shader_type, rec->source});
         }
@@ -351,8 +354,8 @@ private:
         parts.reserve(pr.attached.size());
         for (std::uint32_t sh_id : pr.attached) {
             const ShaderRec* rec = nullptr;
-            if (auto it = shaders_.find(sh_id); it != shaders_.end()) rec = &it->second;
-            else if (auto sit = pr.snapshots.find(sh_id); sit != pr.snapshots.end()) rec = &sit->second;
+            if (auto sit = pr.snapshots.find(sh_id); sit != pr.snapshots.end()) rec = &sit->second;
+            else if (auto it = shaders_.find(sh_id); it != shaders_.end()) rec = &it->second;
             if (!rec || rec->source.empty()) return {};
             parts.push_back(ShaderCacheKeyPart{rec->shader_type, rec->source});
         }
@@ -365,8 +368,8 @@ private:
     }
 
     ShaderRec* FindMutableShaderRec(ProgramRec& pr, std::uint32_t sh_id) noexcept {
-        if (auto it = shaders_.find(sh_id); it != shaders_.end()) return &it->second;
         if (auto sit = pr.snapshots.find(sh_id); sit != pr.snapshots.end()) return &sit->second;
+        if (auto it = shaders_.find(sh_id); it != shaders_.end()) return &it->second;
         return nullptr;
     }
 

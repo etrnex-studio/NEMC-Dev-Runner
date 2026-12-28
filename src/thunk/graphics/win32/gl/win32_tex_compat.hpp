@@ -11,6 +11,7 @@
 #include "thunk/graphics/win32/gl/win32_gles_bridge.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -90,17 +91,62 @@ struct ScopedLinearUnpack {
 };
 
 inline constexpr std::size_t kPostHudTexScratchMaxBytes = 4ULL * 1024 * 1024;
-inline std::vector<std::uint8_t>& ThreadLocalDecodeRgbaScratch() { thread_local std::vector<std::uint8_t> buf; return buf; }
-inline std::vector<std::uint8_t>& ThreadLocalPboReadScratch() { thread_local std::vector<std::uint8_t> buf; return buf; }
+inline std::atomic<std::uint64_t> g_tex_scratch_trim_epoch{0};
+
+inline void RequestAllThreadsTexScratchTrim() noexcept {
+    g_tex_scratch_trim_epoch.fetch_add(1ULL, std::memory_order_release);
+}
+
+inline std::vector<std::uint8_t>& RawThreadLocalDecodeRgbaScratch() {
+    thread_local std::vector<std::uint8_t> buf;
+    return buf;
+}
+inline std::vector<std::uint8_t>& RawThreadLocalPboReadScratch() {
+    thread_local std::vector<std::uint8_t> buf;
+    return buf;
+}
+
+inline void ShrinkTexScratchIfOversized(std::vector<std::uint8_t>& buf,
+                                        std::size_t max_keep_bytes = kPostHudTexScratchMaxBytes) noexcept {
+    if (buf.capacity() > max_keep_bytes) {
+        std::vector<std::uint8_t>{}.swap(buf);
+    }
+}
 
 inline void ShrinkThreadLocalTexScratchBuffers(std::size_t max_keep_bytes = kPostHudTexScratchMaxBytes) noexcept {
-    auto shrink_if_oversized = [max_keep_bytes](std::vector<std::uint8_t>& buf) noexcept {
-        if (buf.capacity() > max_keep_bytes) {
-            std::vector<std::uint8_t>{}.swap(buf);
-        }
-    };
-    shrink_if_oversized(ThreadLocalDecodeRgbaScratch());
-    shrink_if_oversized(ThreadLocalPboReadScratch());
+    ShrinkTexScratchIfOversized(RawThreadLocalDecodeRgbaScratch(), max_keep_bytes);
+    ShrinkTexScratchIfOversized(RawThreadLocalPboReadScratch(), max_keep_bytes);
+}
+
+inline std::vector<std::uint8_t>& ThreadLocalDecodeRgbaScratch() {
+    thread_local std::uint64_t seen_epoch = 0;
+    auto& buf = RawThreadLocalDecodeRgbaScratch();
+    const std::uint64_t cur = g_tex_scratch_trim_epoch.load(std::memory_order_acquire);
+    if (cur != seen_epoch) {
+        seen_epoch = cur;
+        ShrinkTexScratchIfOversized(buf);
+    }
+    return buf;
+}
+
+inline std::vector<std::uint8_t>& ThreadLocalPboReadScratch() {
+    thread_local std::uint64_t seen_epoch = 0;
+    auto& buf = RawThreadLocalPboReadScratch();
+    const std::uint64_t cur = g_tex_scratch_trim_epoch.load(std::memory_order_acquire);
+    if (cur != seen_epoch) {
+        seen_epoch = cur;
+        ShrinkTexScratchIfOversized(buf);
+    }
+    return buf;
+}
+
+inline void MaybeTrimThreadLocalTexScratch(std::size_t max_keep_bytes = kPostHudTexScratchMaxBytes) noexcept {
+    thread_local std::uint64_t seen_epoch = 0;
+    const std::uint64_t cur = g_tex_scratch_trim_epoch.load(std::memory_order_acquire);
+    if (cur != seen_epoch) {
+        seen_epoch = cur;
+        ShrinkThreadLocalTexScratchBuffers(max_keep_bytes);
+    }
 }
 
 inline bool ReadUnpackPboBytes(const Win32GlesBridge& b, const void* offset_ptr,

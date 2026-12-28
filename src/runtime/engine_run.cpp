@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Implements RuntimeEngine::Run driving real AGDK GameActivity & MainActivity lifecycle.
-// Coordinates multi-threaded android_main, 3-state input/Alt capture, lobby pacing, and Python entry.
+// Coordinates multi-threaded android_main, 3-state input/Alt capture, lobby pacing, and multi-world trim.
+// nemc-size-exempt: Cohesive RuntimeEngine::Run AGDK GameActivity loop, input pump, and multi-world lifecycle.
 #include "nemc/runtime/engine.hpp"
 #include "nemc/common/host_thread_qos.hpp"
 #include "nemc/common/input_event.hpp"
@@ -117,7 +118,7 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
         graphics_->SetLobbySwapPacing(active_swap_cap_fps > 0, active_swap_cap_fps);
     }
     const auto finalize_telemetry = [&]() {
-        JoinHudCleanupThread();
+        CancelAndJoinHudCleanupThread();
         detail::FinalizeRunTelemetry(
             summary, graphics_.get(), cpu_.get(), thunks_.get(), asset_store_.get(), jvm_.get(),
             lobby_bridge_.get(),
@@ -236,10 +237,13 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
     bool last_pointer_capture = false;
     bool last_text_input_active = false;
     bool hud_jit_notified = false;
+    bool has_ever_entered_world = false;
+    bool adaptive_promo_suppressed = false;
     EditKeyMask consumed_edit_keys{};
     int js_call_attempts = 0;
     detail::DismissUpdateUiState dismiss_update_ui{};
     detail::WorldProgressTracker world_tracker{};
+    detail::WorldLifecycleState world_lifecycle{};
     auto engine_ready_tp = start_tp;
     auto in_game_tp = start_tp;
     auto last_js_attempt_tp = start_tp;
@@ -302,42 +306,75 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
                 if (now_in_game && !summary.is_in_game) {
                     in_game_tp = std::chrono::steady_clock::now();
                     log::Info("Run", "Entered Game (nativeIsInGame() == true)");
-                } else if (!now_in_game && summary.is_in_game) {
-                    jvm_->SetCocosIngameOverlayActive(false);
                 }
                 summary.is_in_game = now_in_game;
             }
         }
+        if (summary.engine_ready) {
+            if (const std::string cur = jvm_->LastTopScreen(); !cur.empty()) summary.top_screen = cur;
+        }
+        const auto lifecycle_action = world_lifecycle.OnTick(summary.is_in_game, summary.top_screen);
+        if (lifecycle_action == detail::WorldLifecycleAction::WorldLoadingStarted) {
+            has_ever_entered_world = true;
+            adaptive_promo_suppressed = false;
+            CancelAndJoinHudCleanupThread();
+            if (cpu_) cpu_->NotifyWorldLoadingStarted();
+            if (thunks_) thunk::RestoreBionicHeapForWorld(*thunks_);
+        } else if (lifecycle_action == detail::WorldLifecycleAction::WorldExitedToLobby) {
+            log::Info("Run", "Exited Game to Lobby (nativeIsInGame() == false); scheduling 3s lobby trim");
+            jvm_->SetCocosIngameOverlayActive(false);
+            has_ever_entered_world = true;
+            adaptive_promo_suppressed = false;
+            hud_jit_notified = false;
+            summary.reached_hud_screen = false;
+            if (summary.top_screen == "hud_screen" ||
+                detail::WorldLifecycleState::IsWorldSavingScreen(summary.top_screen)) {
+                jvm_->ClearLastTopScreenIf(summary.top_screen);
+                summary.top_screen.clear();
+            }
+            world_tracker.ResetForLobby();
+            if (cpu_) cpu_->NotifyWorldExitedToLobby();
+            // Schedule a cancellable EcoQoS Lobby Cleanup ~3s after leaving world (after Level destruction).
+            LaunchCleanupTask(
+                std::chrono::milliseconds(3000),
+                [th = thunks_.get(), gfx = graphics_.get(), store = asset_store_.get()]() noexcept {
+                    if (th) thunk::TrimBionicHeapForLobby(*th);
+                    if (gfx) gfx->NotifyHudScreenReached();
+                    if (store) store->TrimAfterHud();
+                });
+        }
+        const bool want_saving_suppress =
+            world_lifecycle.UpdateSavingSuppression(summary.is_in_game, summary.top_screen);
+        if (want_saving_suppress != adaptive_promo_suppressed) {
+            adaptive_promo_suppressed = want_saving_suppress;
+            if (cpu_) cpu_->SetAdaptivePromotionSuppressed(want_saving_suppress);
+            log::Info("Run", want_saving_suppress
+                ? ("World saving screen (" + summary.top_screen + "); suppressing adaptive JIT promotions")
+                : "Returned to hud_screen after saving screen; re-enabling adaptive JIT promotions");
+        }
         detail::UpdateWorldProgressAndCapture(
             run_opts, runtime_paths_, plan, session, *jvm_, graphics_.get(), env,
             run_wall_start, in_game_tp, world_tracker, summary);
-        if (summary.reached_hud_screen && !hud_jit_notified) {
+        if (summary.is_in_game && summary.reached_hud_screen && !hud_jit_notified) {
             hud_jit_notified = true;
+            has_ever_entered_world = true;
             if (cpu_) cpu_->NotifyHudScreenReached();
             if (graphics_ && active_swap_cap_fps != 0) {
                 graphics_->SetLobbySwapPacing(false, 0);
                 active_swap_cap_fps = 0;
             }
             last_prewarm_tp = std::chrono::steady_clock::now();
-            // Offload heavy one-shot post-HUD cleanup (shader recipes/ASTC/APK LRU/Bionic heap)
-            // to a bounded EcoQoS background thread joined before teardown/ResetState().
-            JoinHudCleanupThread();
-            auto run_post_hud_cleanup = [gfx = graphics_.get(), store = asset_store_.get(),
-                                         th = thunks_.get()]() noexcept {
-                (void)ApplyCurrentThreadQos(ThreadQosTier::BackgroundUtility);
-                try {
+            // Offload heavy post-HUD cleanup (shader recipes/ASTC/APK LRU/Bionic heap)
+            // to a bounded EcoQoS background thread cleanly joined before any new cleanup or teardown.
+            LaunchCleanupTask(
+                std::chrono::milliseconds(0),
+                [gfx = graphics_.get(), store = asset_store_.get(), th = thunks_.get()]() noexcept {
                     if (gfx) gfx->NotifyHudScreenReached();
                     if (store) store->TrimAfterHud();
                     if (th) thunk::TrimBionicHeapAfterHud(*th);
-                } catch (...) {}
-            };
-            try {
-                hud_cleanup_thread_ = std::thread(run_post_hud_cleanup);
-            } catch (...) {
-                run_post_hud_cleanup();
-            }
+                });
         }
-        if (hud_jit_notified && cpu_) {
+        if ((hud_jit_notified || has_ever_entered_world) && cpu_) {
             const auto now_tp = std::chrono::steady_clock::now();
             if (now_tp - last_prewarm_tp >= std::chrono::milliseconds(50)) {
                 cpu_->TickIdlePrewarm(500ULL);

@@ -266,8 +266,12 @@ private:
     std::array<std::uint64_t, kHistBuckets> post_hud_bucket_max_us_{};
 };
 
-// Internal factory allowing Win32DesktopGraphicsBackend to suppress redundant swap-timing work in its wrapped headless fallback.
+class GlGuestIdPool;
+
+// Internal factory allowing Win32DesktopGraphicsBackend to suppress redundant swap-timing work
+// and share a 2-phase deferred-delete-safe GlGuestIdPool with its wrapped headless fallback.
 [[nodiscard]] std::unique_ptr<IGraphicsBackend> CreateHeadlessGraphicsBackendInternal(
-    std::uint32_t width, std::uint32_t height, bool track_swap_timing);
+    std::uint32_t width, std::uint32_t height, bool track_swap_timing,
+    std::shared_ptr<GlGuestIdPool> shared_id_pool = nullptr);
 
 } // namespace nemc::thunk::graphics::detail

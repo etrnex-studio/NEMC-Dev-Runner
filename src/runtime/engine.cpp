@@ -7,6 +7,7 @@
 #include "runtime/scripts/plain_py_loader.hpp"
 #include "runtime/world_entry.hpp"
 #include "runtime/world_progress.hpp"
+#include "nemc/common/host_thread_qos.hpp"
 #include "nemc/common/log.hpp"
 #include "nemc/thunk/bionic_shim.hpp"
 #include "nemc/thunk/gl_shadow_state.hpp"
@@ -81,8 +82,46 @@ void RuntimeEngine::JoinHudCleanupThread() noexcept {
     }
 }
 
-void RuntimeEngine::ResetState() noexcept {
+void RuntimeEngine::CancelAndJoinHudCleanupThread() noexcept {
+    {
+        std::lock_guard<std::mutex> lk(cleanup_mu_);
+        cleanup_cancel_requested_ = true;
+    }
+    cleanup_cv_.notify_all();
     JoinHudCleanupThread();
+}
+
+void RuntimeEngine::LaunchCleanupTask(std::chrono::milliseconds delay, std::function<void()> task) noexcept {
+    CancelAndJoinHudCleanupThread();
+    {
+        std::lock_guard<std::mutex> lk(cleanup_mu_);
+        cleanup_cancel_requested_ = false;
+    }
+    auto shared_fn = std::make_shared<std::function<void()>>(std::move(task));
+    try {
+        hud_cleanup_thread_ = std::thread([this, delay, shared_fn]() noexcept {
+            (void)ApplyCurrentThreadQos(ThreadQosTier::BackgroundUtility);
+            if (delay.count() > 0) {
+                std::unique_lock<std::mutex> lk(cleanup_mu_);
+                if (cleanup_cv_.wait_for(lk, delay, [this]() { return cleanup_cancel_requested_; })) {
+                    return;
+                }
+            }
+            try {
+                if (shared_fn && *shared_fn) (*shared_fn)();
+            } catch (...) {}
+        });
+    } catch (...) {
+        if (delay.count() == 0) {
+            try {
+                if (shared_fn && *shared_fn) (*shared_fn)();
+            } catch (...) {}
+        }
+    }
+}
+
+void RuntimeEngine::ResetState() noexcept {
+    CancelAndJoinHudCleanupThread();
     if (lobby_bridge_) lobby_bridge_->RequestShutdown();
     if (asset_store_) {
         asset_store_->StopBackgroundPrewarm();
@@ -103,7 +142,10 @@ void RuntimeEngine::ResetState() noexcept {
         thunk::WakeAllAndroidLoopers(*thunks_);
         thunk::WakeAllBionicSync(*thunks_);
     }
-    if (cpu_) cpu_->JoinAllThreads();
+    if (cpu_) {
+        cpu_->JoinAllThreads();
+        cpu_->SetThreadExitHook(nullptr);
+    }
     if (thunks_) {
         thunk::StopAllAndroidAudio(*thunks_);
         thunks_->SetCallbackInvoker(nullptr);
@@ -352,6 +394,9 @@ Result<DryLoadSummary> RuntimeEngine::PrepareAndLoad(const EngineOptions& opts) 
     if (!cpu_init_res) return Result<DryLoadSummary>::Err(cpu_init_res.error());
 
     cpu_->SetAddressSymbolizer(linker_.get());
+    cpu_->SetThreadExitHook([th = thunks_.get()](GuestAddr tpidr_el0) noexcept {
+        if (th) jni::FakeJvm::CleanupThreadExitForTable(*th, tpidr_el0);
+    });
     thunks_->SetCallbackInvoker(cpu_.get());
     thunks_->SetThreadSpawner(cpu_.get());
     if (!effective_jit_cfg.jit_cache_dir.empty()) {
@@ -630,6 +675,143 @@ bool ExerciseJsBridgeReadinessForTest(const std::filesystem::path& temp_root, st
     if (ui2.plain_py_slot.attempts != 1 || !ui2.plain_py_slot.dispatched_after_signal) {
         return fail("immediate dispatch on ready signal failed");
     }
+    return true;
+}
+
+// Unit-test seam exercising multi-world Lobby exit/re-entry lifecycle state transitions.
+bool ExerciseWorldLobbyLifecycleForTest(const std::filesystem::path& temp_root, std::string& out_error) {
+    auto fail = [&](const char* msg) { out_error = msg; return false; };
+    mem::FastmemArena arena;
+    if (!arena.Initialize(64ULL * 1024 * 1024)) return fail("arena init failed");
+    thunk::ThunkTable thunks(arena);
+    if (!thunks.Initialize()) return fail("thunk init failed");
+    const auto paths = RuntimePaths::FromUserdataRoot(temp_root / "prof_lc", temp_root / "cache_lc");
+    paths.EnsureDirectories();
+    jni::FakeJvm jvm(arena, thunks);
+    if (!jvm.Initialize(jni::FakeJvmConfig{.paths = paths})) return fail("jvm init failed");
+    if (!thunks.Seal()) return fail("thunk seal failed");
+
+    auto scratch = arena.AllocateRegion(kPageSize16K, kPageSize16K, mem::Prot::RW);
+    if (!scratch) return fail("scratch alloc failed");
+    const GuestAddr env = jvm.jni_env_ptr();
+    const std::uint64_t act = jvm.CreateMainActivity();
+    const std::uint64_t act_cls = jvm.FindOrCreateClass("com/mojang/minecraftpe/MainActivity");
+    (void)arena.WriteBytes(scratch.value(), "setRuntimeMsg", 14);
+    (void)arena.WriteBytes(scratch.value() + 64, "(Ljava/lang/String;)V", 22);
+    auto call_jni = [&](std::size_t slot, std::uint64_t x1, std::uint64_t x2, std::uint64_t x3 = 0) {
+        GuestAddr vt = 0, fn = 0;
+        (void)arena.ReadBytes(env, &vt, 8);
+        (void)arena.ReadBytes(vt + slot * 8ULL, &fn, 8);
+        std::uint32_t insn = 0;
+        (void)arena.ReadBytes(fn, &insn, 4);
+        thunk::GuestCpuState st{};
+        st.x[0] = env; st.x[1] = x1; st.x[2] = x2; st.x[3] = x3;
+        (void)thunks.Dispatch(static_cast<ThunkId>((insn >> 5) & 0x7FFFU), st);
+        return st.x[0];
+    };
+    const std::uint64_t set_msg_mid = call_jni(33, act_cls, scratch.value(), scratch.value() + 64);
+    auto set_screen = [&](const char* screen) {
+        (void)call_jni(61, act, set_msg_mid, jvm.CreateString(std::string("{\"top_screen\":\"") + screen + "\"}"));
+    };
+
+    EngineOptions opts{};
+    jni::MainActivityBootPlan plan{};
+    jni::GameActivitySession sess{};
+    sess.activity_obj = act;
+    RunSummary sum{};
+    sum.engine_ready = true;
+    detail::WorldProgressTracker tracker{};
+    detail::WorldLifecycleState lc{};
+    bool hud_notified = false;
+    bool has_ever_entered_world = false;
+    bool saving_suppressed = false;
+    int world_load_events = 0, lobby_exit_events = 0, hud_notify_events = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    auto tick = [&](bool in_game) {
+        sum.is_in_game = in_game;
+        if (const std::string cur = jvm.LastTopScreen(); !cur.empty()) sum.top_screen = cur;
+        const auto act_lc = lc.OnTick(sum.is_in_game, sum.top_screen);
+        if (act_lc == detail::WorldLifecycleAction::WorldLoadingStarted) {
+            ++world_load_events;
+            has_ever_entered_world = true;
+            saving_suppressed = false;
+        } else if (act_lc == detail::WorldLifecycleAction::WorldExitedToLobby) {
+            ++lobby_exit_events;
+            has_ever_entered_world = true;
+            saving_suppressed = false;
+            hud_notified = false;
+            sum.reached_hud_screen = false;
+            if (sum.top_screen == "hud_screen" ||
+                detail::WorldLifecycleState::IsWorldSavingScreen(sum.top_screen)) {
+                jvm.ClearLastTopScreenIf(sum.top_screen);
+                sum.top_screen.clear();
+            }
+            tracker.ResetForLobby();
+        }
+        saving_suppressed = lc.UpdateSavingSuppression(sum.is_in_game, sum.top_screen);
+        detail::UpdateWorldProgressAndCapture(opts, paths, plan, sess, jvm, nullptr, env, t0, t0, tracker, sum);
+        if (sum.is_in_game && sum.reached_hud_screen && !hud_notified) {
+            hud_notified = true;
+            has_ever_entered_world = true;
+            ++hud_notify_events;
+        }
+    };
+
+    // Boot Lobby -> World #1 -> HUD #1
+    set_screen("start_screen");
+    tick(false);
+    if (world_load_events != 0 || lobby_exit_events != 0 || hud_notify_events != 0 || has_ever_entered_world) {
+        return fail("unexpected lobby event");
+    }
+    set_screen("world_loading_progress_screen");
+    tick(true);
+    if (world_load_events != 1 || hud_notify_events != 0 || !has_ever_entered_world || saving_suppressed) {
+        return fail("world #1 loading event mismatch");
+    }
+    set_screen("hud_screen");
+    tick(true);
+    if (!sum.reached_hud_screen || hud_notify_events != 1 || sum.time_to_in_world_ms == 0 || saving_suppressed) {
+        return fail("world #1 HUD failed");
+    }
+
+    // Save & Quit screen suppresses adaptive promotions; cancelling back to hud_screen re-enables them!
+    set_screen("world_saving_progress_screen");
+    tick(true);
+    if (!saving_suppressed) return fail("world_saving_progress_screen did not suppress adaptive promotions");
+    set_screen("hud_screen");
+    tick(true);
+    if (saving_suppressed) return fail("returning to hud_screen did not clear saving suppression");
+    set_screen("world_saving_progress_screen");
+    tick(true);
+    if (!saving_suppressed) return fail("second saving screen did not suppress adaptive promotions");
+
+    // Exit World #1 -> Lobby: clears stale saving/hud screen, resets hud_notified while keeping has_ever_entered_world!
+    tick(false);
+    if (lobby_exit_events != 1 || sum.reached_hud_screen || hud_notified || !has_ever_entered_world ||
+        saving_suppressed || !jvm.LastTopScreen().empty()) {
+        return fail("world #1 lobby exit reset failed");
+    }
+
+    // Re-enter World #2 via world_loading_progress_screen BEFORE nativeIsInGame flips true -> fires WorldLoadingStarted once!
+    set_screen("world_loading_progress_screen");
+    tick(false);
+    if (world_load_events != 2) return fail("world #2 early world_loading_progress_screen trigger failed");
+    tick(true);
+    if (world_load_events != 2 || sum.reached_hud_screen) return fail("world #2 duplicate load trigger or premature HUD");
+    set_screen("hud_screen");
+    tick(true);
+    if (!sum.reached_hud_screen || hud_notify_events != 2) return fail("world #2 HUD failed");
+
+    // Exit World #2 -> Lobby -> World #3 directly via is_in_game false->true -> HUD #3
+    set_screen("start_screen");
+    tick(false);
+    if (lobby_exit_events != 2 || sum.reached_hud_screen || hud_notified) return fail("world #2 lobby exit reset failed");
+    tick(true);
+    if (world_load_events != 3 || sum.reached_hud_screen) return fail("world #3 direct load trigger failed");
+    set_screen("hud_screen");
+    tick(true);
+    if (!sum.reached_hud_screen || hud_notify_events != 3 || lc.world_entries != 3U) return fail("world #3 HUD failed");
     return true;
 }
 

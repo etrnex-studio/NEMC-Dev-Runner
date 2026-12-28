@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Implements Android AppPlatform storage-location, device-info, and React Callback JNI mocks.
 // Uses constexpr sorted tables for O(log N) method dispatch and keeps legacy storage empty on API 33.
+// nemc-size-exempt: Android AppPlatform JNI constexpr dispatch tables and bounded React Callback mocks.
 #include "jni/jvm/fake_jvm_internal.hpp"
 #include "jni/platform/jni_textbox_clipboard.hpp"
 #include "nemc/common/log.hpp"
@@ -218,11 +219,56 @@ static_assert(IsSortedDispatchTable(kPrimPlatTable), "kPrimPlatTable must stay s
 
 } // namespace
 
+void FakeJvm::Impl::PruneJsCallbacksLocked() noexcept {
+    auto delete_if_host_owned = [this](std::uint64_t id) noexcept {
+        auto oit = objects.find(id);
+        if (oit != objects.end() && oit->second.linked_handle == id) {
+            DeleteRefLocked(id);
+        }
+    };
+    // Pass 1: Prefer evicting already-invoked callbacks so pending uninvoked callbacks are preserved.
+    if (js_callbacks.size() > kMaxJsCallbacks) {
+        for (auto it = js_callback_order.begin();
+             it != js_callback_order.end() && js_callbacks.size() > kMaxJsCallbacks;) {
+            const std::uint64_t id = *it;
+            auto cbit = js_callbacks.find(id);
+            if (cbit == js_callbacks.end()) {
+                it = js_callback_order.erase(it);
+                continue;
+            }
+            if (cbit->second.invoked) {
+                js_callbacks.erase(cbit);
+                delete_if_host_owned(id);
+                it = js_callback_order.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // Pass 2: Hard-cap fallback if > kMaxJsCallbacks fire-and-forget uninvoked callbacks accumulate.
+    while (js_callbacks.size() > kMaxJsCallbacks && !js_callback_order.empty()) {
+        const std::uint64_t old_id = js_callback_order.front();
+        js_callback_order.pop_front();
+        if (js_callbacks.erase(old_id) > 0) {
+            delete_if_host_owned(old_id);
+        }
+    }
+    if (js_callback_order.size() > kMaxJsCallbacks * 4U) {
+        std::deque<std::uint64_t> compacted;
+        for (const std::uint64_t id : js_callback_order) {
+            if (js_callbacks.contains(id)) compacted.push_back(id);
+        }
+        js_callback_order.swap(compacted);
+    }
+}
+
 std::uint64_t FakeJvm::CreateJsCallback() {
     std::lock_guard<std::mutex> lock(impl_->mu);
     const std::uint64_t id = impl_->CreateObjectLocked("com/facebook/react/bridge/Callback");
     impl_->objects[id].linked_handle = id;
     impl_->js_callbacks[id] = JsCallbackResult{};
+    impl_->js_callback_order.push_back(id);
+    impl_->PruneJsCallbacksLocked();
     return id;
 }
 
@@ -232,6 +278,22 @@ JsCallbackResult FakeJvm::ReadJsCallbackResult(std::uint64_t handle) const {
         return it->second;
     }
     return {};
+}
+
+void FakeJvm::ReleaseJsCallback(std::uint64_t handle) {
+    if (handle == 0) return;
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (impl_->js_callbacks.erase(handle) > 0) {
+        auto oit = impl_->objects.find(handle);
+        if (oit != impl_->objects.end() && oit->second.linked_handle == handle) {
+            impl_->DeleteRefLocked(handle);
+        }
+    }
+}
+
+std::size_t FakeJvm::JsCallbackCount() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->js_callbacks.size();
 }
 
 void FakeJvm::EnqueueTickAction(GuestTickAction action) {
@@ -249,6 +311,13 @@ bool FakeJvm::HasRuntimeMsgToken(std::string_view token) const {
 std::string FakeJvm::LastTopScreen() const {
     std::lock_guard<std::mutex> lock(impl_->mu);
     return impl_->last_top_screen;
+}
+
+void FakeJvm::ClearLastTopScreenIf(std::string_view expected) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (expected.empty() || impl_->last_top_screen == expected) {
+        impl_->last_top_screen.clear();
+    }
 }
 
 bool FakeJvm::IsCursorLockRequested() const noexcept {
@@ -409,32 +478,38 @@ bool FakeJvm::Impl::TryHandleAppPlatformPrimCallLocked(std::uint64_t receiver_id
                                                        JniCallStyle style,
                                                        std::size_t first_reg) {
     // React/NetEase Callback capture for nativeJsCall(env, activity, json, callback).
-    if (auto oit = objects.find(receiver_id); oit != objects.end()) {
-        if (auto cit = class_names_by_id.find(oit->second.class_id);
-            cit != class_names_by_id.end() &&
-            (cit->second == "com/facebook/react/bridge/Callback" ||
-             m.name == "Result" || m.name == "Reject")) {
-            const std::uint64_t cb_key = oit->second.linked_handle != 0 ? oit->second.linked_handle : receiver_id;
-            auto& cb_res = js_callbacks[cb_key];
-            if (m.name == "Result") {
-                const auto args = ReadJniArgsLocked(st, style, first_reg, 2);
-                cb_res.invoked = true;
-                cb_res.rejected = false;
-                cb_res.code = static_cast<std::int32_t>(static_cast<std::int64_t>(args[0]));
-                cb_res.payload = ExtractFirstStringArgLocked(args[1]);
-                log::Info("JsBridge", "Callback.Result(code=" + std::to_string(cb_res.code) +
-                                          ", payload=" + cb_res.payload + ")");
-                return true;
-            }
-            if (m.name == "Reject") {
-                const auto args = ReadJniArgsLocked(st, style, first_reg, 1);
-                cb_res.invoked = true;
-                cb_res.rejected = true;
-                cb_res.code = static_cast<std::int32_t>(static_cast<std::int64_t>(args[0]));
-                log::Warn("JsBridge", "Callback.Reject(code=" + std::to_string(cb_res.code) + ")");
-                return true;
-            }
-            if (m.name == "invoke") {
+    const bool is_cb_method = (m.name == "Result" || m.name == "Reject" || m.name == "invoke");
+    if (is_cb_method) {
+        if (auto oit = objects.find(receiver_id); oit != objects.end()) {
+            auto cit = class_names_by_id.find(oit->second.class_id);
+            const bool is_cb_class = (cit != class_names_by_id.end() &&
+                                      cit->second == "com/facebook/react/bridge/Callback");
+            if (is_cb_class || m.name == "Result" || m.name == "Reject") {
+                const std::uint64_t cb_key = oit->second.linked_handle != 0 ? oit->second.linked_handle : receiver_id;
+                const auto [cb_it, inserted] = js_callbacks.try_emplace(cb_key);
+                if (inserted) {
+                    js_callback_order.push_back(cb_key);
+                    PruneJsCallbacksLocked();
+                }
+                auto& cb_res = js_callbacks[cb_key];
+                if (m.name == "Result") {
+                    const auto args = ReadJniArgsLocked(st, style, first_reg, 2);
+                    cb_res.invoked = true;
+                    cb_res.rejected = false;
+                    cb_res.code = static_cast<std::int32_t>(static_cast<std::int64_t>(args[0]));
+                    cb_res.payload = ExtractFirstStringArgLocked(args[1]);
+                    log::Info("JsBridge", "Callback.Result(code=" + std::to_string(cb_res.code) +
+                                              ", payload=" + cb_res.payload + ")");
+                    return true;
+                }
+                if (m.name == "Reject") {
+                    const auto args = ReadJniArgsLocked(st, style, first_reg, 1);
+                    cb_res.invoked = true;
+                    cb_res.rejected = true;
+                    cb_res.code = static_cast<std::int32_t>(static_cast<std::int64_t>(args[0]));
+                    log::Warn("JsBridge", "Callback.Reject(code=" + std::to_string(cb_res.code) + ")");
+                    return true;
+                }
                 const auto args = ReadJniArgsLocked(st, style, first_reg, 1);
                 cb_res.invoked = true;
                 cb_res.payload = ExtractFirstStringArgLocked(args[0]);

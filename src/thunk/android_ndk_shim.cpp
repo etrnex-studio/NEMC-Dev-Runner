@@ -70,6 +70,10 @@ void WakeAllAndroidLoopers(const ThunkTable& thunks) noexcept {
     android::audio::StopAllAAudioStreamsForTable(thunks);
 }
 
+void CleanupAndroidLooperThreadExit(const ThunkTable& thunks, GuestAddr tpidr_el0) noexcept {
+    android::CleanupLooperThreadExitForTable(thunks, tpidr_el0);
+}
+
 void SetAndroidWindowSize(ThunkTable& thunks, std::uint32_t width, std::uint32_t height) noexcept {
     if (width == 0 || height == 0) return;
     std::shared_ptr<WindowState> win;

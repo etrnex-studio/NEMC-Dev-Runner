@@ -3,6 +3,7 @@
 #pragma once
 
 #include "nemc/thunk/graphics_backend.hpp"
+#include "thunk/graphics/headless/gl_guest_id_pool.hpp"
 #include "thunk/graphics/headless/headless_gles_caps.hpp"
 #include "thunk/graphics/headless/headless_program_state.hpp"
 
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -19,8 +21,11 @@ namespace nemc::thunk::graphics::detail {
 
 class HeadlessGlesState {
 public:
-    HeadlessGlesState(std::uint32_t width, std::uint32_t height)
-        : extensions_joined_(JoinGles3Extensions()) {
+    HeadlessGlesState(std::uint32_t width, std::uint32_t height,
+                      std::shared_ptr<GlGuestIdPool> shared_id_pool = nullptr)
+        : extensions_joined_(JoinGles3Extensions()),
+          immediate_recycle_(shared_id_pool == nullptr),
+          id_pool_(shared_id_pool ? std::move(shared_id_pool) : std::make_shared<GlGuestIdPool>()) {
         viewport_ = {0, 0, static_cast<std::int32_t>(width), static_cast<std::int32_t>(height)};
         scissor_ = viewport_;
     }
@@ -150,14 +155,27 @@ public:
     [[nodiscard]] bool HasUnpackBufferBound() const noexcept { return bound_unpack_buffer_.load(std::memory_order_relaxed) != 0; }
 
     // Delegated shader, program & UBO reflection API.
-    std::uint32_t CreateShader(std::uint32_t ty, GraphicsStats& s) { return progs_.CreateShader(next_id_++, ty, s); }
-    void DeleteShader(std::uint32_t sh) { progs_.DeleteShader(sh); }
+    std::uint32_t CreateShader(std::uint32_t ty, GraphicsStats& s) {
+        return progs_.CreateShader(id_pool_->Allocate(GlIdNamespace::ShaderProgram), ty, s);
+    }
+    void DeleteShader(std::uint32_t sh) {
+        if (!progs_.IsShader(sh)) return;
+        progs_.DeleteShader(sh);
+        if (immediate_recycle_) id_pool_->DeleteImmediate(GlIdNamespace::ShaderProgram, sh);
+    }
     bool IsShader(std::uint32_t sh) const noexcept { return progs_.IsShader(sh); }
     void ShaderSource(std::uint32_t sh, std::string_view src) { progs_.ShaderSource(sh, src); }
     void CompileShader(std::uint32_t sh, GraphicsStats& s) { progs_.CompileShader(sh, s); }
     void GetShaderiv(std::uint32_t sh, std::uint32_t pn, std::int32_t* o) const noexcept { progs_.GetShaderiv(sh, pn, o); }
-    std::uint32_t CreateProgram(GraphicsStats& s) { return progs_.CreateProgram(next_id_++, s); }
-    void DeleteProgram(std::uint32_t p) { progs_.DeleteProgram(p); if (auto* s = shadow_.load(std::memory_order_acquire)) s->InvalidateProgram(p); }
+    std::uint32_t CreateProgram(GraphicsStats& s) {
+        return progs_.CreateProgram(id_pool_->Allocate(GlIdNamespace::ShaderProgram), s);
+    }
+    void DeleteProgram(std::uint32_t p) {
+        if (!progs_.IsProgram(p)) return;
+        progs_.DeleteProgram(p);
+        if (auto* s = shadow_.load(std::memory_order_acquire)) s->InvalidateProgram(p);
+        if (immediate_recycle_) id_pool_->DeleteImmediate(GlIdNamespace::ShaderProgram, p);
+    }
     bool IsProgram(std::uint32_t p) const noexcept { return progs_.IsProgram(p); }
     void AttachShader(std::uint32_t p, std::uint32_t sh) { progs_.AttachShader(p, sh); }
     void DetachShader(std::uint32_t p, std::uint32_t sh) { progs_.DetachShader(p, sh); }
@@ -181,7 +199,12 @@ public:
     void GenObjects(GlObjectKind kind, std::int32_t n, std::uint32_t* ids, GraphicsStats& stats) {
         if (n <= 0 || !ids) return;
         auto& set = ObjectSet(kind);
-        for (std::int32_t i = 0; i < n; ++i) { const std::uint32_t id = next_id_++; set.insert(id); ids[i] = id; }
+        const auto ns = ToGlIdNamespace(kind);
+        for (std::int32_t i = 0; i < n; ++i) {
+            const std::uint32_t id = id_pool_->Allocate(ns);
+            set.insert(id);
+            ids[i] = id;
+        }
         if (kind == GlObjectKind::Buffer) stats.buffers_generated += static_cast<std::uint64_t>(n);
         else if (kind == GlObjectKind::Texture) stats.textures_generated += static_cast<std::uint64_t>(n);
         else if (kind == GlObjectKind::Framebuffer) stats.framebuffers_generated += static_cast<std::uint64_t>(n);
@@ -190,9 +213,11 @@ public:
     void DeleteObjects(GlObjectKind kind, std::int32_t n, const std::uint32_t* ids) {
         if (n <= 0 || !ids) return;
         auto& set = ObjectSet(kind);
+        const auto ns = ToGlIdNamespace(kind);
         GlShadowState* sh = shadow_.load(std::memory_order_acquire);
         for (std::int32_t i = 0; i < n; ++i) {
             set.erase(ids[i]);
+            if (immediate_recycle_) id_pool_->DeleteImmediate(ns, ids[i]);
             if (!sh) continue;
             if (kind == GlObjectKind::Buffer) sh->InvalidateBuffer(ids[i]);
             else if (kind == GlObjectKind::Texture) sh->InvalidateTexture(ids[i]);
@@ -256,7 +281,8 @@ private:
 
     std::atomic<GlShadowState*> shadow_{nullptr};
     std::string extensions_joined_;
-    std::uint32_t next_id_ = 1;
+    bool immediate_recycle_ = true;
+    std::shared_ptr<GlGuestIdPool> id_pool_;
     std::uint64_t next_sync_id_ = 1;
     std::atomic<std::uint32_t> current_program_{0}, bound_array_buffer_{0}, bound_element_buffer_{0};
     std::atomic<std::uint32_t> bound_uniform_buffer_{0}, bound_unpack_buffer_{0};

@@ -35,17 +35,24 @@ public:
     };
 
     void Reset() noexcept {
-        dense_.clear();
+        std::vector<std::vector<Slot>>{}.swap(dense_);
         overflow_.clear();
     }
 
     void InvalidateProgram(std::uint32_t guest_prog) noexcept {
         if (guest_prog == 0) return;
         if (guest_prog < dense_.size()) {
-            dense_[guest_prog].clear();
+            std::vector<Slot>{}.swap(dense_[guest_prog]);
             return;
         }
         overflow_.erase(guest_prog);
+    }
+
+    [[nodiscard]] std::size_t SlotCapacity(std::uint32_t guest_prog) const noexcept {
+        if (guest_prog == 0) return 0U;
+        if (guest_prog < dense_.size()) return dense_[guest_prog].capacity();
+        auto it = overflow_.find(guest_prog);
+        return (it != overflow_.end()) ? it->second.capacity() : 0U;
     }
 
     [[nodiscard]] bool ShouldSet(std::uint32_t guest_prog,

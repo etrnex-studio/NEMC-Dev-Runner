@@ -59,6 +59,9 @@ void RegisterAndroidAndGraphicsShims(ThunkTable& thunks, const AndroidShimConfig
 // Wakes all blocking ALooper_pollOnce waiters and signals active AAudio streams to stop.
 void WakeAllAndroidLoopers(const ThunkTable& thunks) noexcept;
 
+// Erases an exiting guest thread's ALooper registration from LooperRegistry to prevent leaks.
+void CleanupAndroidLooperThreadExit(const ThunkTable& thunks, GuestAddr tpidr_el0) noexcept;
+
 // Signals all active AAudio/WASAPI audio streams associated with this ThunkTable to stop cleanly.
 void StopAllAndroidAudio(const ThunkTable& thunks) noexcept;
 

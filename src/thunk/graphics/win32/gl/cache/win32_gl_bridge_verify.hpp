@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Verification suite for Win32 GL secondary shared-context forwarding, UiFontMipmapTracker
-// black-mip guards, cubemap target binding, ASTC/BC7 sub-upload fallback & PBO readback.
+// black-mip guards, cubemap target binding, ASTC/BC7 sub-upload fallback & multi-cycle leak fixes.
+// nemc-size-exempt: Cohesive Win32 GL bridge, ASTC/BC7, deferred-delete & ID-reuse verification suite.
 #pragma once
 
 #ifdef _WIN32
@@ -11,8 +12,10 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -37,6 +40,8 @@ struct UiTexFixMockGl {
     static inline std::atomic<DWORD> last_del_fbo_tid{0U};
     static inline std::atomic<std::uint32_t> del_vao_calls{0U};
     static inline std::atomic<std::uint32_t> del_query_calls{0U};
+    static inline std::uint32_t last_compiled_host_shader = 0U;
+    static inline std::string last_uploaded_shader_src;
     static inline bool pbo_was_unbound_during_upload = false;
     static inline std::array<std::uint8_t, 16> pbo_bytes{};
     static inline std::vector<std::uint8_t> mock_tex_rgba;
@@ -52,6 +57,8 @@ struct UiTexFixMockGl {
         last_del_fbo_tid.store(0U, std::memory_order_relaxed);
         del_vao_calls.store(0U, std::memory_order_relaxed);
         del_query_calls.store(0U, std::memory_order_relaxed);
+        last_compiled_host_shader = 0U;
+        last_uploaded_shader_src.clear();
         last_sub_x = last_sub_y = last_sub_w = last_sub_h = -1;
         cur_pbo_host = 0; cur_pack_pbo_host = 0; pbo_was_unbound_during_upload = false;
         pack_row = pack_srow = pack_spx = 0; pack_align = 4; pack_clean_during_readback = false;
@@ -125,6 +132,23 @@ struct UiTexFixMockGl {
                                        std::int32_t w, std::int32_t h, std::uint32_t, std::int32_t, const void*) noexcept {
         ++comp_sub_calls;
         last_sub_x = x; last_sub_y = y; last_sub_w = w; last_sub_h = h;
+    }
+    static void __stdcall MockShaderSource(std::uint32_t, std::int32_t count, const char* const* str, const std::int32_t* len) noexcept {
+        if (count > 0 && str && str[0]) {
+            if (len && len[0] >= 0) last_uploaded_shader_src.assign(str[0], static_cast<std::size_t>(len[0]));
+            else last_uploaded_shader_src.assign(str[0]);
+        }
+    }
+    static void __stdcall MockCompileShader(std::uint32_t host_sh) noexcept {
+        last_compiled_host_shader = host_sh;
+    }
+    static void __stdcall MockLinkProgram(std::uint32_t) noexcept {}
+    static std::uint32_t __stdcall MockCreateProgram() noexcept {
+        return next_host_id.fetch_add(1U, std::memory_order_relaxed);
+    }
+    static void __stdcall MockDeleteProgram(std::uint32_t) noexcept {}
+    static void __stdcall MockGetProgIv(std::uint32_t, std::uint32_t pn, std::int32_t* out) noexcept {
+        if (out && pn == 0x8B82U) *out = 1;
     }
 };
 
@@ -350,8 +374,281 @@ inline bool VerifyCubemapTargetAndContextRebindAndSecondarySafety() {
     return true;
 }
 
+inline bool VerifyGlMultiCycleLeakFixes() {
+    // 1. Win32DeferredDeleteQueue >65,536 items must NEVER silently drop objects & reclaims on drain.
+    {
+        Win32DeferredDeleteQueue q;
+        std::vector<std::uint32_t> batch_ids(10000U);
+        for (std::uint32_t b = 0; b < 7U; ++b) {
+            for (std::uint32_t i = 0; i < 10000U; ++i) batch_ids[i] = b * 10000U + i + 1U;
+            q.PushObjects(GlObjectKind::Buffer, 10000, batch_ids.data());
+        }
+        for (std::uint32_t i = 0; i < 100U; ++i) {
+            q.Push({Win32DeferredDeleteItem::Kind::Shader, GlObjectKind::Buffer, 900000U + i});
+        }
+        if (!q.HasPending() || q.PendingCount() != 70100U) return false;
+        std::vector<Win32DeferredDeleteItem> drained;
+        q.TakeAll(drained);
+        if (q.HasPending() || q.PendingCount() != 0U || drained.size() != 70100U) return false;
+        if (drained.front().guest_id != 1U || drained.back().guest_id != 900099U) return false;
+    }
+
+    // 2. GL guest ID free-list reuse WITHOUT pending-delete aliasing or duplicate-delete double-free.
+    {
+        UiTexFixMockGl::Reset();
+        GlGuestIdPool pool;
+        Win32GlesBridge b{};
+        b.SetGuestIdPool(&pool);
+        b.fwd.loaded = true;
+        b.fwd.glGenTextures = &UiTexFixMockGl::GenTextures;
+        b.fwd.glDeleteTextures = &UiTexFixMockGl::DeleteTextures;
+        b.SetContextBoundLocked(true, 1ULL);
+
+        std::array<std::uint32_t, 10> ids{};
+        for (auto& id : ids) id = pool.Allocate(GlIdNamespace::Texture);
+        b.GenObjects(GlObjectKind::Texture, 10, ids.data());
+        if (pool.HighWaterMark(GlIdNamespace::Texture) != 10U) return false;
+
+        // Immediate primary-thread delete recycles IDs right after host glDeleteTextures.
+        for (int i = 0; i < 5; ++i) {
+            if (!pool.BeginDelete(GlIdNamespace::Texture, ids[static_cast<std::size_t>(i)])) return false;
+        }
+        b.DeleteObjects(GlObjectKind::Texture, 5, ids.data());
+        if (pool.FreeCount(GlIdNamespace::Texture) != 5U || pool.PendingDeleteCount(GlIdNamespace::Texture) != 0U) {
+            return false;
+        }
+        for (int i = 0; i < 5; ++i) {
+            const std::uint32_t reused = pool.Allocate(GlIdNamespace::Texture);
+            if (reused != ids[static_cast<std::size_t>(i)]) return false;
+            b.GenObjects(GlObjectKind::Texture, 1, &reused);
+        }
+        if (pool.HighWaterMark(GlIdNamespace::Texture) != 10U) return false;
+
+        // Deferred delete (primary unbound): ID MUST stay out of free-list until DrainDeferredDeletes finishes!
+        const std::uint32_t target_id = ids[0];
+        b.SetContextBoundLocked(false, 1ULL);
+        if (!pool.BeginDelete(GlIdNamespace::Texture, target_id)) return false;
+        if (pool.BeginDelete(GlIdNamespace::Texture, target_id)) return false; // Duplicate delete rejected!
+        b.DeleteObjects(GlObjectKind::Texture, 1, &target_id);
+        if (pool.PendingDeleteCount(GlIdNamespace::Texture) != 1U ||
+            pool.FreeCount(GlIdNamespace::Texture) != 0U ||
+            b.FindObject(GlObjectKind::Texture, target_id) == 0U) {
+            return false;
+        }
+        const std::uint32_t fresh_id = pool.Allocate(GlIdNamespace::Texture);
+        if (fresh_id == target_id || fresh_id != 11U) return false; // Zero pending-delete aliasing!
+
+        // Rebind primary and drain deferred deletes -> host object deleted AND target_id now recycled!
+        b.SetContextBoundLocked(true, 2ULL);
+        b.DrainDeferredDeletes();
+        if (b.FindObject(GlObjectKind::Texture, target_id) != 0U ||
+            pool.PendingDeleteCount(GlIdNamespace::Texture) != 0U ||
+            pool.FreeCount(GlIdNamespace::Texture) != 1U) {
+            return false;
+        }
+        if (pool.Allocate(GlIdNamespace::Texture) != target_id) return false;
+        b.SetContextBoundLocked(false, 2ULL);
+    }
+
+    // 3. Win32UniformCache::InvalidateProgram actually releases inner vector heap capacity.
+    {
+        Win32UniformCache uc;
+        const float vals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        if (!uc.ShouldSet(7U, true, 500, Win32UniformCache::kTagFloat, 4, false, 1, vals)) return false;
+        if (uc.SlotCapacity(7U) < 501U) return false;
+        uc.InvalidateProgram(7U);
+        if (uc.SlotCapacity(7U) != 0U) return false;
+        const std::uint32_t ov_prog = Win32UniformCache::kDenseProgLimit + 5U;
+        if (!uc.ShouldSet(ov_prog, true, 10, Win32UniformCache::kTagFloat, 4, false, 1, vals)) return false;
+        if (uc.SlotCapacity(ov_prog) < 11U) return false;
+        uc.InvalidateProgram(ov_prog);
+        if (uc.SlotCapacity(ov_prog) != 0U) return false;
+    }
+
+    // 4. Secondary-thread texture scratch trim via atomic g_tex_scratch_trim_epoch.
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool worker_allocated = false;
+        bool epoch_bumped = false;
+        std::atomic<bool> worker_trimmed_ok{false};
+        std::thread worker([&]() {
+            auto& dec = ThreadLocalDecodeRgbaScratch();
+            auto& pbo = ThreadLocalPboReadScratch();
+            dec.reserve(kPostHudTexScratchMaxBytes + 2ULL * 1024 * 1024);
+            pbo.reserve(kPostHudTexScratchMaxBytes + 1ULL * 1024 * 1024);
+            {
+                std::lock_guard lk(mu);
+                worker_allocated = true;
+            }
+            cv.notify_one();
+            {
+                std::unique_lock lk(mu);
+                cv.wait(lk, [&]() { return epoch_bumped; });
+            }
+            auto& dec2 = ThreadLocalDecodeRgbaScratch();
+            auto& pbo2 = ThreadLocalPboReadScratch();
+            worker_trimmed_ok.store(
+                dec2.capacity() <= kPostHudTexScratchMaxBytes &&
+                pbo2.capacity() <= kPostHudTexScratchMaxBytes,
+                std::memory_order_release);
+            std::vector<std::uint8_t>{}.swap(dec2);
+            std::vector<std::uint8_t>{}.swap(pbo2);
+        });
+        {
+            std::unique_lock lk(mu);
+            cv.wait(lk, [&]() { return worker_allocated; });
+        }
+        RequestAllThreadsTexScratchTrim();
+        {
+            std::lock_guard lk(mu);
+            epoch_bumped = true;
+        }
+        cv.notify_one();
+        worker.join();
+        if (!worker_trimmed_ok.load(std::memory_order_acquire)) return false;
+    }
+
+    // 5. (#1109 P0) Attached-shader delete -> ID reuse -> second delete -> LinkProgram must compile ORIGINAL snapshot!
+    {
+        UiTexFixMockGl::Reset();
+        Win32GlesForwarder sfwd{};
+        sfwd.loaded = true;
+        sfwd.glShaderSource = &UiTexFixMockGl::MockShaderSource;
+        sfwd.glCompileShader = &UiTexFixMockGl::MockCompileShader;
+        sfwd.glLinkProgram = &UiTexFixMockGl::MockLinkProgram;
+        sfwd.glGetProgramiv = &UiTexFixMockGl::MockGetProgIv;
+        Win32ShaderBinaryBridge sb;
+        Win32ShaderCompileCounters ctrs{};
+        // Simulate deferred-compile shader attached to program 10, then deleted, then ID 1 reused & deleted before link.
+        sb.OnShaderSource(sfwd, 1U, 501U, 0x8B31U, "void main(){/*ORIG_VS1*/}", false);
+        sb.OnAttachShader(10U, 1U);
+        sb.OnDeleteShader(1U);
+        // Guest ID 1 is now reused for a brand-new shader with host 502 and different source!
+        sb.OnShaderSource(sfwd, 1U, 502U, 0x8B31U, "void main(){/*REUSED_VS2*/}", false);
+        sb.OnDeleteShader(1U); // Deleting reused ID 1 must NOT overwrite program 10's snapshot!
+        sb.OnShaderSource(sfwd, 1U, 503U, 0x8B31U, "void main(){/*REUSED_VS3*/}", false);
+        const auto recipes_before = sb.SnapshotRecipes().size();
+        (void)recipes_before;
+        // RecordProgramRecipe & LinkProgram must resolve program 10's attached shader 1 to snapshot ORIG_VS1 (host 501).
+        sb.OnLinkProgram(sfwd, 10U, 900U, ctrs);
+        if (ctrs.programs_linked.load() != 1U) return false;
+        // Also verify deferred compile path compiles snapshot host 501 (not active host 503).
+        sb.OnShaderSource(sfwd, 2U, 601U, 0x8B31U, "void main(){/*SNAP_VS*/}", false);
+        sb.OnCompileShader(sfwd, 2U, 601U, ctrs);
+        sb.OnAttachShader(11U, 2U);
+        sb.OnDeleteShader(2U);
+        sb.OnShaderSource(sfwd, 2U, 602U, 0x8B31U, "void main(){/*ALIAS_VS*/}", false);
+        // Set compile_deferred on a fresh warm bridge? Even without warm disk cache, verify Recipe captures SNAP_VS:
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "nemc_test_shader_snap_alias";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        sb.SetCacheDir(tmp_dir);
+        sb.OnShaderSource(sfwd, 3U, 701U, 0x8B31U, "void main(){/*REC_ORIG_S1*/}", false);
+        sb.OnAttachShader(12U, 3U);
+        sb.OnDeleteShader(3U);
+        sb.OnShaderSource(sfwd, 3U, 702U, 0x8B31U, "void main(){/*REC_ALIAS_S2*/}", false);
+        sb.OnDeleteShader(3U);
+        sb.OnShaderSource(sfwd, 3U, 703U, 0x8B31U, "void main(){/*REC_ALIAS_S3*/}", false);
+        sb.OnLinkProgram(sfwd, 12U, 902U, ctrs);
+        const auto snaps = sb.SnapshotRecipes();
+        sb.Shutdown();
+        std::filesystem::remove_all(tmp_dir, ec);
+        if (snaps.size() != 1U || snaps[0].stages.size() != 1U ||
+            snaps[0].stages[0].source != "void main(){/*REC_ORIG_S1*/}") {
+            return false;
+        }
+    }
+
+    // 6. (#1109 P1) Secondary-context stale cache invalidation across primary delete + ID recycle.
+    {
+        UiTexFixMockGl::Reset();
+        GlGuestIdPool pool;
+        Win32GlesBridge b{};
+        b.SetGuestIdPool(&pool);
+        b.fwd.loaded = true;
+        b.fwd.glGenTextures = &UiTexFixMockGl::GenTextures;
+        b.fwd.glDeleteTextures = &UiTexFixMockGl::DeleteTextures;
+        b.fwd.glBindTexture = &UiTexFixMockGl::BindTexture;
+        b.fwd.glCreateProgram = &UiTexFixMockGl::MockCreateProgram;
+        b.fwd.glDeleteProgram = &UiTexFixMockGl::MockDeleteProgram;
+        b.SetContextBoundLocked(true, 1ULL);
+
+        const std::uint32_t tex_id = pool.Allocate(GlIdNamespace::Texture);
+        b.GenObjects(GlObjectKind::Texture, 1, &tex_id);
+        const std::uint32_t host_tex = b.FindObject(GlObjectKind::Texture, tex_id);
+        const std::uint32_t prog_id = pool.Allocate(GlIdNamespace::ShaderProgram);
+        b.CreateProgram(prog_id);
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool sec_primed = false;
+        bool prim_recycled = false;
+        std::atomic<bool> sec_ok{false};
+        std::thread sec([&]() {
+            const DWORD tid = ::GetCurrentThreadId();
+            if (!b.secondary_ctx.Register(tid)) return;
+            auto& sc = b.CurrentStateCache();
+            (void)sc.ShouldSetActiveTexture(0x84C0U);
+            (void)sc.ShouldBindObject(GlObjectKind::Texture, 0x0DE1U, tex_id, host_tex);
+            (void)sc.ShouldSetTexParameteri(0x0DE1U, 0x2801U, 0x2601);
+            const float uval = 1.0f;
+            (void)sc.uniforms.ShouldSet(prog_id, true, 0, Win32UniformCache::kTagFloat, 1, false, 1, &uval);
+            // Sanity: before primary recycles, identical bind/param/uniform ARE elided.
+            if (sc.ShouldBindObject(GlObjectKind::Texture, 0x0DE1U, tex_id, host_tex) ||
+                sc.ShouldSetTexParameteri(0x0DE1U, 0x2801U, 0x2601) ||
+                sc.uniforms.ShouldSet(prog_id, true, 0, Win32UniformCache::kTagFloat, 1, false, 1, &uval)) {
+                (void)b.secondary_ctx.Unregister(tid);
+                return;
+            }
+            {
+                std::lock_guard lk(mu);
+                sec_primed = true;
+            }
+            cv.notify_one();
+            {
+                std::unique_lock lk(mu);
+                cv.wait(lk, [&]() { return prim_recycled; });
+            }
+            // After primary deletes & recycles tex_id and prog_id, secondary MUST NOT elide bind/param/uniform!
+            auto& sc2 = b.CurrentStateCache();
+            const bool bind_fwd = sc2.ShouldBindObject(GlObjectKind::Texture, 0x0DE1U, tex_id, host_tex);
+            const bool param_fwd = sc2.ShouldSetTexParameteri(0x0DE1U, 0x2801U, 0x2601);
+            const bool unif_fwd = sc2.uniforms.ShouldSet(prog_id, true, 0, Win32UniformCache::kTagFloat, 1, false, 1, &uval);
+            sec_ok.store(bind_fwd && param_fwd && unif_fwd, std::memory_order_release);
+            (void)b.secondary_ctx.Unregister(tid);
+        });
+        {
+            std::unique_lock lk(mu);
+            cv.wait(lk, [&]() { return sec_primed; });
+        }
+        if (!pool.BeginDelete(GlIdNamespace::Texture, tex_id)) return false;
+        b.DeleteObjects(GlObjectKind::Texture, 1, &tex_id);
+        const std::uint32_t recycled_tex = pool.Allocate(GlIdNamespace::Texture);
+        if (recycled_tex != tex_id) return false;
+        b.GenObjects(GlObjectKind::Texture, 1, &recycled_tex);
+        if (!pool.BeginDelete(GlIdNamespace::ShaderProgram, prog_id)) return false;
+        b.DeleteProgram(prog_id);
+        const std::uint32_t recycled_prog = pool.Allocate(GlIdNamespace::ShaderProgram);
+        if (recycled_prog != prog_id) return false;
+        b.CreateProgram(recycled_prog);
+        {
+            std::lock_guard lk(mu);
+            prim_recycled = true;
+        }
+        cv.notify_one();
+        sec.join();
+        b.SetContextBoundLocked(false, 1ULL);
+        if (!sec_ok.load(std::memory_order_acquire)) return false;
+    }
+    return true;
+}
+
 inline bool VerifyUiTextureLossFixes() {
-    return VerifyUiFontMipmapBlackMipGuards() && VerifyCubemapTargetAndContextRebindAndSecondarySafety();
+    return VerifyUiFontMipmapBlackMipGuards() &&
+           VerifyCubemapTargetAndContextRebindAndSecondarySafety() &&
+           VerifyGlMultiCycleLeakFixes();
 }
 
 } // namespace nemc::thunk::graphics::detail

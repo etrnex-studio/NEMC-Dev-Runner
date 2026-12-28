@@ -33,6 +33,8 @@ struct LooperInstance {
     std::condition_variable cv;
     bool woken = false;
     bool shutdown = false;
+    bool thread_attached = true;
+    std::uint32_t external_refs = 0;
     std::unordered_map<int, LooperFdEntry> fds;
 };
 
@@ -71,6 +73,66 @@ struct LooperRegistry {
         std::lock_guard lk(mu);
         if (auto it = by_handle.find(handle); it != by_handle.end()) return it->second;
         return nullptr;
+    }
+
+    void AcquireHandle(GuestAddr handle) {
+        if (handle == 0) return;
+        std::lock_guard lk(mu);
+        if (auto it = by_handle.find(handle); it != by_handle.end()) {
+            ++it->second->external_refs;
+        }
+    }
+
+    void ReleaseHandle(GuestAddr handle) {
+        if (handle == 0) return;
+        std::shared_ptr<LooperInstance> destroyed;
+        {
+            std::lock_guard lk(mu);
+            auto it = by_handle.find(handle);
+            if (it == by_handle.end()) return;
+            if (it->second->external_refs > 0U) --it->second->external_refs;
+            // Only destroy the handle entry once the owning thread has also exited.
+            if (it->second->external_refs == 0U && !it->second->thread_attached) {
+                destroyed = std::move(it->second);
+                by_handle.erase(it);
+            }
+        }
+        if (destroyed) {
+            {
+                std::lock_guard ilk(destroyed->mu);
+                destroyed->shutdown = true;
+                destroyed->woken = true;
+                destroyed->fds.clear();
+            }
+            destroyed->cv.notify_all();
+        }
+    }
+
+    void CleanupThreadExit(GuestAddr tpidr_el0) {
+        const std::uint64_t key = (tpidr_el0 != 0)
+            ? tpidr_el0
+            : static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        std::shared_ptr<LooperInstance> inst;
+        {
+            std::lock_guard lk(mu);
+            auto it = by_tid.find(key);
+            if (it == by_tid.end()) return;
+            inst = std::move(it->second);
+            by_tid.erase(it);
+            inst->thread_attached = false;
+            if (inst->external_refs == 0U) {
+                by_handle.erase(inst->handle);
+            }
+        }
+        if (inst) {
+            {
+                std::lock_guard ilk(inst->mu);
+                inst->shutdown = true;
+                inst->woken = true;
+                inst->fds.clear();
+            }
+            inst->cv.notify_all();
+        }
     }
 
     void NotifyAll(bool mark_shutdown = false) {
@@ -121,6 +183,14 @@ inline void WakeAllLoopersForTable(const ThunkTable& thunks) noexcept {
     }
 }
 
+inline void CleanupLooperThreadExitForTable(const ThunkTable& thunks, GuestAddr tpidr_el0) noexcept {
+    try {
+        if (auto reg = LooperRegistrySlot(thunks, false)) {
+            reg->CleanupThreadExit(tpidr_el0);
+        }
+    } catch (...) {}
+}
+
 inline void RegisterLooperShims(ThunkTable& thunks) {
     auto reg = LooperRegistrySlot(thunks, true);
     reg->fd_hub = bionic::detail::GetOrCreateFdHub(thunks);
@@ -136,8 +206,14 @@ inline void RegisterLooperShims(ThunkTable& thunks) {
         // Android's main UI thread already has a Looper prepared before GameActivity runs.
         st.x[0] = reg->GetOrCreateForThread(st)->handle;
     }, false);
-    (void)thunks.Register("ALooper_acquire", "libandroid.so", [](GuestCpuState& st) { st.x[0] = 0; }, false);
-    (void)thunks.Register("ALooper_release", "libandroid.so", [](GuestCpuState& st) { st.x[0] = 0; }, false);
+    (void)thunks.Register("ALooper_acquire", "libandroid.so", [reg](GuestCpuState& st) {
+        reg->AcquireHandle(st.x[0]);
+        st.x[0] = 0;
+    }, false);
+    (void)thunks.Register("ALooper_release", "libandroid.so", [reg](GuestCpuState& st) {
+        reg->ReleaseHandle(st.x[0]);
+        st.x[0] = 0;
+    }, false);
     (void)thunks.Register("ALooper_wake", "libandroid.so", [reg](GuestCpuState& st) {
         if (auto inst = reg->FindByHandle(st.x[0])) {
             { std::lock_guard lk(inst->mu); inst->woken = true; }

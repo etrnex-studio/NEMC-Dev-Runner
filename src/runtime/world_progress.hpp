@@ -119,11 +119,60 @@ struct DismissUpdateUiState {
     std::chrono::steady_clock::time_point first_js_attempt_tp{};
 };
 
+enum class WorldLifecycleAction : std::uint8_t { None = 0, WorldLoadingStarted, WorldExitedToLobby };
+
+struct WorldLifecycleState {
+    bool was_in_game = false;
+    bool has_completed_prior_world = false;
+    bool loading_started_for_world = false;
+    bool saving_suppression_active = false;
+    std::uint32_t world_entries = 0;
+
+    [[nodiscard]] static bool IsWorldLoadingScreen(std::string_view s) noexcept { return s == "world_loading_progress_screen"; }
+    [[nodiscard]] static bool IsWorldSavingScreen(std::string_view s) noexcept {
+        return s.find("world_saving_progress_screen") != std::string_view::npos ||
+               s.find("saving") != std::string_view::npos;
+    }
+    [[nodiscard]] bool UpdateSavingSuppression(bool in_game, std::string_view screen) noexcept {
+        if (!in_game) return (saving_suppression_active = false);
+        if (IsWorldSavingScreen(screen)) saving_suppression_active = true;
+        else if (saving_suppression_active && screen == "hud_screen") saving_suppression_active = false;
+        return saving_suppression_active;
+    }
+
+    [[nodiscard]] WorldLifecycleAction OnTick(bool is_in_game, std::string_view top_screen) noexcept {
+        if (was_in_game && !is_in_game) {
+            was_in_game = false; has_completed_prior_world = true;
+            loading_started_for_world = false; saving_suppression_active = false;
+            return WorldLifecycleAction::WorldExitedToLobby;
+        }
+        if (!was_in_game && is_in_game) {
+            was_in_game = true; ++world_entries;
+            if (!loading_started_for_world) {
+                loading_started_for_world = true; saving_suppression_active = false;
+                return WorldLifecycleAction::WorldLoadingStarted;
+            }
+            return WorldLifecycleAction::None;
+        }
+        if (!is_in_game && has_completed_prior_world && !loading_started_for_world &&
+            IsWorldLoadingScreen(top_screen)) {
+            loading_started_for_world = true; saving_suppression_active = false;
+            return WorldLifecycleAction::WorldLoadingStarted;
+        }
+        return WorldLifecycleAction::None;
+    }
+};
+
 struct WorldProgressTracker {
     bool post_ingame_reveal_sent = false;
     bool hud_reveal_sent = false;
     bool ingame_hooks_refreshed = false;
     std::chrono::steady_clock::time_point hud_reached_tp{};
+
+    void ResetForLobby() noexcept {
+        post_ingame_reveal_sent = false; hud_reveal_sent = false;
+        ingame_hooks_refreshed = false; hud_reached_tp = {};
+    }
 };
 
 inline bool EnqueuePostInGameReveal(const RuntimePaths& runtime_paths, const jni::MainActivityBootPlan& plan,
@@ -147,7 +196,12 @@ inline void MaybeDispatchDirectScriptSlot(
     std::chrono::steady_clock::time_point now) {
     if (slot.done) return;
     const auto cb = (slot.cb_handle != 0) ? jvm.ReadJsCallbackResult(slot.cb_handle) : jni::JsCallbackResult{};
-    if (cb.invoked && !cb.rejected) { slot.done = true; return; }
+    if (cb.invoked && !cb.rejected) {
+        jvm.ReleaseJsCallback(slot.cb_handle);
+        slot.cb_handle = 0;
+        slot.done = true;
+        return;
+    }
     const bool within_window = (slot.attempts == 0) ||
                                (slot.attempts < 500 && (now - slot.first_attempt_tp) < kJsBridgeMaxRetryWindow);
     const bool signal_wakeup = ready_signal && !slot.dispatched_after_signal;
@@ -158,6 +212,7 @@ inline void MaybeDispatchDirectScriptSlot(
     if (!retry) return;
     if (slot.staged_script.empty()) slot.staged_script = stage_fn();
     if (slot.staged_script.empty()) return;
+    if (slot.cb_handle != 0) jvm.ReleaseJsCallback(slot.cb_handle);
     slot.cb_handle = jvm.CreateJsCallback();
     jvm.EnqueueTickAction(jni::GuestTickAction{
         .label = label, .fn_ptr = plan.native_js_call, .x0 = env, .x1 = session.activity_obj,
@@ -263,6 +318,7 @@ inline void MaybeDispatchJsAndLaunchCommandsAt(
                 }
             }
             if (!payload.empty()) {
+                if (js_cb_handle != 0) jvm.ReleaseJsCallback(js_cb_handle);
                 js_cb_handle = jvm.CreateJsCallback();
                 jvm.EnqueueTickAction(jni::GuestTickAction{
                     .label = "MainActivity.nativeJsCall", .fn_ptr = plan.native_js_call,
@@ -351,9 +407,14 @@ inline void UpdateWorldProgressAndCapture(
         if (!summary.reached_hud_screen && summary.top_screen == "hud_screen") {
             summary.reached_hud_screen = true;
             tracker.hud_reached_tp = now;
-            summary.time_to_in_world_ms = static_cast<std::uint64_t>(std::max<std::int64_t>(
-                1, std::chrono::duration_cast<std::chrono::milliseconds>(tracker.hud_reached_tp - run_wall_start).count()));
-            log::Info("Run", "Reached 3D World HUD (hud_screen) in " + std::to_string(summary.time_to_in_world_ms) + " ms");
+            if (summary.time_to_in_world_ms == 0) {
+                summary.time_to_in_world_ms = static_cast<std::uint64_t>(std::max<std::int64_t>(
+                    1, std::chrono::duration_cast<std::chrono::milliseconds>(tracker.hud_reached_tp - run_wall_start).count()));
+            }
+            const auto world_load_ms = static_cast<std::uint64_t>(std::max<std::int64_t>(
+                1, std::chrono::duration_cast<std::chrono::milliseconds>(tracker.hud_reached_tp - in_game_tp).count()));
+            log::Info("Run", "Reached 3D World HUD (hud_screen) (initial=" + std::to_string(summary.time_to_in_world_ms) +
+                                 " ms, world_load=" + std::to_string(world_load_ms) + " ms)");
         }
         if (!summary.reached_hud_screen && !tracker.post_ingame_reveal_sent && allow_reveal &&
             plan.native_js_call != 0 && now - in_game_tp >= std::chrono::milliseconds(4000)) {

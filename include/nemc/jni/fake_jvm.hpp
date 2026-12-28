@@ -125,9 +125,11 @@ public:
     [[nodiscard]] std::uint64_t CreateConfiguration();
     [[nodiscard]] std::uint64_t CreateJsCallback();
     [[nodiscard]] JsCallbackResult ReadJsCallbackResult(std::uint64_t handle) const;
+    void ReleaseJsCallback(std::uint64_t handle);
     void EnqueueTickAction(GuestTickAction action);
     [[nodiscard]] bool HasRuntimeMsgToken(std::string_view token) const;
     [[nodiscard]] std::string LastTopScreen() const;
+    void ClearLastTopScreenIf(std::string_view expected);
     void SetCocosNativeCallbacks(const CocosNativeCallbacks& cbs);
     void SetCocosExtraCallbacks(GuestAddr cclive_on_notify,
                                 GuestAddr webview_did_finish = 0,
@@ -178,6 +180,11 @@ public:
     [[nodiscard]] std::vector<RegisteredNativeMethod> registered_natives() const;
     [[nodiscard]] JniCallStats stats() const noexcept;
     [[nodiscard]] std::size_t LiveObjectCount() const noexcept;
+    [[nodiscard]] std::size_t ThreadStateCount() const noexcept;
+    [[nodiscard]] std::size_t JsCallbackCount() const noexcept;
+
+    // Releases per-thread JNI state and transient local refs when a guest worker thread exits.
+    static void CleanupThreadExitForTable(const thunk::ThunkTable& thunks, GuestAddr tpidr_el0) noexcept;
 
 private:
     struct Impl;

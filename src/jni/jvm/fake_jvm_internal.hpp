@@ -201,6 +201,13 @@ struct FakeJvm::Impl {
     void RetainGuestBufferLocked(GuestAddr addr, std::size_t bytes);
     void ReleaseGuestBufferLocked(GuestAddr addr);
     void TrackLocalRefLocked(std::uint64_t handle_id);
+    void CleanupThreadExitLocked(GuestAddr tpidr_el0) noexcept;
+    void PruneJsCallbacksLocked() noexcept;
+    static std::mutex& RegistryMutex() noexcept;
+    static std::unordered_map<const thunk::ThunkTable*, Impl*>& RegistryMap();
+    static void RegisterInstanceForTable(const thunk::ThunkTable& table, Impl* inst);
+    static void UnregisterInstanceForTable(const thunk::ThunkTable& table, Impl* inst) noexcept;
+    static void CleanupThreadExitForTable(const thunk::ThunkTable& table, GuestAddr tpidr_el0) noexcept;
     [[nodiscard]] std::uint64_t FindOrCreateClassLocked(const std::string& descriptor);
     [[nodiscard]] std::uint64_t CreateObjectLocked(const std::string& class_descriptor,
                                                    std::string text_payload = {},
@@ -379,10 +386,13 @@ struct FakeJvm::Impl {
     std::array<std::vector<GuestAddr>, kGuestBufSizeClasses> free_small_bufs;
     std::vector<std::pair<GuestAddr, std::uint64_t>> decommitted_large_bufs;
     std::unordered_map<std::thread::id, JniThreadLocalState> thread_states;
+    std::unordered_map<GuestAddr, std::thread::id> tpidr_to_host_tid;
     std::unordered_map<std::string, std::uint64_t> static_fields;
     std::unordered_map<JniMemberKey, std::uint64_t, JniMemberKeyHash> members_by_key;
     std::unordered_map<std::uint64_t, JniMemberRecord> members_by_id;
+    static constexpr std::size_t kMaxJsCallbacks = 64U;
     std::unordered_map<std::uint64_t, JsCallbackResult> js_callbacks;
+    std::deque<std::uint64_t> js_callback_order;
     std::vector<GuestTickAction> pending_tick_actions;
     std::vector<GuestTickAction> pending_cocos_callbacks;
     std::string last_runtime_msg, runtime_msg_history, last_top_screen;

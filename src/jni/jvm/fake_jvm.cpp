@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Implements FakeJvm lifecycle, JavaVM InvokeInterface, and thread-safe Guest JNI object helpers.
 // Delegates JNINativeInterface (233 slots) registration to jni_env_*.cpp translation units.
+// nemc-size-exempt: Cohesive FakeJvm lifecycle, InvokeInterface, Guest buffer pool & thread-exit cleanup.
 #include "jni/jvm/fake_jvm_internal.hpp"
 #include "nemc/common/log.hpp"
 
@@ -10,9 +11,55 @@
 
 namespace nemc::jni {
 
+std::mutex& FakeJvm::Impl::RegistryMutex() noexcept {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const thunk::ThunkTable*, FakeJvm::Impl*>& FakeJvm::Impl::RegistryMap() {
+    static std::unordered_map<const thunk::ThunkTable*, Impl*> map;
+    return map;
+}
+
+void FakeJvm::Impl::RegisterInstanceForTable(const thunk::ThunkTable& table, Impl* inst) {
+    std::lock_guard<std::mutex> lock(RegistryMutex());
+    RegistryMap()[&table] = inst;
+}
+
+void FakeJvm::Impl::UnregisterInstanceForTable(const thunk::ThunkTable& table, Impl* inst) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(RegistryMutex());
+        auto& map = RegistryMap();
+        if (auto it = map.find(&table); it != map.end() && it->second == inst) {
+            map.erase(it);
+        }
+    } catch (...) {}
+}
+
+void FakeJvm::Impl::CleanupThreadExitForTable(const thunk::ThunkTable& table, GuestAddr tpidr_el0) noexcept {
+    try {
+        std::lock_guard<std::mutex> reg_lock(RegistryMutex());
+        auto& map = RegistryMap();
+        auto it = map.find(&table);
+        if (it == map.end() || !it->second) return;
+        Impl* inst = it->second;
+        std::lock_guard<std::mutex> lock(inst->mu);
+        inst->CleanupThreadExitLocked(tpidr_el0);
+    } catch (...) {}
+}
+
 FakeJvm::FakeJvm(mem::FastmemArena& arena, thunk::ThunkTable& thunks)
-    : impl_(std::make_unique<Impl>(arena, thunks)) {}
-FakeJvm::~FakeJvm() = default;
+    : impl_(std::make_unique<Impl>(arena, thunks)) {
+    Impl::RegisterInstanceForTable(thunks, impl_.get());
+}
+
+FakeJvm::~FakeJvm() {
+    if (impl_) Impl::UnregisterInstanceForTable(impl_->thunks, impl_.get());
+}
+
+void FakeJvm::CleanupThreadExitForTable(const thunk::ThunkTable& thunks, GuestAddr tpidr_el0) noexcept {
+    Impl::CleanupThreadExitForTable(thunks, tpidr_el0);
+}
 GuestAddr FakeJvm::java_vm_ptr() const noexcept { return impl_->java_vm_ptr; }
 GuestAddr FakeJvm::jni_env_ptr() const noexcept { return impl_->jni_env_ptr; }
 std::string FakeJvm::Impl::ReadGuestCString(GuestAddr va, std::size_t max_len) const {
@@ -123,6 +170,51 @@ void FakeJvm::Impl::TrackLocalRefLocked(std::uint64_t handle_id) {
         if (it != objects.end() && it->second.ref_kind == JniRefKind::Local && it->second.ref_count <= 1U) {
             DeleteRefLocked(old_id);
         }
+    }
+}
+
+void FakeJvm::Impl::CleanupThreadExitLocked(GuestAddr tpidr_el0) noexcept {
+    const std::thread::id self_tid = std::this_thread::get_id();
+    std::thread::id target_tid = self_tid;
+    if (tpidr_el0 != 0) {
+        if (auto tit = tpidr_to_host_tid.find(tpidr_el0); tit != tpidr_to_host_tid.end()) {
+            target_tid = tit->second;
+            tpidr_to_host_tid.erase(tit);
+        }
+    }
+    for (auto it = tpidr_to_host_tid.begin(); it != tpidr_to_host_tid.end();) {
+        if (it->second == target_tid) it = tpidr_to_host_tid.erase(it);
+        else ++it;
+    }
+    if (target_tid == self_tid) {
+        auto& tls = ThreadFastTls();
+        if (tls.jvm_id == instance_id) {
+            tls.fast_frame_depth = 0;
+            tls.jvm_id = 0;
+        }
+    }
+    auto ts_it = thread_states.find(target_tid);
+    if (ts_it == thread_states.end()) return;
+    JniThreadLocalState ts = std::move(ts_it->second);
+    thread_states.erase(ts_it);
+
+    if (ts.pending_exception != 0) {
+        std::uint64_t cur = active_exceptions_count.load(std::memory_order_relaxed);
+        while (cur > 0 && !active_exceptions_count.compare_exchange_weak(
+                              cur, cur - 1, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+    auto release_local = [this](std::uint64_t h) noexcept {
+        if (h == 0) return;
+        auto oit = objects.find(h);
+        if (oit != objects.end() && oit->second.ref_kind == JniRefKind::Local) {
+            DeleteRefLocked(h);
+        }
+    };
+    for (const auto& frame : ts.local_frames) {
+        for (const std::uint64_t h : frame) release_local(h);
+    }
+    for (const std::uint64_t h : ts.transient_local_refs) {
+        release_local(h);
     }
 }
 
@@ -330,12 +422,29 @@ Result<void> FakeJvm::Initialize(const FakeJvmConfig& cfg) {
         st.x[0] = impl_->arena.WriteBytes(st.x[1], &impl_->jni_env_ptr, 8)
                       ? 0ULL : static_cast<std::uint64_t>(-1);
     };
+    auto attach_thread = [this](thunk::GuestCpuState& st) {
+        if (st.tpidr_el0 != 0) {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            impl_->tpidr_to_host_tid[st.tpidr_el0] = std::this_thread::get_id();
+        }
+        st.x[0] = impl_->arena.WriteBytes(st.x[1], &impl_->jni_env_ptr, 8)
+                      ? 0ULL : static_cast<std::uint64_t>(-1);
+    };
     const GuestAddr vm_get_env = impl_->thunks.Register("JNIInvokeInterface::GetEnv", "libjvm.fake", write_env_ptr, false);
-    const GuestAddr vm_attach = impl_->thunks.Register("JNIInvokeInterface::AttachCurrentThread", "libjvm.fake", write_env_ptr, false);
+    const GuestAddr vm_attach = impl_->thunks.Register("JNIInvokeInterface::AttachCurrentThread", "libjvm.fake", attach_thread, false);
+    const GuestAddr vm_detach = impl_->thunks.Register("JNIInvokeInterface::DetachCurrentThread", "libjvm.fake",
+                                                       [this](thunk::GuestCpuState& st) {
+                                                           std::lock_guard<std::mutex> lock(impl_->mu);
+                                                           impl_->CleanupThreadExitLocked(st.tpidr_el0);
+                                                           st.x[0] = 0ULL;
+                                                       }, false);
     const GuestAddr vm_noop = impl_->thunks.Register("JNIInvokeInterface::Noop", "libjvm.fake",
                                                      [](thunk::GuestCpuState& st) { st.x[0] = 0; }, false);
     for (std::size_t i = 0; i < kInvokeInterfaceSlots; ++i) {
-        GuestAddr fn = (i == 4 || i == 7) ? vm_attach : (i == 6 ? vm_get_env : vm_noop);
+        GuestAddr fn = vm_noop;
+        if (i == 4 || i == 7) fn = vm_attach;
+        else if (i == 5) fn = vm_detach;
+        else if (i == 6) fn = vm_get_env;
         std::memcpy(ptr + 0x0010 + i * 8, &fn, 8);
     }
     impl_->PopulateEnvVtable(ptr + 0x0110);
@@ -441,6 +550,11 @@ JniCallStats FakeJvm::stats() const noexcept {
 std::size_t FakeJvm::LiveObjectCount() const noexcept {
     std::lock_guard<std::mutex> lock(impl_->mu);
     return impl_->objects.size();
+}
+
+std::size_t FakeJvm::ThreadStateCount() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->thread_states.size();
 }
 
 } // namespace nemc::jni

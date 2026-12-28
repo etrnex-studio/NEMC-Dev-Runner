@@ -11,11 +11,14 @@ namespace nemc::thunk::graphics::detail {
 
 // Shaders, programs, reflection & uniforms.
 std::uint32_t Win32DesktopGraphicsBackend::GlCreateShader(std::uint32_t ty) {
+    bridge_.DrainDeferredDeletes();
     const auto id = headless_->GlCreateShader(ty);
     bridge_.CreateShader(id, ty);
     return id;
 }
 void Win32DesktopGraphicsBackend::GlDeleteShader(std::uint32_t s) {
+    if (!headless_->GlIsShader(s)) return;
+    if (!id_pool_->BeginDelete(GlIdNamespace::ShaderProgram, s)) return;
     headless_->GlDeleteShader(s);
     bridge_.DeleteShader(s);
 }
@@ -38,11 +41,14 @@ void Win32DesktopGraphicsBackend::GlGetShaderInfoLog(std::uint32_t s, char* o, s
     if (!bridge_.TryGetShaderInfoLog(s, o, m, l)) headless_->GlGetShaderInfoLog(s, o, m, l);
 }
 std::uint32_t Win32DesktopGraphicsBackend::GlCreateProgram() {
+    bridge_.DrainDeferredDeletes();
     const auto id = headless_->GlCreateProgram();
     bridge_.CreateProgram(id);
     return id;
 }
 void Win32DesktopGraphicsBackend::GlDeleteProgram(std::uint32_t p) {
+    if (!headless_->GlIsProgram(p)) return;
+    if (!id_pool_->BeginDelete(GlIdNamespace::ShaderProgram, p)) return;
     headless_->GlDeleteProgram(p);
     bridge_.DeleteProgram(p);
 }
@@ -175,12 +181,12 @@ std::int32_t Win32DesktopGraphicsBackend::GlGetFragDataLocation(std::uint32_t p,
 
 // Objects, buffers, textures, samplers & framebuffers.
 void Win32DesktopGraphicsBackend::GlGenObjects(GlObjectKind k, std::int32_t n, std::uint32_t* ids) {
+    bridge_.DrainDeferredDeletes();
     headless_->GlGenObjects(k, n, ids);
     bridge_.GenObjects(k, n, ids);
 }
 void Win32DesktopGraphicsBackend::GlDeleteObjects(GlObjectKind k, std::int32_t n, const std::uint32_t* ids) {
-    headless_->GlDeleteObjects(k, n, ids);
-    bridge_.DeleteObjects(k, n, ids);
+    DeleteLiveObjectsFiltered(k, n, ids);
 }
 bool Win32DesktopGraphicsBackend::GlIsObject(GlObjectKind k, std::uint32_t id) const noexcept {
     bool v = false;

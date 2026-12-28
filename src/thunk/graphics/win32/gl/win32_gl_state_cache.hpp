@@ -65,11 +65,28 @@ public:
         known_blend_func_ = known_blend_eq_ = known_depth_mask_ = false;
         known_depth_func_ = known_cull_face_ = known_front_face_ = false;
         known_color_mask_ = known_viewport_ = known_scissor_ = fbo_srgb_enabled_ = false;
+        tex_is_srgb_.Clear();
+        rbo_is_srgb_.Clear();
+        fbo_is_srgb_.Clear();
         tex_params_.Clear();
         ext.Reset();
         vao_attribs.Reset();
         uniforms.Reset();
         if (shadow_) shadow_->ResetState();
+    }
+
+    // Flushes per-ID caches & object bindings on secondary contexts when primary recycles guest IDs.
+    void InvalidateRecycledObjectCaches() noexcept {
+        program_ = vao_ = draw_fbo_ = read_fbo_ = rbo_ = {};
+        buffers_.fill({});
+        for (auto& u : textures_) u.fill({});
+        samplers_.fill({});
+        tex_is_srgb_.Clear();
+        rbo_is_srgb_.Clear();
+        fbo_is_srgb_.Clear();
+        tex_params_.Clear();
+        vao_attribs.Reset();
+        uniforms.Reset();
     }
 
     GlExtRasterStateCache ext;
