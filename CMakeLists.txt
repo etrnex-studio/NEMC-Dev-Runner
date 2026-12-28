@@ -135,15 +135,24 @@ if(NEMC_ENABLE_DYNARMIC)
     option(A2E_DYNARMIC_SHARDED_MONITOR "Use sharded exclusive monitor in Dynarmic" ON)
     set(A2E_DYNARMIC_PAGE_RANGE_INDEX ON CACHE BOOL "" FORCE)
     set(A2E_DYNARMIC_LINEAR_IDENTITIES ON CACHE BOOL "" FORCE)
+    set(DYNARMIC_NEMC_SHARED_CACHE ${NEMC_DYNARMIC_SHARED_CACHE} CACHE BOOL "" FORCE)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply_dynarmic_patches.cmake)
+    if(DEFINED FETCHCONTENT_SOURCE_DIR_DYNARMIC AND EXISTS "${FETCHCONTENT_SOURCE_DIR_DYNARMIC}")
+        nemc_apply_dynarmic_patches("${FETCHCONTENT_SOURCE_DIR_DYNARMIC}")
+    elseif(EXISTS "${CMAKE_BINARY_DIR}/_deps/dynarmic-src")
+        nemc_apply_dynarmic_patches("${CMAKE_BINARY_DIR}/_deps/dynarmic-src")
+    endif()
     FetchContent_Declare(
         dynarmic
         GIT_REPOSITORY https://github.com/h-sumiya/dynarmic.git
         GIT_TAG        91b91175be4ea35733da9e40329fad3adef7dfcc
+        PATCH_COMMAND  "${CMAKE_COMMAND}"
+                       "-DDYNARMIC_SRC_DIR=<SOURCE_DIR>"
+                       -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply_dynarmic_patches.cmake"
         ${_nemc_fc_system}
     )
     FetchContent_MakeAvailable(dynarmic)
-    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/dynarmic_m12_overlay.cmake)
-    nemc_apply_dynarmic_overlay("${dynarmic_SOURCE_DIR}")
+    nemc_apply_dynarmic_patches("${dynarmic_SOURCE_DIR}")
     if(TARGET dynarmic::dynarmic)
         target_link_libraries(nemc_runtime PUBLIC dynarmic::dynarmic)
     else()

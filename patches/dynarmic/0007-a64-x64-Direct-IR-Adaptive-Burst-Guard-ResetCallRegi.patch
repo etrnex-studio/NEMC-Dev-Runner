@@ -1,0 +1,712 @@
+From e360e672632e9e0b866b295bb3b23bb421bb6704 Mon Sep 17 00:00:00 2001
+From: NEMC-Dev-Runner Maintainers <maintainers@etrnex-studio.org>
+Date: Sun, 27 Dec 2026 23:48:55 +0800
+Subject: [PATCH] a64/x64: Direct-IR Adaptive Burst-Guard, ResetCallRegisters,
+ PrewarmHotBlocks and heat-ranked SnapshotHotLocations
+
+---
+ src/dynarmic/backend/arm64/a64_interface.cpp  |  24 ++
+ src/dynarmic/backend/x64/a64_baseline_jit.inc | 232 +++++++++++++++++
+ .../backend/x64/a64_baseline_state.inc        |   1 +
+ src/dynarmic/backend/x64/a64_emit_x64.cpp     |   7 +
+ src/dynarmic/backend/x64/a64_emit_x64.h       |   2 +
+ src/dynarmic/backend/x64/a64_interface.cpp    | 250 ++++++++++++++++++-
+ src/dynarmic/interface/A64/a64.h              |  21 ++
+ src/dynarmic/interface/A64/config.h           |   1 +
+ 8 files changed, 533 insertions(+), 5 deletions(-)
+
+diff --git a/src/dynarmic/backend/arm64/a64_interface.cpp b/src/dynarmic/backend/arm64/a64_interface.cpp
+index 17145367..4cb64712 100644
+--- a/src/dynarmic/backend/arm64/a64_interface.cpp
++++ b/src/dynarmic/backend/arm64/a64_interface.cpp
+@@ -223,6 +223,30 @@ void Jit::Reset() {
+     impl->Reset();
+ }
+ 
++void Jit::ResetCallRegisters() {
++    impl->Reset();
++}
++
++std::size_t Jit::PrewarmHotBlocks(std::span<const std::uint64_t>, std::uint64_t) {
++    return 0;
++}
++
++std::vector<std::pair<std::uint64_t, std::uint32_t>> Jit::SnapshotHotLocations() const {
++    return {};
++}
++
++Jit::DirectTierStats Jit::GetDirectTierStats() const {
++    return {};
++}
++
++bool Jit::HasPendingBurstPromotions() const noexcept {
++    return false;
++}
++
++std::size_t Jit::PromoteHotBurstBlocks(std::uint64_t, std::uint64_t) {
++    return 0;
++}
++
+ void Jit::HaltExecution(HaltReason hr) {
+     impl->HaltExecution(hr);
+ }
+diff --git a/src/dynarmic/backend/x64/a64_baseline_jit.inc b/src/dynarmic/backend/x64/a64_baseline_jit.inc
+index 28d2b75c..d3872bff 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_jit.inc
++++ b/src/dynarmic/backend/x64/a64_baseline_jit.inc
+@@ -4,11 +4,138 @@
+         u32 observations = 0;
+         u8 retry_shift = 0;
+     };
++    // NEMC_OVERLAY_HUNK17_BURST_GUARD: Post-HUD Adaptive Burst-Guard + Real Heat Metadata.
++    struct DirectCompileMeta {
++        u32 seq = 0;
++        bool promoted = false;
++    };
++    struct BurstCandidate {
++        u64 loc = 0;
++        u64 created_epoch_ms = 0;
++        u16 slot = 0;
++    };
++    static constexpr std::size_t kBurstCounterSlots = 4096u;
++    static constexpr u64 kBurstWindowMs = 16u;
++    static constexpr u64 kBurstCompileUsThreshold = 1500u;
++    static constexpr u32 kBurstCompileCountThreshold = 16u;
++    static constexpr u64 kBurstColdExpiryMs = 2000u;
++    static constexpr u64 kBurstWarmupPhaseMs = 2000u;
++
+     std::unordered_map<u64, HotBlockSamples> hot_samples;
++    std::unordered_map<u64, DirectCompileMeta> direct_hot_pcs;
++    u32 direct_compile_seq = 0;
++    u64 direct_post_hud_compiled = 0;
++    u64 direct_prewarmed_blocks = 0;
++    u64 direct_burst_fast_blocks = 0;
++    u64 direct_burst_promoted_blocks = 0;
+     u32 hot_sample_sequence = 1;
+ 
++    std::unique_ptr<u32[]> burst_counters;
++    std::vector<u16> burst_free_slots;
++    std::vector<BurstCandidate> burst_candidates;
++    bool burst_slots_initialized = false;
++    std::atomic<bool> has_pending_burst_promotions{false};
++    u64 burst_window_start_ms = 0;
++    u64 burst_window_compile_us = 0;
++    u32 burst_window_compile_count = 0;
++    u64 post_hud_start_ms = 0;
++
++    static u64 SteadyNowMs() noexcept {
++        return static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
++            std::chrono::steady_clock::now().time_since_epoch()).count());
++    }
++
++    void ResetBurstGuardState(bool clear_hot_pcs) {
++        burst_candidates.clear();
++        burst_free_slots.clear();
++        if (!conf.enable_baseline_hot_optimization && conf.enable_direct_burst_guard) {
++            if (!burst_counters) {
++                burst_counters = std::make_unique<u32[]>(kBurstCounterSlots);
++            }
++            std::fill_n(burst_counters.get(), kBurstCounterSlots, 0u);
++            burst_free_slots.reserve(kBurstCounterSlots);
++            for (std::size_t i = kBurstCounterSlots; i > 0; --i) {
++                burst_free_slots.push_back(static_cast<u16>(i - 1));
++            }
++        }
++        burst_slots_initialized = true;
++        has_pending_burst_promotions.store(false, std::memory_order_release);
++        burst_window_start_ms = 0;
++        burst_window_compile_us = 0;
++        burst_window_compile_count = 0;
++        if (clear_hot_pcs) {
++            direct_hot_pcs.clear();
++            direct_compile_seq = 0;
++            post_hud_start_ms = SharedCodeCacheAccess::IsGlobalLoadingPhase() ? 0 : SteadyNowMs();
++        }
++    }
++
++    CodePtr CompileDirectSuperblock(IR::LocationDescriptor target_location, bool count_as_prewarm) {
++        const A64::LocationDescriptor direct_loc{target_location};
++        const size_t min_headroom = count_as_prewarm
++            ? std::max<size_t>(2u * 1024u * 1024u, block_of_code.GetTotalCodeSize() / 2u)
++            : (2u * 1024u * 1024u);
++        if (block_of_code.SpaceRemaining() < min_headroom)
++            return nullptr;
++        block_of_code.EnsureMemoryCommitted(1u * 1024u * 1024u);
++        std::vector<u64> trace_pcs;
++        trace_pcs.reserve(64);
++        const auto get_code = [this, &trace_pcs](u64 pc) {
++            const auto word = conf.callbacks->MemoryReadCode(pc);
++            if (word) trace_pcs.push_back(pc);
++            return word;
++        };
++        IR::Block ir_block = A64::TranslateTrace(
++            direct_loc, get_code,
++            {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, conf.hook_hint_instructions},
++            false,
++            conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.enable_cycle_counting);
++        Optimization::PolyfillPass(ir_block, polyfill_options);
++        Optimization::A64CallbackConfigPass(ir_block, conf);
++        Optimization::NamingPass(ir_block);
++        if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
++            Optimization::A64GetSetElimination(ir_block, conf.check_halt_on_memory_access, conf.memory_callbacks_preserve_state);
++            Optimization::DeadCodeElimination(ir_block);
++        }
++        if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
++            Optimization::ConstantPropagation(ir_block);
++            Optimization::DeadCodeElimination(ir_block);
++        }
++        if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
++            Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
++        }
++        Optimization::IdentityRemovalPass(ir_block);
++#ifndef NDEBUG
++        Optimization::VerificationPass(ir_block);
++#endif
++        emitter.SetDirectLoadingMode(false);
++        emitter.SetBurstCounterSlot(-1);
++        if (!trace_pcs.empty()) emitter.SetPendingBlockRanges(trace_pcs);
++        ++cache_statistics.compiled_blocks;
++        if (count_as_prewarm) {
++            ++direct_prewarmed_blocks;
++            // Record prewarmed hottest blocks in direct_hot_pcs so warm-session SnapshotHotLocations()
++            // preserves and re-scores them instead of wiping direct_hot_pcs.bin with colder secondary blocks.
++            if (direct_hot_pcs.size() < 32768u) {
++                auto [it, inserted] = direct_hot_pcs.emplace(
++                    target_location.Value(), DirectCompileMeta{direct_compile_seq, false});
++                if (inserted) ++direct_compile_seq;
++            }
++        }
++        return emitter.Emit(ir_block).entrypoint;
++    }
++
++    bool CompileDirectSuperblockForPrewarm(IR::LocationDescriptor target_location) {
++        // NEMC_OVERLAY_HUNK12_PREWARM_HELPER: compile missing post-HUD Superblock without triggering ClearCache.
++        return CompileDirectSuperblock(target_location, true) != nullptr;
++    }
++
+     void InitializeBaselineState() {
+         InitializeA64BaselineState(jit_state);
++        if (!burst_slots_initialized) {
++            ResetBurstGuardState(false);
++        }
++        jit_state.burst_counters_ptr = burst_counters.get();
+         const auto& tsc = GetInvariantTscCalibration();
+         if (tsc.valid) {
+             jit_state.tsc_base = tsc.tsc_base;
+@@ -38,6 +165,111 @@
+     }
+ 
+     CodePtr GetBlock(IR::LocationDescriptor current_location) {
++        if (!conf.enable_baseline_hot_optimization) {
++            // NEMC_OVERLAY_HUNK6_V3: Pure private Direct-IR (detached from SharedCodeCache).
++            // Fast single-block Translate during loading; TranslateTrace(constant_branches=false) post-HUD.
++            jit_state.last_lookup_is_shared = 0;
++            if (const auto cached = emitter.GetBasicBlock(current_location))
++                return cached->entrypoint;
++            const A64::LocationDescriptor direct_loc{current_location};
++            constexpr size_t min_remaining = 1 * 1024 * 1024;
++            if (block_of_code.SpaceRemaining() < min_remaining) {
++                invalidate_entire_cache = true;
++                PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
++            }
++            block_of_code.EnsureMemoryCommitted(min_remaining);
++            const bool in_loading = SharedCodeCacheAccess::IsGlobalLoadingPhase();
++            const bool post_hud_normal_eligible = !in_loading && !direct_loc.SingleStepping();
++            using Clock = std::chrono::steady_clock;
++            Clock::time_point compile_started{};
++            u64 now_ms = 0;
++            bool in_burst = false;
++            // NEMC_OVERLAY_HUNK17_BURST_GUARD_TOGGLE: allow compute workers to bypass Burst-Guard.
++            if (post_hud_normal_eligible && conf.enable_direct_burst_guard) {
++                compile_started = Clock::now();
++                now_ms = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
++                    compile_started.time_since_epoch()).count());
++                if (post_hud_start_ms == 0) post_hud_start_ms = now_ms;
++                if (burst_window_start_ms == 0 || (now_ms >= burst_window_start_ms && (now_ms - burst_window_start_ms) >= kBurstWindowMs)) {
++                    burst_window_start_ms = now_ms;
++                    burst_window_compile_us = 0;
++                    burst_window_compile_count = 0;
++                }
++                in_burst = (burst_window_compile_us >= kBurstCompileUsThreshold) ||
++                           (burst_window_compile_count >= kBurstCompileCountThreshold);
++            }
++            const bool fast_chained = in_loading || direct_loc.SingleStepping() || in_burst;
++            std::vector<u64> trace_pcs;
++            IR::Block ir_block = [&]() -> IR::Block {
++                if (fast_chained) {
++                    const auto get_code = [this](u64 pc) { return conf.callbacks->MemoryReadCode(pc); };
++                    return A64::Translate(
++                        direct_loc, get_code,
++                        {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, conf.hook_hint_instructions});
++                }
++                trace_pcs.reserve(64);
++                const auto get_code = [this, &trace_pcs](u64 pc) {
++                    const auto word = conf.callbacks->MemoryReadCode(pc);
++                    if (word) trace_pcs.push_back(pc);
++                    return word;
++                };
++                return A64::TranslateTrace(
++                    direct_loc, get_code,
++                    {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, conf.hook_hint_instructions},
++                    false,
++                    conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.enable_cycle_counting);
++            }();
++            Optimization::PolyfillPass(ir_block, polyfill_options);
++            Optimization::A64CallbackConfigPass(ir_block, conf);
++            Optimization::NamingPass(ir_block);
++            if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
++                Optimization::A64GetSetElimination(ir_block, conf.check_halt_on_memory_access, conf.memory_callbacks_preserve_state);
++                Optimization::DeadCodeElimination(ir_block);
++            }
++            if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
++                Optimization::ConstantPropagation(ir_block);
++                Optimization::DeadCodeElimination(ir_block);
++            }
++            if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
++                Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
++            }
++            Optimization::IdentityRemovalPass(ir_block);
++#ifndef NDEBUG
++            Optimization::VerificationPass(ir_block);
++#endif
++            s32 burst_slot = -1;
++            if (post_hud_normal_eligible && in_burst) {
++                ++direct_burst_fast_blocks;
++                if (!burst_free_slots.empty()) {
++                    const u16 s = burst_free_slots.back();
++                    burst_free_slots.pop_back();
++                    burst_counters[s] = 0u;
++                    burst_candidates.push_back(BurstCandidate{current_location.Value(), now_ms, s});
++                    has_pending_burst_promotions.store(true, std::memory_order_release);
++                    burst_slot = static_cast<s32>(s);
++                }
++            }
++            emitter.SetDirectLoadingMode(fast_chained);
++            emitter.SetBurstCounterSlot(burst_slot);
++            if (!trace_pcs.empty()) emitter.SetPendingBlockRanges(trace_pcs);
++            ++cache_statistics.compiled_blocks;
++            if (post_hud_normal_eligible) {
++                ++direct_post_hud_compiled;
++                if (direct_hot_pcs.size() < 32768u) {
++                    auto [it, inserted] = direct_hot_pcs.emplace(
++                        current_location.Value(), DirectCompileMeta{direct_compile_seq, false});
++                    if (inserted) ++direct_compile_seq;
++                }
++            }
++            const CodePtr ep = emitter.Emit(ir_block).entrypoint;
++            if (post_hud_normal_eligible && conf.enable_direct_burst_guard) {
++                const auto elapsed_us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                    Clock::now() - compile_started).count());
++                burst_window_compile_us += elapsed_us;
++                ++burst_window_compile_count;
++            }
++            return ep;
++        }
+         // Every caller is outside shared native code, with return addresses
+         // only in the permanent private prelude. Refresh the epoch here and
+         // discard old hints before any new lookup can expose a reclaimed cell.
+diff --git a/src/dynarmic/backend/x64/a64_baseline_state.inc b/src/dynarmic/backend/x64/a64_baseline_state.inc
+index e59cac2a..ee7ee8fe 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_state.inc
++++ b/src/dynarmic/backend/x64/a64_baseline_state.inc
+@@ -21,6 +21,7 @@
+     std::array<u64, 8> baseline_memory_saved{};
+     u32 baseline_last_unsupported = 0;
+     u64 baseline_unsupported_executions = 0;
++    u32* burst_counters_ptr = nullptr;
+     u64 tsc_base = 0;
+     u64 tsc_ns_base = 0;
+     u64 tsc_mult_q32 = 0;
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index bdee7552..f8b997f1 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -522,6 +522,13 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+     // Start emitting.
+     code.align();
+     const u8* const entrypoint = code.getCurr();
++    if (!shared_optimized && direct_loading_mode && burst_counter_slot >= 0) {
++        // NEMC_OVERLAY_HUNK17_BURST_COUNTER: 2-insn (~11B) counter ONLY on post-HUD burst blocks.
++        // direct_loading_mode disables shared_loop_registers/flags, so RAX & RFLAGS are dead here.
++        code.mov(rax, qword[r15 + offsetof(A64JitState, burst_counters_ptr)]);
++        code.inc(dword[rax + static_cast<size_t>(burst_counter_slot) * sizeof(u32)]);
++    }
++    burst_counter_slot = -1;
+     EmitSharedLoopEntry();
+ 
+     ASSERT(block.GetCondition() == IR::Cond::AL);
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
+index ae653e28..23236dfe 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.h
++++ b/src/dynarmic/backend/x64/a64_emit_x64.h
+@@ -58,6 +58,7 @@ public:
+     BlockDescriptor Emit(IR::Block& block);
+     void SetPendingBlockRanges(const std::vector<u64>& pcs);
+     void SetDirectLoadingMode(bool loading) noexcept { direct_loading_mode = loading; }
++    void SetBurstCounterSlot(s32 slot) noexcept { burst_counter_slot = slot; }
+     void UpdateFastDispatchEntry(IR::LocationDescriptor location, CodePtr new_ep);
+     u32 GetPatchFanIn(u64 loc) const noexcept {
+         const auto it = patch_information.find(IR::LocationDescriptor{loc});
+@@ -110,6 +111,7 @@ protected:
+     BlockRangeInformation<u64> block_ranges;
+     std::vector<std::pair<u64, u64>> pending_block_ranges;
+     bool direct_loading_mode = false;
++    s32 burst_counter_slot = -1;
+     u64 fastmem_invalidated_blocks = 0;
+ 
+     struct FastDispatchEntry {
+diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
+index 56634783..f267e6d3 100644
+--- a/src/dynarmic/backend/x64/a64_interface.cpp
++++ b/src/dynarmic/backend/x64/a64_interface.cpp
+@@ -212,6 +212,203 @@ public:
+         InitializeBaselineState();
+     }
+ 
++    void ResetCallRegisters() {
++        ASSERT(!is_executing);
++        // J-A3: <1 KiB register-only reset; preserves RSB, FDT, shared_dispatch_cache (256 KiB),
++        // shared_rsb_*, shared_observed_generation, runtime_* pointers, and baseline_hot_countdown.
++        jit_state.reg.fill(0);
++        jit_state.sp = 0;
++        jit_state.pc = 0;
++        jit_state.cpsr_nzcv = 0;
++        jit_state.vec.fill(0);
++        jit_state.guest_MXCSR = 0x00001f80;
++        jit_state.asimd_MXCSR = 0x00009fc0;
++        // NEMC_OVERLAY_HUNK17_KEEP_INVALIDATION: preserve pending cross-thread CacheInvalidation across call resets.
++        Atomic::And(&jit_state.halt_reason, static_cast<u32>(HaltReason::CacheInvalidation));
++        jit_state.exclusive_state = 0;
++        jit_state.fpsr_exc = 0;
++        jit_state.fpsr_qc = 0;
++        jit_state.fpcr = 0;
++        jit_state.baseline_hot_sample = 0;
++        jit_state.last_lookup_is_shared = 0;
++        jit_state.baseline_exclusive_address = 0;
++        jit_state.baseline_exclusive_value.fill(0);
++        jit_state.baseline_exclusive_size = 0;
++        jit_state.baseline_memory_phase = 0;
++        if (jit_state.baseline_hot_countdown == 0) {
++            jit_state.baseline_hot_countdown = 16u;
++        }
++    }
++
++    std::size_t PrewarmHotBlocks(std::span<const u64> locations, u64 budget_us) {
++        if (is_executing || conf.enable_baseline_hot_optimization || locations.empty() || budget_us == 0)
++            return 0;
++        // Flush any pending post-HUD ClearCache before prewarming so ClearCache never wipes prewarmed blocks.
++        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
++        using Clock = std::chrono::steady_clock;
++        const auto started = Clock::now();
++        std::size_t consumed = 0;
++        std::size_t compiled_now = 0;
++        for (const u64 raw_loc : locations) {
++            const IR::LocationDescriptor desc{raw_loc};
++            // Fast O(1) skip of already-compiled blocks without consuming compile budget or halting frames.
++            if (emitter.GetBasicBlock(desc).has_value()) {
++                ++consumed;
++                continue;
++            }
++            if (compiled_now > 0) {
++                const auto elapsed = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                    Clock::now() - started).count());
++                if (elapsed >= budget_us)
++                    break;
++            }
++            ++consumed;
++            const A64::LocationDescriptor a64_loc{desc};
++            if (a64_loc.SingleStepping() || !conf.callbacks->MemoryReadCode(a64_loc.PC()).has_value())
++                continue;
++            if (!CompileDirectSuperblockForPrewarm(desc))
++                break;
++            ++compiled_now;
++        }
++        return consumed;
++    }
++
++    // NEMC_OVERLAY_HUNK17_PROMOTE: Real heat-ranked SnapshotHotLocations + Selective Burst Promotion.
++    std::vector<std::pair<u64, u32>> SnapshotHotLocations() const {
++        tsl::robin_set<u64> rsb_locs;
++        for (const u64 ld : jit_state.rsb_location_descriptors) {
++            if (ld != 0xFFFF'FFFF'FFFF'FFFFull) rsb_locs.insert(ld);
++        }
++        tsl::robin_set<u64> fdt_pic_locs;
++        emitter.CollectFastDispatchLocations(fdt_pic_locs);
++        for (const auto& entry : jit_state.shared_dispatch_cache) {
++            if (entry.entrypoint != nullptr && entry.location != 0xFFFF'FFFF'FFFF'FFFFull) {
++                fdt_pic_locs.insert(entry.location);
++            }
++        }
++        std::vector<std::pair<u64, u32>> out;
++        out.reserve(direct_hot_pcs.size() + rsb_locs.size() + fdt_pic_locs.size());
++        for (const auto& [loc, meta] : direct_hot_pcs) {
++            u32 score = 1u;
++            if (rsb_locs.contains(loc)) score += 200u;
++            if (fdt_pic_locs.contains(loc)) score += 120u;
++            if (meta.promoted) score += 150u;
++            score += std::min<u32>(emitter.GetPatchFanIn(loc) * 8u, 256u);
++            if (meta.seq < 1536u) score += (1536u - meta.seq) / 16u;
++            out.emplace_back(loc, score);
++        }
++        // Also union any hot RSB/FDT/PIC locations absent from direct_hot_pcs (e.g., prewarmed before reset).
++        auto append_extra = [&](u64 loc) {
++            if (direct_hot_pcs.contains(loc)) return;
++            u32 score = 1u;
++            if (rsb_locs.contains(loc)) score += 200u;
++            if (fdt_pic_locs.contains(loc)) score += 120u;
++            score += std::min<u32>(emitter.GetPatchFanIn(loc) * 8u, 256u);
++            out.emplace_back(loc, score);
++        };
++        for (const u64 loc : rsb_locs) append_extra(loc);
++        for (const u64 loc : fdt_pic_locs) {
++            if (!rsb_locs.contains(loc)) append_extra(loc);
++        }
++        return out;
++    }
++
++    Jit::DirectTierStats GetDirectTierStats() const {
++        return Jit::DirectTierStats{
++            .post_hud_compiled_blocks = direct_post_hud_compiled,
++            .prewarmed_blocks = direct_prewarmed_blocks,
++            .full_clears = cache_statistics.full_clears,
++            .burst_fast_blocks = direct_burst_fast_blocks,
++            .burst_promoted_blocks = direct_burst_promoted_blocks,
++        };
++    }
++
++    bool HasPendingBurstPromotions() const noexcept {
++        return has_pending_burst_promotions.load(std::memory_order_relaxed);
++    }
++
++    std::size_t PromoteHotBurstBlocks(u64 budget_us, u64 now_ms) {
++        if (is_executing || conf.enable_baseline_hot_optimization || burst_candidates.empty() || budget_us == 0)
++            return 0;
++        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
++        if (burst_candidates.empty())
++            return 0;
++        using Clock = std::chrono::steady_clock;
++        const auto started = Clock::now();
++        if (now_ms == 0) now_ms = SteadyNowMs();
++        const u32 min_hits = (post_hud_start_ms != 0 && now_ms >= post_hud_start_ms &&
++                              (now_ms - post_hud_start_ms) < kBurstWarmupPhaseMs) ? 4u : 8u;
++
++        std::vector<std::size_t> hot_indices;
++        hot_indices.reserve(burst_candidates.size());
++        std::vector<bool> remove_mask(burst_candidates.size(), false);
++        for (std::size_t i = 0; i < burst_candidates.size(); ++i) {
++            const auto& c = burst_candidates[i];
++            const u32 hits = burst_counters[c.slot];
++            if (hits >= min_hits) {
++                hot_indices.push_back(i);
++            } else if (hits < 4u && now_ms >= c.created_epoch_ms &&
++                       (now_ms - c.created_epoch_ms) >= kBurstColdExpiryMs) {
++                remove_mask[i] = true;
++            }
++        }
++        std::sort(hot_indices.begin(), hot_indices.end(), [&](std::size_t a, std::size_t b) {
++            return burst_counters[burst_candidates[a].slot] > burst_counters[burst_candidates[b].slot];
++        });
++
++        std::size_t promoted_now = 0;
++        for (const std::size_t idx : hot_indices) {
++            if (promoted_now > 0) {
++                const auto elapsed = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                    Clock::now() - started).count());
++                if (elapsed >= budget_us) break;
++            }
++            const auto& c = burst_candidates[idx];
++            const IR::LocationDescriptor desc{c.loc};
++            const A64::LocationDescriptor a64_loc{desc};
++            if (a64_loc.SingleStepping() || !conf.callbacks->MemoryReadCode(a64_loc.PC()).has_value()) {
++                remove_mask[idx] = true;
++                continue;
++            }
++            const CodePtr super_ep = CompileDirectSuperblock(desc, false);
++            if (!super_ep) break;
++            emitter.UpdateFastDispatchEntry(desc, super_ep);
++            for (std::size_t r = 0; r < A64JitState::RSBSize; ++r) {
++                if (jit_state.rsb_location_descriptors[r] == c.loc) {
++                    jit_state.rsb_codeptrs[r] = reinterpret_cast<u64>(super_ep);
++                }
++            }
++            if (auto it = direct_hot_pcs.find(c.loc); it != direct_hot_pcs.end()) {
++                it->second.promoted = true;
++            } else if (direct_hot_pcs.size() < 32768u) {
++                auto& meta = direct_hot_pcs[c.loc];
++                meta.seq = direct_compile_seq++;
++                meta.promoted = true;
++            }
++            ++direct_burst_promoted_blocks;
++            ++promoted_now;
++            remove_mask[idx] = true;
++        }
++
++        std::size_t write_idx = 0;
++        for (std::size_t i = 0; i < burst_candidates.size(); ++i) {
++            if (remove_mask[i]) {
++                const u16 s = burst_candidates[i].slot;
++                burst_counters[s] = 0u;
++                burst_free_slots.push_back(s);
++            } else {
++                if (write_idx != i) burst_candidates[write_idx] = burst_candidates[i];
++                ++write_idx;
++            }
++        }
++        burst_candidates.resize(write_idx);
++        if (promoted_now > 0) {
++            jit_state.ResetSharedDispatchHints();
++        }
++        has_pending_burst_promotions.store(!burst_candidates.empty(), std::memory_order_release);
++        return promoted_now;
++    }
++
+     void HaltExecution(HaltReason hr) {
+         Atomic::Or(&jit_state.halt_reason, static_cast<u32>(hr));
+     }
+@@ -316,11 +513,18 @@ public:
+     CacheStatistics GetCacheStatistics() const {
+         auto result = cache_statistics;
+         result.live_blocks = emitter.CachedBlockCount();
+         result.fastmem_invalidated_blocks = emitter.FastmemInvalidatedBlockCount();
+-        const auto usage = emitter.GetBaselineCacheUsage();
+-        const auto prelude = reinterpret_cast<const u8*>(block_of_code.GetCodeBegin()) - block_of_code.getCode();
+-        result.cache_capacity_bytes = block_of_code.GetTotalCodeSize();
+-        result.cache_used_bytes = prelude + usage.used_bytes;
+-        result.cache_high_water_bytes = prelude + usage.high_water_bytes;
++        const auto total = block_of_code.GetTotalCodeSize();
++        result.cache_capacity_bytes = total;
++        if (conf.enable_baseline_hot_optimization) {
++            const auto usage = emitter.GetBaselineCacheUsage();
++            const auto prelude = reinterpret_cast<const u8*>(block_of_code.GetCodeBegin()) - block_of_code.getCode();
++            result.cache_used_bytes = prelude + usage.used_bytes;
++            result.cache_high_water_bytes = prelude + usage.high_water_bytes;
++        } else {
++            const auto remaining = block_of_code.SpaceRemaining();
++            result.cache_used_bytes = (remaining <= total) ? (total - remaining) : total;
++            result.cache_high_water_bytes = result.cache_used_bytes;
++        }
+         return result;
+     }
+@@ -369,17 +573,34 @@ private:
+             jit_state.baseline_hot_sample = 0;
+             jit_state.baseline_hot_countdown = 96;
+             jit_state.ResetRSB();
++            jit_state.ResetSharedDispatchHints();
+             if (invalidate_entire_cache) {
+                 ++cache_statistics.full_clears;
+                 cache_statistics.full_cache_discarded_blocks += emitter.CachedBlockCount();
+                 block_of_code.ClearCache();
+                 emitter.ClearCache();
+                 emitter.ResetBaselineCache();
++                ResetBurstGuardState(true);
+             } else {
+                 ++cache_statistics.range_invalidation_batches;
+                 const auto before = emitter.CachedBlockCount();
+                 emitter.InvalidateCacheRanges(invalid_cache_ranges);
+                 cache_statistics.range_invalidated_blocks += before - emitter.CachedBlockCount();
++                if (!burst_candidates.empty()) {
++                    std::size_t write_idx = 0;
++                    for (std::size_t i = 0; i < burst_candidates.size(); ++i) {
++                        if (!emitter.GetBasicBlock(IR::LocationDescriptor{burst_candidates[i].loc}).has_value()) {
++                            const u16 s = burst_candidates[i].slot;
++                            burst_counters[s] = 0u;
++                            burst_free_slots.push_back(s);
++                        } else {
++                            if (write_idx != i) burst_candidates[write_idx] = burst_candidates[i];
++                            ++write_idx;
++                        }
++                    }
++                    burst_candidates.resize(write_idx);
++                    has_pending_burst_promotions.store(!burst_candidates.empty(), std::memory_order_release);
++                }
+             }
+             invalid_cache_ranges.clear();
+             invalidate_entire_cache = false;
+@@ -430,6 +651,30 @@ void Jit::Reset() {
+     impl->Reset();
+ }
+ 
++void Jit::ResetCallRegisters() {
++    impl->ResetCallRegisters();
++}
++
++std::size_t Jit::PrewarmHotBlocks(std::span<const std::uint64_t> locations, std::uint64_t budget_us) {
++    return impl->PrewarmHotBlocks(locations, budget_us);
++}
++
++std::vector<std::pair<std::uint64_t, std::uint32_t>> Jit::SnapshotHotLocations() const {
++    return impl->SnapshotHotLocations();
++}
++
++Jit::DirectTierStats Jit::GetDirectTierStats() const {
++    return impl->GetDirectTierStats();
++}
++
++bool Jit::HasPendingBurstPromotions() const noexcept {
++    return impl->HasPendingBurstPromotions();
++}
++
++std::size_t Jit::PromoteHotBurstBlocks(std::uint64_t budget_us, std::uint64_t now_ms) {
++    return impl->PromoteHotBurstBlocks(budget_us, now_ms);
++}
++
+ void Jit::HaltExecution(HaltReason hr) {
+     impl->HaltExecution(hr);
+ }
+diff --git a/src/dynarmic/interface/A64/a64.h b/src/dynarmic/interface/A64/a64.h
+index 52dca92e..d29aa771 100644
+--- a/src/dynarmic/interface/A64/a64.h
++++ b/src/dynarmic/interface/A64/a64.h
+@@ -11,6 +11,7 @@
+ #include <memory>
+ #include <span>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "dynarmic/interface/A64/config.h"
+@@ -50,12 +51,32 @@ public:
+      */
+     void InvalidateCacheRange(std::uint64_t start_address, std::size_t length);
+ 
++    struct DirectTierStats {
++        std::uint64_t post_hud_compiled_blocks = 0;
++        std::uint64_t prewarmed_blocks = 0;
++        std::uint64_t full_clears = 0;
++        std::uint64_t burst_fast_blocks = 0;
++        std::uint64_t burst_promoted_blocks = 0;
++    };
++
+     /**
+      * Reset CPU state to state at startup. Does not clear code cache.
+      * Cannot be called from a callback.
+      */
+     void Reset();
+ 
++    /**
++     * Lightweight per-call register reset (<1 KiB): clears GPRs/SP/PC/NZCV/SIMD/FPCR/halt/exclusive
++     * while preserving RSB, fast_dispatch_table, shared dispatch hints, and baseline_hot_countdown.
++     */
++    void ResetCallRegisters();
++
++    std::size_t PrewarmHotBlocks(std::span<const std::uint64_t> locations, std::uint64_t budget_us);
++    std::vector<std::pair<std::uint64_t, std::uint32_t>> SnapshotHotLocations() const;
++    DirectTierStats GetDirectTierStats() const;
++    bool HasPendingBurstPromotions() const noexcept;
++    std::size_t PromoteHotBurstBlocks(std::uint64_t budget_us, std::uint64_t now_ms = 0);
++
+     /**
+      * Stops execution in Jit::Run.
+      */
+diff --git a/src/dynarmic/interface/A64/config.h b/src/dynarmic/interface/A64/config.h
+index 056e8655..39ba3a1a 100644
+--- a/src/dynarmic/interface/A64/config.h
++++ b/src/dynarmic/interface/A64/config.h
+@@ -312,6 +312,7 @@ struct UserConfig {
+     /// without this option; no instrumentation is emitted into guest blocks.
+     bool enable_cache_statistics = false;
+     bool enable_baseline_hot_optimization = true;
++    bool enable_direct_burst_guard = true;
+ 
+     /// Thread-private baseline segments; the code_cache_size includes its
+     /// immutable prelude. Capacity pressure reuses one segment at a time.

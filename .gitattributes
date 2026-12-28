@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# Keep unified patches LF on all platforms so git apply succeeds under core.autocrlf=true/false.
+*.patch text eol=lf

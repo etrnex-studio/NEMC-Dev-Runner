@@ -1,0 +1,182 @@
+From c754e8438626dfd3a0cbc8dc64e11e57c4416a88 Mon Sep 17 00:00:00 2001
+From: NEMC Contributors <dev@nemc.local>
+Date: Mon, 28 Dec 2026 11:38:45 +0800
+Subject: [PATCH] x64/fastmem: compact 12B fastmem_patch_info vector to
+ eliminate RAM bloat and rehash stalls
+
+---
+ .../backend/x64/a64_baseline_cache.inc        |  7 +-
+ .../backend/x64/a64_baseline_emit.inc         |  2 +-
+ src/dynarmic/backend/x64/a64_emit_x64.cpp     | 64 +++++++++++++++++++
+ src/dynarmic/backend/x64/a64_emit_x64.h       | 12 ++++
+ .../backend/x64/emit_x64_memory.cpp.inc       |  3 +
+ 5 files changed, 85 insertions(+), 3 deletions(-)
+
+diff --git a/src/dynarmic/backend/x64/a64_baseline_cache.inc b/src/dynarmic/backend/x64/a64_baseline_cache.inc
+index e491c733..a0f78946 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_cache.inc
++++ b/src/dynarmic/backend/x64/a64_baseline_cache.inc
+@@ -47,8 +47,11 @@ BaselineReclamation A64EmitX64::PrepareBaselineEmission(size_t body_size) {
+             }
+         }
+         block_ranges.RemoveLocations(result.evicted_locations);
+-        for (const auto rip : segment.fault_rips)
+-            fastmem_patch_info.erase(rip);
++        EraseFastmemPatchesInRange(segment.begin, segment.begin + segment.capacity);
++        if (!fastmem_patch_info.empty()) {
++            for (const auto rip : segment.fault_rips)
++                fastmem_patch_info.erase(rip);
++        }
+         result.reclaimed_blocks = segment.allocations.size();
+         result.reclaimed_bytes = segment.used;
+         result.reclaimed_segments = 1;
+diff --git a/src/dynarmic/backend/x64/a64_baseline_emit.inc b/src/dynarmic/backend/x64/a64_baseline_emit.inc
+index e28877d7..bd56bd6b 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_emit.inc
++++ b/src/dynarmic/backend/x64/a64_baseline_emit.inc
+@@ -189,7 +189,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitBaseline(
+         const auto& fault = block.faults[n];
+         const auto rip = reinterpret_cast<u64>(body + fault.fault_offset);
+         // ret_rip=0 resumes at the recovery veneer without a synthetic CALL.
+-        fastmem_patch_info.emplace(rip,
++        RegisterFastmemPatch(rip,
+             FastmemPatchInfo{0, reinterpret_cast<u64>(body + fault.recovery_offset),
+                              {location, n}, false});
+     }
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index f8b997f1..4f62fa9f 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -6,6 +6,7 @@
+ #include "dynarmic/backend/x64/a64_emit_x64.h"
+ 
+ #include <algorithm>
++#include <limits>
+ #include <utility>
+ 
+ #include <fmt/format.h>
+@@ -335,6 +336,21 @@ void A64EmitX64::EmitSharedReturn(IR::LocationDescriptor initial_location, bool
+ 
+ void A64EmitX64::RegisterFastmemPatch(u64 rip, FastmemPatchInfo info) {
+     if (!shared_optimized) {
++        const u64 base = reinterpret_cast<u64>(code.getCode());
++        const u64 total = code.GetTotalCodeSize();
++        if (!info.recompile && total <= std::numeric_limits<u32>::max() &&
++            rip >= base && (rip - base) < total &&
++            info.callback >= base && (info.callback - base) < total &&
++            (info.resume_rip == 0 || (info.resume_rip > base && (info.resume_rip - base) < total))) {
++            const u32 rip_off = static_cast<u32>(rip - base);
++            const u32 resume_off = info.resume_rip ? static_cast<u32>(info.resume_rip - base) : 0u;
++            const u32 cb_off = static_cast<u32>(info.callback - base);
++            if (!compact_fastmem_patches.empty() && rip_off < compact_fastmem_patches.back().rip_offset) {
++                compact_fastmem_sorted = false;
++            }
++            compact_fastmem_patches.push_back(CompactFastmemPatch{rip_off, resume_off, cb_off});
++            return;
++        }
+         fastmem_patch_info.emplace(rip, std::move(info));
+         return;
+     }
+@@ -362,6 +378,52 @@ FakeCall A64EmitX64::SharedFastmemCallback(u64 rip) const {
+     return FakeCall{0, 0};
+ }
+ 
++std::optional<FakeCall> A64EmitX64::LookupCompactFastmemPatch(u64 rip) {
++    if (compact_fastmem_patches.empty()) {
++        return std::nullopt;
++    }
++    const u64 base = reinterpret_cast<u64>(code.getCode());
++    const u64 total = code.GetTotalCodeSize();
++    if (rip < base || (rip - base) >= total) {
++        return std::nullopt;
++    }
++    if (!compact_fastmem_sorted) {
++        // In-place introsort (zero heap allocations, zero locks) runs at most once per ClearCache().
++        std::sort(compact_fastmem_patches.begin(), compact_fastmem_patches.end(),
++                  [](const CompactFastmemPatch& a, const CompactFastmemPatch& b) {
++                      return a.rip_offset < b.rip_offset;
++                  });
++        compact_fastmem_sorted = true;
++    }
++    const u32 rip_off = static_cast<u32>(rip - base);
++    const auto it = std::lower_bound(
++        compact_fastmem_patches.begin(), compact_fastmem_patches.end(), rip_off,
++        [](const CompactFastmemPatch& p, u32 key) { return p.rip_offset < key; });
++    if (it != compact_fastmem_patches.end() && it->rip_offset == rip_off) {
++        return FakeCall{
++            .call_rip = base + it->callback_offset,
++            .ret_rip = it->resume_offset ? (base + it->resume_offset) : 0,
++        };
++    }
++    return std::nullopt;
++}
++
++void A64EmitX64::EraseFastmemPatchesInRange(u64 range_begin, u64 range_end) {
++    if (compact_fastmem_patches.empty() || range_end <= range_begin) {
++        return;
++    }
++    const u64 base = reinterpret_cast<u64>(code.getCode());
++    const u64 total = code.GetTotalCodeSize();
++    if (range_end <= base || range_begin >= base + total) {
++        return;
++    }
++    const u32 lo = static_cast<u32>((range_begin > base) ? (range_begin - base) : 0u);
++    const u32 hi = static_cast<u32>(std::min<u64>(range_end - base, total));
++    std::erase_if(compact_fastmem_patches, [lo, hi](const CompactFastmemPatch& p) {
++        return p.rip_offset >= lo && p.rip_offset < hi;
++    });
++}
++
+ std::vector<A64EmitX64::PersistentFault> A64EmitX64::PersistentFaults() const {
+     std::vector<PersistentFault> result;
+     const auto base = reinterpret_cast<u64>(code.getCode());
+@@ -646,6 +708,8 @@ void A64EmitX64::ClearCache() {
+     EmitX64::ClearCache();
+     block_ranges.ClearCache();
+     ClearFastDispatchTable();
++    compact_fastmem_patches.clear();
++    compact_fastmem_sorted = true;
+     fastmem_patch_info.clear();
+ }
+ 
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
+index 23236dfe..ab45e9a6 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.h
++++ b/src/dynarmic/backend/x64/a64_emit_x64.h
+@@ -192,10 +192,22 @@ protected:
+         DoNotFastmemMarker marker;
+         bool recompile;
+     };
++    // Compact 12-byte offset record for non-recompiling fastmem sites (eliminates
++    // 56B/bucket tsl::robin_map RAM bloat and mid-frame 56->112 MiB rehash freezes).
++    struct CompactFastmemPatch {
++        u32 rip_offset;
++        u32 resume_offset;   // 0 => ret_rip = 0
++        u32 callback_offset;
++    };
++    static_assert(sizeof(CompactFastmemPatch) == 12);
++    std::vector<CompactFastmemPatch> compact_fastmem_patches;
++    bool compact_fastmem_sorted = true;
+     tsl::robin_map<u64, FastmemPatchInfo> fastmem_patch_info;
+     std::set<DoNotFastmemMarker> do_not_fastmem;
+     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
+     FakeCall FastmemCallback(u64 rip);
++    std::optional<FakeCall> LookupCompactFastmemPatch(u64 rip);
++    void EraseFastmemPatchesInRange(u64 range_begin, u64 range_end);
+ 
+     // The compiler is the only writer. Signal/exception handlers traverse only
+     // immutable nodes, published with release/acquire and retained until the
+diff --git a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+index b399295a..541f4588 100644
+--- a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -47,6 +47,9 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
+     if (shared_optimized) {
+         return SharedFastmemCallback(rip_);
+     }
++    if (const auto compact = LookupCompactFastmemPatch(rip_)) {
++        return *compact;
++    }
+ #endif
+     const auto iter = fastmem_patch_info.find(rip_);
+ 

@@ -1,0 +1,1038 @@
+From 55b33ede2078255439f6031c1863ce82ed150607 Mon Sep 17 00:00:00 2001
+From: NEMC-Dev-Runner Maintainers <maintainers@etrnex-studio.org>
+Date: Sun, 27 Dec 2026 23:48:54 +0800
+Subject: [PATCH] x64/direct_ir: 2-way 512 KiB FDT, per-site bimorphic PIC,
+ inline Invariant-TSC CNTPCT and FlatPtr scratch buffers
+
+---
+ .../backend/x64/a64_baseline_cache.inc        |   9 +-
+ .../backend/x64/a64_baseline_emit.inc         |  18 +-
+ src/dynarmic/backend/x64/a64_baseline_jit.inc |   6 +
+ .../backend/x64/a64_baseline_state.inc        |   3 +
+ src/dynarmic/backend/x64/a64_emit_x64.cpp     | 353 ++++++++++++++++--
+ src/dynarmic/backend/x64/a64_emit_x64.h       | 100 ++++-
+ src/dynarmic/backend/x64/a64_jitstate.h       | 153 ++++++++
+ .../backend/x64/a64_memory_address.inc        |  33 +-
+ src/dynarmic/backend/x64/a64_shared_loop.inc  |   3 +-
+ src/dynarmic/backend/x64/a64_shared_state.inc |   5 +-
+ 10 files changed, 623 insertions(+), 60 deletions(-)
+
+diff --git a/src/dynarmic/backend/x64/a64_baseline_cache.inc b/src/dynarmic/backend/x64/a64_baseline_cache.inc
+index 3d217e57..e491c733 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_cache.inc
++++ b/src/dynarmic/backend/x64/a64_baseline_cache.inc
+@@ -32,9 +32,12 @@ BaselineReclamation A64EmitX64::PrepareBaselineEmission(size_t body_size) {
+                 block_descriptors.erase(current);
+             }
+             if (fast_dispatch_table_lookup) {
+-                auto& dispatch = (*fast_dispatch_table_lookup)(allocation.location);
+-                if (dispatch.code_ptr == entrypoint)
+-                    dispatch = {};
++                // NEMC_OVERLAY_HUNK18_BASELINE_CACHE: clear matching way in 2-way FastDispatchSet.
++                auto& set = (*fast_dispatch_table_lookup)(allocation.location);
++                for (auto& way : set.ways) {
++                    if (way.code_ptr == entrypoint)
++                        way = {};
++                }
+             }
+             // Retain no empty patch buckets for evicted descriptors.
+             const auto patch = patch_information.find(location);
+diff --git a/src/dynarmic/backend/x64/a64_baseline_emit.inc b/src/dynarmic/backend/x64/a64_baseline_emit.inc
+index aea9c753..e28877d7 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_emit.inc
++++ b/src/dynarmic/backend/x64/a64_baseline_emit.inc
+@@ -122,10 +122,16 @@ void A64EmitX64::GenBaselineReturn() {
+         // A cold or unsupported target continues directly in its private
+         // baseline block. Never make a frequently used baseline target pay a
+         // C++ lookup merely because its caller has already been optimized.
++        // NEMC_OVERLAY_HUNK18_BASELINE_EMIT: 2-way FDT lookup in shared_indirect_lookup.
+         baseline_slot();
+-        code.cmp(code.qword[code.rdx + offsetof(FastDispatchEntry, location_descriptor)], code.rbp);
++        Xbyak::Label baseline_fdt_way1;
++        code.cmp(code.qword[code.rdx + 0], code.rbp);
++        code.jne(baseline_fdt_way1, code.T_SHORT);
++        code.jmp(code.qword[code.rdx + 8]);
++        code.L(baseline_fdt_way1);
++        code.cmp(code.qword[code.rdx + 16], code.rbp);
+         code.jne(lookup, code.T_NEAR);
+-        code.jmp(code.qword[code.rdx + offsetof(FastDispatchEntry, code_ptr)]);
++        code.jmp(code.qword[code.rdx + 24]);
+     }
+     code.L(lookup);
+     code.LookupBlock();
+@@ -133,8 +139,12 @@ void A64EmitX64::GenBaselineReturn() {
+     code.jne(fill_shared, code.T_NEAR);
+     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+         baseline_slot();
+-        code.mov(code.qword[code.rdx + offsetof(FastDispatchEntry, location_descriptor)], code.rbp);
+-        code.mov(code.qword[code.rdx + offsetof(FastDispatchEntry, code_ptr)], code.rax);
++        code.mov(code.rcx, code.qword[code.rdx + 0]);
++        code.mov(code.r12, code.qword[code.rdx + 8]);
++        code.mov(code.qword[code.rdx + 16], code.rcx);
++        code.mov(code.qword[code.rdx + 24], code.r12);
++        code.mov(code.qword[code.rdx + 0], code.rbp);
++        code.mov(code.qword[code.rdx + 8], code.rax);
+     }
+     code.jmp(code.rax);
+     code.L(fill_shared);
+diff --git a/src/dynarmic/backend/x64/a64_baseline_jit.inc b/src/dynarmic/backend/x64/a64_baseline_jit.inc
+index 8833ced1..28d2b75c 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_jit.inc
++++ b/src/dynarmic/backend/x64/a64_baseline_jit.inc
+@@ -9,6 +9,12 @@
+ 
+     void InitializeBaselineState() {
+         InitializeA64BaselineState(jit_state);
++        const auto& tsc = GetInvariantTscCalibration();
++        if (tsc.valid) {
++            jit_state.tsc_base = tsc.tsc_base;
++            jit_state.tsc_ns_base = tsc.tsc_ns_base;
++            jit_state.tsc_mult_q32 = tsc.tsc_mult_q32;
++        }
+         jit_state.runtime_callbacks = conf.callbacks;
+         jit_state.runtime_config = &conf;
+         jit_state.runtime_tpidr_el0 = conf.tpidr_el0;
+diff --git a/src/dynarmic/backend/x64/a64_baseline_state.inc b/src/dynarmic/backend/x64/a64_baseline_state.inc
+index 4a7dfc9e..e59cac2a 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_state.inc
++++ b/src/dynarmic/backend/x64/a64_baseline_state.inc
+@@ -21,3 +21,6 @@
+     std::array<u64, 8> baseline_memory_saved{};
+     u32 baseline_last_unsupported = 0;
+     u64 baseline_unsupported_executions = 0;
++    u64 tsc_base = 0;
++    u64 tsc_ns_base = 0;
++    u64 tsc_mult_q32 = 0;
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index 0b4c74a1..bdee7552 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -55,7 +55,10 @@ FP::FPCR A64EmitContext::FPCR(bool fpcr_controlled) const {
+ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface,
+                      bool shared_optimized)
+         : EmitX64(code), shared_optimized(shared_optimized), conf(conf), jit_interface{jit_interface}
+-        , fast_dispatch_table(shared_optimized ? nullptr : std::make_unique<FastDispatchEntry[]>(fast_dispatch_table_size))
++        // NEMC_OVERLAY_V030_EMIT: 2-way set-associative FDT (same 512 KiB / 256 KiB footprint).
++        , fast_dispatch_table_set_count(shared_optimized ? 0 : (ComputeFastDispatchTableSize(conf) / 2))
++        , fast_dispatch_table_mask(fast_dispatch_table_set_count ? static_cast<u32>((fast_dispatch_table_set_count - 1) * sizeof(FastDispatchSet)) : 0u)
++        , fast_dispatch_table(fast_dispatch_table_set_count ? std::make_unique<FastDispatchSet[]>(fast_dispatch_table_set_count) : nullptr)
+         , shared_fastmem_buckets(shared_optimized ? std::make_unique<std::atomic<const SharedFastmemRecord*>[]>(shared_fastmem_bucket_count) : nullptr) {
+     if (shared_optimized || !conf.enable_baseline_hot_optimization) {
+         GenMemory128Accessors();
+@@ -101,10 +104,11 @@ void A64EmitX64::PrepareSharedDispatch(IR::Block& block) {
+     shared_static_pc_inst = nullptr;
+     shared_dynamic_pc_inst = nullptr;
+     shared_pc_in_r11 = false;
+-    shared_static_fpcr = shared_optimized;
++    shared_static_fpcr = shared_optimized || !direct_loading_mode;
+     const auto terminal = block.GetTerminal();
+     const bool constant_terminal = boost::get<IR::Term::FastDispatchHint>(&terminal) != nullptr;
+-    if (!shared_optimized)
++    // NEMC_OVERLAY_HUNK10_EMIT_V4: unlock PrepareSharedDispatch (constant ADR/BR static link + r11 PC caching) on post-HUD Direct-IR.
++    if ((!shared_optimized && direct_loading_mode) || A64::LocationDescriptor{block.Location()}.SingleStepping())
+         return;
+     if (!conf.very_verbose_debugging_output && !block.empty()
+         && block.back().GetOpcode() == IR::Opcode::A64SetPC
+@@ -123,7 +127,7 @@ void A64EmitX64::PrepareSharedDispatch(IR::Block& block) {
+             || inst.CausesCPUException() || op == IR::Opcode::CallHostFunction
+             || op == IR::Opcode::A64DataCacheOperationRaised
+             || op == IR::Opcode::A64InstructionCacheOperationRaised
+-            || op == IR::Opcode::A64GetCNTPCT
++            || (op == IR::Opcode::A64GetCNTPCT && !(conf.wall_clock_cntpct && conf.cntfrq_el0 == 1'000'000'000u && GetInvariantTscCalibration().valid))
+             || (op == IR::Opcode::A64InstructionSynchronizationBarrier && conf.hook_isb)) {
+             shared_static_dispatch.reset();
+             shared_static_pc_inst = nullptr;
+@@ -435,7 +439,8 @@ void A64EmitX64::PrepareSharedBranch(IR::Block& block) {
+     shared_check_bit_condition = IR::Cond::AL;
+     shared_branch_flags = false;
+     shared_native_flag_guards.clear();
+-    if (!shared_optimized || conf.enable_cycle_counting || conf.very_verbose_debugging_output)
++    // NEMC_OVERLAY_HUNK10_EMIT_V3: unlock native-flag/check-bit branch selection on post-HUD Direct-IR.
++    if ((!shared_optimized && direct_loading_mode) || conf.enable_cycle_counting || conf.very_verbose_debugging_output)
+         return;
+ 
+     for (auto& inst : block) {
+@@ -500,28 +505,24 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+ 
+     PrepareSharedDispatch(block);
+     shared_block_origin = A64::LocationDescriptor{block.Location()}.PC();
+-    std::vector<HostLoc> gpr_order = [this] {
+-        std::vector<HostLoc> gprs{any_gpr};
+-        if (conf.page_table || UseCachedSP()) {
+-            gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R14));
+-        }
+-        if (UseCachedFP() || (conf.fastmem_pointer && (*conf.fastmem_pointer != 0 || !conf.optimize_zero_base_fastmem))) {
+-            gprs.erase(std::find(gprs.begin(), gprs.end(), HostLoc::R13));
+-        }
+-        return gprs;
+-    }();
+-
+-    PrepareSharedLoop(block, gpr_order);
++    scratch_gpr_order.assign(any_gpr.begin(), any_gpr.end());
++    if (conf.page_table || UseCachedSP()) {
++        scratch_gpr_order.erase(std::find(scratch_gpr_order.begin(), scratch_gpr_order.end(), HostLoc::R14));
++    }
++    if (UseCachedFP() || (conf.fastmem_pointer && (*conf.fastmem_pointer != 0 || !conf.optimize_zero_base_fastmem))) {
++        scratch_gpr_order.erase(std::find(scratch_gpr_order.begin(), scratch_gpr_order.end(), HostLoc::R13));
++    }
++    PrepareSharedLoop(block, scratch_gpr_order);
+     PrepareSharedBranch(block);
+     PrepareSharedMemoryAddresses(block);
+-    RegAlloc reg_alloc{code, std::move(gpr_order), any_xmm};
++    std::vector<HostLoc> gpr_order_copy(scratch_gpr_order.begin(), scratch_gpr_order.end());
++    RegAlloc reg_alloc{code, std::move(gpr_order_copy), any_xmm};
+     A64EmitContext ctx{conf, reg_alloc, block};
+ 
+     // Start emitting.
+     code.align();
+     const u8* const entrypoint = code.getCurr();
+-    if (shared_optimized)
+-        EmitSharedLoopEntry();
++    EmitSharedLoopEntry();
+ 
+     ASSERT(block.GetCondition() == IR::Cond::AL);
+ 
+@@ -616,10 +617,19 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+         PerfMapRegister(entrypoint, entrypoint + size, LocationDescriptorToFriendlyName(descriptor));
+         return BlockDescriptor{entrypoint, size};
+     }
+-    const A64::LocationDescriptor end_location{block.EndLocation()};
+-
+-    const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
+-    block_ranges.AddRange(range, descriptor);
++    if (!pending_block_ranges.empty()) {
++        for (const auto& [first, last] : pending_block_ranges) {
++            if (last >= first) {
++                block_ranges.AddRange(boost::icl::discrete_interval<u64>::closed(first, last), descriptor);
++            }
++        }
++        pending_block_ranges.clear();
++    } else {
++        const A64::LocationDescriptor end_location{block.EndLocation()};
++        const u64 range_end = (end_location.PC() > descriptor.PC()) ? (end_location.PC() - 1) : (descriptor.PC() + 3);
++        const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), range_end);
++        block_ranges.AddRange(range, descriptor);
++    }
+ 
+     return RegisterBlock(descriptor, entrypoint, size);
+ }
+@@ -648,7 +658,20 @@ void A64EmitX64::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescript
+ 
+ void A64EmitX64::ClearFastDispatchTable() {
+     if (fast_dispatch_table && conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+-        std::fill_n(fast_dispatch_table.get(), fast_dispatch_table_size, FastDispatchEntry{});
++        std::fill_n(fast_dispatch_table.get(), fast_dispatch_table_set_count, FastDispatchSet{});
++    }
++}
++
++void A64EmitX64::UpdateFastDispatchEntry(IR::LocationDescriptor location, CodePtr new_ep) {
++    if (!fast_dispatch_table || !fast_dispatch_table_lookup ||
++        !conf.HasOptimization(OptimizationFlag::FastDispatch)) {
++        return;
++    }
++    auto& set = (*fast_dispatch_table_lookup)(location.Value());
++    for (auto& way : set.ways) {
++        if (way.location_descriptor == location.Value()) {
++            way.code_ptr = new_ep;
++        }
+     }
+ }
+ 
+@@ -667,6 +690,7 @@ void A64EmitX64::GenTerminalHandlers() {
+     };
+ 
+     Xbyak::Label fast_dispatch_cache_miss, rsb_cache_miss;
++    Xbyak::Label fast_dispatch_cache_miss_r11, rsb_cache_miss_r11, r11_halt_exit, r11_return_exit;
+ 
+     code.align();
+     terminal_handler_pop_rsb_hint = code.getCurr<const void*>();
+@@ -697,16 +721,26 @@ void A64EmitX64::GenTerminalHandlers() {
+         }
+         code.and_(ebp, fast_dispatch_table_mask);
+         code.lea(rbp, ptr[r12 + rbp]);
+-        code.cmp(rbx, qword[rbp + offsetof(FastDispatchEntry, location_descriptor)]);
++        Xbyak::Label fdt_check_way1;
++        code.cmp(rbx, qword[rbp + 0]);
++        code.jne(fdt_check_way1, code.T_SHORT);
++        code.jmp(ptr[rbp + 8]);
++        code.L(fdt_check_way1);
++        code.cmp(rbx, qword[rbp + 16]);
+         code.jne(fast_dispatch_cache_miss);
+-        code.jmp(ptr[rbp + offsetof(FastDispatchEntry, code_ptr)]);
++        code.jmp(ptr[rbp + 24]);
+         code.L(fast_dispatch_cache_miss);
+         code.LookupBlock();
+         Xbyak::Label shared_fill, dispatch;
+         code.cmp(byte[r15 + offsetof(A64JitState, last_lookup_is_shared)], 0);
+         code.jne(shared_fill, code.T_NEAR);
+-        code.mov(qword[rbp + offsetof(FastDispatchEntry, location_descriptor)], rbx);
+-        code.mov(ptr[rbp + offsetof(FastDispatchEntry, code_ptr)], rax);
++        // 2-way MRU shift: Way 0 -> Way 1, store (rbx, rax) into Way 0.
++        code.mov(rcx, qword[rbp + 0]);
++        code.mov(rdx, qword[rbp + 8]);
++        code.mov(qword[rbp + 16], rcx);
++        code.mov(qword[rbp + 24], rdx);
++        code.mov(qword[rbp + 0], rbx);
++        code.mov(ptr[rbp + 8], rax);
+         code.jmp(dispatch, code.T_NEAR);
+         code.L(shared_fill);
+         if (conf.shared_code_cache && conf.enable_baseline_hot_optimization)
+@@ -716,7 +750,7 @@ void A64EmitX64::GenTerminalHandlers() {
+         PerfMapRegister(terminal_handler_fast_dispatch_hint, code.getCurr(), "a64_terminal_handler_fast_dispatch_hint");
+ 
+         code.align();
+-        fast_dispatch_table_lookup = code.getCurr<FastDispatchEntry& (*)(u64)>();
++        fast_dispatch_table_lookup = code.getCurr<FastDispatchSet& (*)(u64)>();
+         code.mov(code.ABI_PARAM2, reinterpret_cast<u64>(fast_dispatch_table.get()));
+         if (code.HasHostFeature(HostFeature::SSE42)) {
+             code.crc32(code.ABI_PARAM1, code.ABI_PARAM2);
+@@ -726,7 +760,114 @@ void A64EmitX64::GenTerminalHandlers() {
+         code.ret();
+         PerfMapRegister(fast_dispatch_table_lookup, code.getCurr(), "a64_fast_dispatch_table_lookup");
+ 
++        code.align();
++        terminal_handler_fast_dispatch_hint_r11 = code.getCurr<const void*>();
++        code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
++        code.jne(r11_halt_exit, code.T_NEAR);
++        if (conf.enable_cycle_counting) {
++            code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
++            code.jle(r11_halt_exit, code.T_NEAR);
++        }
++        code.mov(rcx, A64::LocationDescriptor::pc_mask);
++        code.and_(rcx, r11);
++        code.mov(ebx, dword[r15 + offsetof(A64JitState, fpcr)]);
++        code.and_(ebx, A64::LocationDescriptor::fpcr_mask);
++        code.shl(rbx, A64::LocationDescriptor::fpcr_shift);
++        code.or_(rbx, rcx);
++        code.L(rsb_cache_miss_r11);
++        code.mov(r12, reinterpret_cast<u64>(fast_dispatch_table.get()));
++        code.mov(rbp, rbx);
++        if (code.HasHostFeature(HostFeature::SSE42)) {
++            code.crc32(rbp, r12);
++        }
++        code.and_(ebp, fast_dispatch_table_mask);
++        code.lea(rbp, ptr[r12 + rbp]);
++        Xbyak::Label fdt_r11_check_way1;
++        code.cmp(rbx, qword[rbp + 0]);
++        code.jne(fdt_r11_check_way1, code.T_SHORT);
++        code.jmp(ptr[rbp + 8]);
++        code.L(fdt_r11_check_way1);
++        code.cmp(rbx, qword[rbp + 16]);
++        code.jne(fast_dispatch_cache_miss_r11);
++        code.jmp(ptr[rbp + 24]);
++        code.L(fast_dispatch_cache_miss_r11);
++        code.mov(qword[r15 + offsetof(A64JitState, pc)], r11);
++        code.jmp(fast_dispatch_cache_miss, code.T_NEAR);
++        PerfMapRegister(terminal_handler_fast_dispatch_hint_r11, code.getCurr(), "a64_terminal_handler_fast_dispatch_hint_r11");
++
++        // NEMC_OVERLAY_HUNK19_PIC_RESOLVE: Data-driven per-site PIC miss helper (W^X & ClearCache-safe).
++        // Inputs: r11=guest PC, rbx=location_descriptor, r10=&shared_dispatch_cache[slot], [rsp]=ret to `jmp rax`.
++        code.align();
++        direct_pic_miss_resolve_r11 = code.getCurr<const void*>();
++        code.mov(r12, reinterpret_cast<u64>(fast_dispatch_table.get()));
++        code.mov(rbp, rbx);
++        if (code.HasHostFeature(HostFeature::SSE42)) {
++            code.crc32(rbp, r12);
++        }
++        code.and_(ebp, fast_dispatch_table_mask);
++        code.lea(rbp, ptr[r12 + rbp]);
++        Xbyak::Label pic_fdt_way1, pic_fdt_hit, pic_fdt_miss;
++        code.cmp(rbx, qword[rbp + 0]);
++        code.jne(pic_fdt_way1, code.T_SHORT);
++        code.mov(rax, qword[rbp + 8]);
++        code.jmp(pic_fdt_hit, code.T_SHORT);
++        code.L(pic_fdt_way1);
++        code.cmp(rbx, qword[rbp + 16]);
++        code.jne(pic_fdt_miss, code.T_SHORT);
++        code.mov(rax, qword[rbp + 24]);
++        code.L(pic_fdt_hit);
++        code.mov(ecx, dword[r10 + offsetof(A64JitState::SharedDispatchCacheEntry, replacement)]);
++        code.xor_(dword[r10 + offsetof(A64JitState::SharedDispatchCacheEntry, replacement)],
++                  u32(sizeof(A64JitState::SharedDispatchCacheEntry)));
++        code.mov(qword[r10 + rcx + offsetof(A64JitState::SharedDispatchCacheEntry, location)], rbx);
++        code.mov(qword[r10 + rcx + offsetof(A64JitState::SharedDispatchCacheEntry, entrypoint)], rax);
++        code.ret();
++        code.L(pic_fdt_miss);
++        // Pop and discard JIT return address so RSP matches RunCode's Win64 aligned frame and
++        // we never return into a JIT block that LookupBlock/ClearCache might invalidate.
++        code.add(rsp, 8);
++        code.mov(qword[r15 + offsetof(A64JitState, pc)], r11);
++        code.jmp(fast_dispatch_cache_miss, code.T_NEAR);
++        PerfMapRegister(direct_pic_miss_resolve_r11, code.getCurr(), "a64_direct_pic_miss_resolve_r11");
++    }
++
++    code.align();
++    terminal_handler_pop_rsb_hint_r11 = code.getCurr<const void*>();
++    code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
++    code.jne(r11_halt_exit, code.T_NEAR);
++    if (conf.enable_cycle_counting) {
++        code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
++        code.jle(r11_halt_exit, code.T_NEAR);
+     }
++    code.mov(rcx, A64::LocationDescriptor::pc_mask);
++    code.and_(rcx, r11);
++    code.mov(ebx, dword[r15 + offsetof(A64JitState, fpcr)]);
++    code.and_(ebx, A64::LocationDescriptor::fpcr_mask);
++    code.shl(rbx, A64::LocationDescriptor::fpcr_shift);
++    code.or_(rbx, rcx);
++    code.mov(eax, dword[r15 + offsetof(A64JitState, rsb_ptr)]);
++    code.sub(eax, 1);
++    code.and_(eax, u32(A64JitState::RSBPtrMask));
++    code.mov(dword[r15 + offsetof(A64JitState, rsb_ptr)], eax);
++    code.cmp(rbx, qword[r15 + offsetof(A64JitState, rsb_location_descriptors) + rax * sizeof(u64)]);
++    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
++        code.jne(rsb_cache_miss_r11, code.T_NEAR);
++    } else {
++        code.jne(r11_return_exit, code.T_NEAR);
++    }
++    code.mov(rax, qword[r15 + offsetof(A64JitState, rsb_codeptrs) + rax * sizeof(u64)]);
++    code.mov(rdx, reinterpret_cast<u64>(code.GetReturnFromRunCodeAddress()));
++    code.cmp(rax, rdx);
++    code.je(r11_return_exit, code.T_NEAR);
++    code.jmp(rax);
++    code.L(r11_halt_exit);
++    direct_r11_halt_exit = code.getCurr<const void*>();
++    code.mov(qword[r15 + offsetof(A64JitState, pc)], r11);
++    code.ForceReturnFromRunCode();
++    code.L(r11_return_exit);
++    code.mov(qword[r15 + offsetof(A64JitState, pc)], r11);
++    code.ReturnFromRunCode();
++    PerfMapRegister(terminal_handler_pop_rsb_hint_r11, code.getCurr(), "a64_terminal_handler_pop_rsb_hint_r11");
+ }
+ 
+ 
+@@ -780,7 +921,7 @@ void A64EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
+ 
+ void A64EmitX64::EmitSharedTraceCheck(A64EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+-    ASSERT(shared_optimized && !conf.enable_cycle_counting);
++    ASSERT(!conf.enable_cycle_counting);
+     const IR::LocationDescriptor target{args[0].GetImmediateU64()};
+     const auto exit = GenSharedLabel();
+     if (inst->GetOpcode() == IR::Opcode::A64TraceCheckCond) {
+@@ -823,7 +964,11 @@ void A64EmitX64::EmitSharedTraceCheck(A64EmitContext& ctx, IR::Inst* inst) {
+         code.L(*exit);
+         // The continuation's PC and retained-register metadata do not apply
+         // to this edge. All architectural state is eager at the guard.
+-        EmitSharedLink(target, initial, single_step, SharedLinkState::EagerGuard);
++        if (shared_optimized) {
++            EmitSharedLink(target, initial, single_step, SharedLinkState::EagerGuard);
++        } else {
++            EmitTerminalImpl(IR::Term::LinkBlock{target}, initial, single_step);
++        }
+     });
+ }
+ 
+@@ -1232,6 +1377,23 @@ void A64EmitX64::EmitA64GetCNTFRQ(A64EmitContext& ctx, IR::Inst* inst) {
+ }
+ 
+ void A64EmitX64::EmitA64GetCNTPCT(A64EmitContext& ctx, IR::Inst* inst) {
++    if (conf.wall_clock_cntpct && conf.cntfrq_el0 == 1'000'000'000u && GetInvariantTscCalibration().valid) {
++        // NEMC_OVERLAY_HUNK20_INLINE_RDTSC: calibrated invariant-TSC (~8-10ns vs ~60ns HostCall).
++        const Xbyak::Reg64 lo = ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
++        const Xbyak::Reg64 hi = ctx.reg_alloc.ScratchGpr(HostLoc::RDX);
++        const Xbyak::Reg64 zero = ctx.reg_alloc.ScratchGpr();
++        code.rdtsc();
++        code.shl(hi, 32);
++        code.or_(lo, hi);
++        code.xor_(zero.cvt32(), zero.cvt32());
++        code.sub(lo, qword[r15 + offsetof(A64JitState, tsc_base)]);
++        code.cmovb(lo, zero);
++        code.mul(qword[r15 + offsetof(A64JitState, tsc_mult_q32)]);
++        code.shrd(lo, hi, u8(32));
++        code.add(lo, qword[r15 + offsetof(A64JitState, tsc_ns_base)]);
++        ctx.reg_alloc.DefineValue(inst, lo);
++        return;
++    }
+     ctx.reg_alloc.HostCall(inst);
+     if (!conf.wall_clock_cntpct) {
+         code.UpdateTicks();
+@@ -1336,11 +1498,50 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescri
+     }
+ }
+ 
++void A64EmitX64::SetPendingBlockRanges(const std::vector<u64>& pcs) {
++    pending_block_ranges.clear();
++    if (pcs.empty()) return;
++    std::vector<u64> sorted = pcs;
++    std::sort(sorted.begin(), sorted.end());
++    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
++    for (const u64 pc : sorted) {
++        if (!pending_block_ranges.empty() && pending_block_ranges.back().second + 1 == pc) {
++            pending_block_ranges.back().second = pc + 3;
++        } else {
++            pending_block_ranges.emplace_back(pc, pc + 3);
++        }
++    }
++}
++
+ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+     if (shared_optimized) {
+         EmitSharedLink(terminal.next, initial_location, is_single_step);
+         return;
+     }
++    const bool has_loop_state = shared_loop_flags ||
++        std::any_of(shared_loop_registers.begin(), shared_loop_registers.end(),
++                    [](const auto& r) { return r.has_value(); });
++    if (has_loop_state) {
++        if (terminal.next == initial_location && !is_single_step &&
++            conf.HasOptimization(OptimizationFlag::BlockLinking)) {
++            Xbyak::Label loop_exit;
++            code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
++            code.jne(loop_exit, code.T_NEAR);
++            if (conf.enable_cycle_counting) {
++                code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
++                code.jle(loop_exit, code.T_NEAR);
++            }
++            ASSERT(shared_block_entrypoint);
++            code.jmp(shared_block_entrypoint);
++            code.L(loop_exit);
++            EmitSharedLoopFlush();
++            code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
++            code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
++            code.ForceReturnFromRunCode();
++            return;
++        }
++        EmitSharedLoopFlush();
++    }
+     if (!conf.HasOptimization(OptimizationFlag::BlockLinking) || is_single_step) {
+         code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
+         code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
+@@ -1378,6 +1579,30 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
+         EmitSharedLink(terminal.next, initial_location, is_single_step);
+         return;
+     }
++    const bool has_loop_state = shared_loop_flags ||
++        std::any_of(shared_loop_registers.begin(), shared_loop_registers.end(),
++                    [](const auto& r) { return r.has_value(); });
++    if (has_loop_state) {
++        if (terminal.next == initial_location && !is_single_step &&
++            conf.HasOptimization(OptimizationFlag::BlockLinking)) {
++            Xbyak::Label loop_exit;
++            code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
++            code.jne(loop_exit, code.T_NEAR);
++            if (conf.enable_cycle_counting) {
++                code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
++                code.jle(loop_exit, code.T_NEAR);
++            }
++            ASSERT(shared_block_entrypoint);
++            code.jmp(shared_block_entrypoint);
++            code.L(loop_exit);
++            EmitSharedLoopFlush();
++            code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
++            code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
++            code.ForceReturnFromRunCode();
++            return;
++        }
++        EmitSharedLoopFlush();
++    }
+     if (!conf.HasOptimization(OptimizationFlag::BlockLinking) || is_single_step) {
+         code.mov(rax, A64::LocationDescriptor{terminal.next}.PC());
+         code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
+@@ -1399,11 +1624,12 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor i
+         return;
+     }
+     if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) || is_single_step) {
++        EmitSharedPCFlush();
+         code.ReturnFromRunCode();
+         return;
+     }
+ 
+-    code.jmp(terminal_handler_pop_rsb_hint);
++    code.jmp(shared_pc_in_r11 ? terminal_handler_pop_rsb_hint_r11 : terminal_handler_pop_rsb_hint);
+ }
+ 
+ void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescriptor initial_location, bool is_single_step) {
+@@ -1414,12 +1640,64 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescri
+             EmitSharedIndirect(initial_location, is_single_step);
+         return;
+     }
++    if (shared_static_dispatch) {
++        EmitTerminalImpl(IR::Term::LinkBlock{*shared_static_dispatch}, initial_location, is_single_step);
++        return;
++    }
+     if (!conf.HasOptimization(OptimizationFlag::FastDispatch) || is_single_step) {
++        EmitSharedPCFlush();
+         code.ReturnFromRunCode();
+         return;
+     }
++    if (!direct_loading_mode && !conf.enable_baseline_hot_optimization &&
++        !conf.recompile_on_fastmem_failure && direct_pic_miss_resolve_r11 && direct_r11_halt_exit) {
++        EmitSharedLoopFlush();
++        const u64 source = initial_location.Value();
++        const auto slot = (((source >> 2) ^ (source >> 12) ^ (source >> 32))
++            & (A64JitState::SharedDispatchCacheSize / 2 - 1)) * 2;
++        const auto offset = offsetof(A64JitState, shared_dispatch_cache)
++            + slot * sizeof(A64JitState::SharedDispatchCacheEntry);
++        if (!shared_pc_in_r11) {
++            code.mov(r11, qword[r15 + offsetof(A64JitState, pc)]);
++        }
++        code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
++        code.jne(direct_r11_halt_exit);
++        if (conf.enable_cycle_counting) {
++            code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
++            code.jle(direct_r11_halt_exit);
++        }
++        code.mov(rbx, r11);
++        code.shl(rbx, 8);
++        code.shr(rbx, 8);
++        if (shared_static_fpcr) {
++            const u64 fpcr = initial_location.Value() &
++                (u64(A64::LocationDescriptor::fpcr_mask) << A64::LocationDescriptor::fpcr_shift);
++            if (fpcr != 0) {
++                code.mov(rcx, fpcr);
++                code.or_(rbx, rcx);
++            }
++        } else {
++            code.mov(ecx, dword[r15 + offsetof(A64JitState, fpcr)]);
++            code.and_(ecx, A64::LocationDescriptor::fpcr_mask);
++            code.shl(rcx, A64::LocationDescriptor::fpcr_shift);
++            code.or_(rbx, rcx);
++        }
++        Xbyak::Label check_way1, pic_miss;
++        code.cmp(qword[r15 + offset + 0], rbx);
++        code.jne(check_way1, code.T_SHORT);
++        code.jmp(qword[r15 + offset + 8]);
++        code.L(check_way1);
++        code.cmp(qword[r15 + offset + 32], rbx);
++        code.jne(pic_miss, code.T_SHORT);
++        code.jmp(qword[r15 + offset + 40]);
++        code.L(pic_miss);
++        code.lea(r10, ptr[r15 + offset]);
++        code.call(direct_pic_miss_resolve_r11);
++        code.jmp(rax);
++        return;
++    }
+ 
+-    code.jmp(terminal_handler_fast_dispatch_hint);
++    code.jmp(shared_pc_in_r11 ? terminal_handler_fast_dispatch_hint_r11 : terminal_handler_fast_dispatch_hint);
+ }
+ 
+ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+@@ -1509,7 +1787,12 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
+     // Covers both range invalidation and fastmem fault-driven recompilation.
+     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+         code.DisableWriting();
+-        (*fast_dispatch_table_lookup)(location.Value()) = {};
++        auto& set = (*fast_dispatch_table_lookup)(location.Value());
++        for (auto& way : set.ways) {
++            if (way.location_descriptor == location.Value()) {
++                way = {};
++            }
++        }
+         code.EnableWriting();
+     }
+ }
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
+index daecf22c..b886f551 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.h
++++ b/src/dynarmic/backend/x64/a64_emit_x64.h
+@@ -56,6 +56,26 @@ public:
+      * @note block is modified.
+      */
+     BlockDescriptor Emit(IR::Block& block);
++    void SetPendingBlockRanges(const std::vector<u64>& pcs);
++    void SetDirectLoadingMode(bool loading) noexcept { direct_loading_mode = loading; }
++    void UpdateFastDispatchEntry(IR::LocationDescriptor location, CodePtr new_ep);
++    u32 GetPatchFanIn(u64 loc) const noexcept {
++        const auto it = patch_information.find(IR::LocationDescriptor{loc});
++        if (it == patch_information.end()) return 0u;
++        const auto& pi = it->second;
++        return static_cast<u32>(pi.jg.size() + pi.jz.size() + pi.jmp.size() + pi.mov_rcx.size());
++    }
++    void CollectFastDispatchLocations(tsl::robin_set<u64>& out) const {
++        if (!fast_dispatch_table) return;
++        for (size_t i = 0; i < fast_dispatch_table_set_count; ++i) {
++            for (size_t w = 0; w < 2; ++w) {
++                const u64 ld = fast_dispatch_table[i].ways[w].location_descriptor;
++                if (ld != 0xFFFF'FFFF'FFFF'FFFFull && fast_dispatch_table[i].ways[w].code_ptr != nullptr) {
++                    out.insert(ld);
++                }
++            }
++        }
++    }
+     // Register source-owned mutable link data; generated branch bytes remain
+     // immutable and the cache updates only the pointed-to atomic cell.
+     void SetSharedLinkResolver(std::function<void(u64, std::atomic<const void*>*, const void*)> resolver) {
+@@ -88,6 +108,8 @@ protected:
+     const A64::UserConfig conf;
+     A64::Jit* jit_interface;
+     BlockRangeInformation<u64> block_ranges;
++    std::vector<std::pair<u64, u64>> pending_block_ranges;
++    bool direct_loading_mode = false;
+     u64 fastmem_invalidated_blocks = 0;
+ 
+     struct FastDispatchEntry {
+@@ -95,11 +117,21 @@ protected:
+         const void* code_ptr = nullptr;
+     };
+     static_assert(sizeof(FastDispatchEntry) == 0x10);
+-    static constexpr u64 fast_dispatch_table_mask = 0xFFFFF0;
+-    static constexpr size_t fast_dispatch_table_size = 0x100000;
++    // NEMC_OVERLAY_HUNK10_FDT_L2 NEMC_OVERLAY_HUNK18_2WAY_FDT: 2-way set-associative FDT (512 KiB = 16k sets x 2 ways, 32 B/set).
++    struct FastDispatchSet {
++        FastDispatchEntry ways[2];
++    };
++    static_assert(sizeof(FastDispatchSet) == 0x20);
++    static constexpr size_t ComputeFastDispatchTableSize(const A64::UserConfig& c) noexcept {
++        if (c.enable_baseline_hot_optimization) return 0x4000u;
++        if (c.code_cache_size <= 8u * 1024u * 1024u) return 0x4000u;
++        return 0x8000u;
++    }
++    const size_t fast_dispatch_table_set_count;
++    const u32 fast_dispatch_table_mask;
+     // Shared emitters tail-dispatch through the executing thread's prelude and
+     // therefore need no private 16 MiB dispatch table of their own.
+-    std::unique_ptr<FastDispatchEntry[]> fast_dispatch_table;
++    std::unique_ptr<FastDispatchSet[]> fast_dispatch_table;
+     void ClearFastDispatchTable();
+ 
+     void (*memory_read_128)() = nullptr;
+@@ -114,7 +146,11 @@ protected:
+ 
+     const void* terminal_handler_pop_rsb_hint = nullptr;
+     const void* terminal_handler_fast_dispatch_hint = nullptr;
+-    FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
++    const void* terminal_handler_pop_rsb_hint_r11 = nullptr;
++    const void* terminal_handler_fast_dispatch_hint_r11 = nullptr;
++    const void* direct_pic_miss_resolve_r11 = nullptr;
++    const void* direct_r11_halt_exit = nullptr;
++    FastDispatchSet& (*fast_dispatch_table_lookup)(u64) = nullptr;
+     void GenTerminalHandlers();
+     void GenBaselineReturn();
+     const void* baseline_return = nullptr;
+@@ -213,11 +249,55 @@ protected:
+     void EmitSharedLoopEntry();
+     void EmitSharedLoopFlush();
+     const void* EmitSharedMemoryCallback(const void* callback);
+-    // Single-use base+disp32 addresses fold into fastmem operands. SP/X29 values
+-    // used only by memory can share their stable cached host register.
+-    tsl::robin_map<const IR::Inst*, s32> shared_memory_addresses;
+-    tsl::robin_map<const IR::Inst*, HostLoc> shared_memory_cached_values;
+-    tsl::robin_map<const IR::Inst*, HostLoc> shared_memory_cached_accesses;
++    // NEMC_OVERLAY_HUNK14_FLAT (J-A5): Reusable zero-alloc flat containers for PrepareShared* hot paths.
++    template<typename K, typename V>
++    struct FlatPtrMap {
++        std::vector<std::pair<K, V>> entries;
++        void clear() noexcept { entries.clear(); }
++        bool empty() const noexcept { return entries.empty(); }
++        auto begin() noexcept { return entries.begin(); }
++        auto end() noexcept { return entries.end(); }
++        auto begin() const noexcept { return entries.begin(); }
++        auto end() const noexcept { return entries.end(); }
++        auto find(K key) const noexcept {
++            for (auto it = entries.begin(); it != entries.end(); ++it) {
++                if (it->first == key) return it;
++            }
++            return entries.end();
++        }
++        bool contains(K key) const noexcept { return find(key) != entries.end(); }
++        void emplace(K key, V value) {
++            for (auto& kv : entries) {
++                if (kv.first == key) { kv.second = std::move(value); return; }
++            }
++            entries.emplace_back(key, std::move(value));
++        }
++    };
++    template<typename K>
++    struct FlatPtrSet {
++        std::vector<K> entries;
++        void clear() noexcept { entries.clear(); }
++        bool empty() const noexcept { return entries.empty(); }
++        bool contains(K key) const noexcept {
++            for (K v : entries) {
++                if (v == key) return true;
++            }
++            return false;
++        }
++        void insert(K key) {
++            if (!contains(key)) entries.push_back(key);
++        }
++    };
++    struct CachedBaseConsumers {
++        const IR::Inst* base = nullptr;
++        std::vector<const IR::Inst*> consumers;
++    };
++    FlatPtrMap<const IR::Inst*, s32> shared_memory_addresses;
++    FlatPtrMap<const IR::Inst*, HostLoc> shared_memory_cached_values;
++    FlatPtrMap<const IR::Inst*, HostLoc> shared_memory_cached_accesses;
++    FlatPtrSet<const IR::Inst*> scratch_ordinary_memory;
++    std::vector<CachedBaseConsumers> scratch_cached_bases;
++    std::vector<HostLoc> scratch_gpr_order;
+     void PrepareSharedMemoryAddresses(IR::Block& block);
+     bool EmitSharedMemoryAddress(A64EmitContext& ctx, IR::Inst* inst);
+     Xbyak::Reg64 UseSharedMemoryAddress(A64EmitContext& ctx, IR::Inst* inst, Argument& address);
+@@ -228,7 +308,7 @@ protected:
+     IR::Inst* shared_check_bit_producer = nullptr;
+     IR::Cond shared_check_bit_condition = IR::Cond::AL;
+     bool shared_branch_flags = false;
+-    std::set<const IR::Inst*> shared_native_flag_guards;
++    FlatPtrSet<const IR::Inst*> shared_native_flag_guards;
+     void PrepareSharedBranch(IR::Block& block);
+     void EmitSharedCheckBit(A64EmitContext& ctx, IR::Inst* inst);
+ 
+diff --git a/src/dynarmic/backend/x64/a64_jitstate.h b/src/dynarmic/backend/x64/a64_jitstate.h
+index e68ed006..965c5447 100644
+--- a/src/dynarmic/backend/x64/a64_jitstate.h
++++ b/src/dynarmic/backend/x64/a64_jitstate.h
+@@ -5,8 +5,17 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <chrono>
++#include <utility>
++#if defined(_MSC_VER)
++#    include <intrin.h>
++#elif defined(__x86_64__) || defined(__i386__)
++#    include <cpuid.h>
++#    include <x86intrin.h>
++#endif
+ 
+ #include <mcl/stdint.hpp>
+ 
+@@ -88,4 +97,148 @@ struct A64JitState {
+ 
+ using CodePtr = const void*;
+ 
++// NEMC_OVERLAY_HUNK20_TSC_CAL_V2: One-time invariant-TSC calibration anchored to steady_clock::now().
++struct InvariantTscCalibration {
++    bool valid = false;
++    u64 tsc_base = 0;
++    u64 tsc_ns_base = 0;
++    u64 tsc_mult_q32 = 0;
++};
++
++inline const InvariantTscCalibration& GetInvariantTscCalibration() noexcept {
++    static const InvariantTscCalibration cal = []() -> InvariantTscCalibration {
++#if defined(_MSC_VER) || defined(__x86_64__) || defined(__i386__)
++        u32 max_basic = 0;
++        u32 max_ext = 0;
++        u32 ext_edx = 0;
++        u32 leaf15_denom = 0;
++        u32 leaf15_numer = 0;
++        u32 leaf15_crystal_hz = 0;
++#    if defined(_MSC_VER)
++        int regs[4]{};
++        __cpuid(regs, 0);
++        max_basic = static_cast<u32>(regs[0]);
++        if (max_basic >= 0x15u) {
++            __cpuid(regs, 0x15);
++            leaf15_denom = static_cast<u32>(regs[0]);
++            leaf15_numer = static_cast<u32>(regs[1]);
++            leaf15_crystal_hz = static_cast<u32>(regs[2]);
++        }
++        __cpuid(regs, static_cast<int>(0x80000000u));
++        max_ext = static_cast<u32>(regs[0]);
++        if (max_ext >= 0x80000007u) {
++            __cpuid(regs, static_cast<int>(0x80000007u));
++            ext_edx = static_cast<u32>(regs[3]);
++        }
++#    else
++        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
++        if (__get_cpuid(0u, &eax, &ebx, &ecx, &edx)) {
++            max_basic = eax;
++        }
++        if (max_basic >= 0x15u && __get_cpuid(0x15u, &eax, &ebx, &ecx, &edx)) {
++            leaf15_denom = eax;
++            leaf15_numer = ebx;
++            leaf15_crystal_hz = ecx;
++        }
++        if (__get_cpuid(0x80000000u, &eax, &ebx, &ecx, &edx)) {
++            max_ext = eax;
++        }
++        if (max_ext >= 0x80000007u && __get_cpuid(0x80000007u, &eax, &ebx, &ecx, &edx)) {
++            ext_edx = edx;
++        }
++#    endif
++        if (max_ext < 0x80000007u || (ext_edx & (1u << 8)) == 0u) {
++            return {};
++        }
++        struct TscSample {
++            u64 tsc = 0;
++            u64 ns = 0;
++            u64 span = ~u64{0};
++        };
++        constexpr u64 kMaxCleanSpanCycles = 2000ull;
++        auto sample = []() -> TscSample {
++            TscSample best{};
++            for (int k = 0; k < 16; ++k) {
++                _mm_lfence();
++                const u64 t0 = __rdtsc();
++                const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                    std::chrono::steady_clock::now().time_since_epoch()).count());
++                _mm_lfence();
++                const u64 t1 = __rdtsc();
++                const u64 span = (t1 >= t0) ? (t1 - t0) : ~u64{0};
++                if (span < best.span) {
++                    best.span = span;
++                    best.tsc = t0 + (span >> 1);
++                    best.ns = ns;
++                }
++                if (best.span <= kMaxCleanSpanCycles && k >= 2) {
++                    break;
++                }
++            }
++            return best;
++        };
++
++        // 1. Prefer exact CPUID.15H nominal crystal frequency ratio when reported non-zero.
++        if (leaf15_denom != 0u && leaf15_numer != 0u && leaf15_crystal_hz != 0u) {
++            const u64 tsc_hz = (static_cast<u64>(leaf15_crystal_hz) * static_cast<u64>(leaf15_numer) +
++                                (static_cast<u64>(leaf15_denom) >> 1)) / static_cast<u64>(leaf15_denom);
++            if (tsc_hz >= 500'000'000ull && tsc_hz <= 10'000'000'000ull) {
++                const u64 mult_q32 = ((u64{1'000'000'000} << 32) + (tsc_hz >> 1)) / tsc_hz;
++                if (mult_q32 != 0) {
++                    const TscSample anchor = sample();
++                    if (anchor.span <= kMaxCleanSpanCycles * 4ull) {
++                        return InvariantTscCalibration{true, anchor.tsc, anchor.ns, mult_q32};
++                    }
++                }
++            }
++        }
++
++        // 2. Fallback: calibrate over 3 x 10 ms (~30 ms) rejecting high-span jittered reads,
++        //    taking the median ratio and falling back to Host GetCNTPCT() if variance > 0.02%.
++        std::array<u64, 3> mults{};
++        std::size_t valid_intervals = 0;
++        TscSample prev = sample();
++        TscSample latest = prev;
++        for (int iter = 0; iter < 5 && valid_intervals < 3; ++iter) {
++            if (prev.span > kMaxCleanSpanCycles) {
++                prev = sample();
++                if (prev.span > kMaxCleanSpanCycles) continue;
++            }
++            const auto spin_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
++            while (std::chrono::steady_clock::now() < spin_end) {
++                _mm_pause();
++            }
++            const TscSample cur = sample();
++            if (cur.span > kMaxCleanSpanCycles) {
++                prev = sample();
++                continue;
++            }
++            if (cur.tsc > prev.tsc && cur.ns > prev.ns) {
++                const u64 dtsc = cur.tsc - prev.tsc;
++                const u64 dns = cur.ns - prev.ns;
++                if (dns > 0 && dns < (u64{1} << 31) && dtsc >= (dns / 2) && dtsc <= (dns * 10)) {
++                    const u64 mult_q32 = ((dns << 32) + (dtsc >> 1)) / dtsc;
++                    if (mult_q32 != 0) {
++                        mults[valid_intervals++] = mult_q32;
++                        latest = cur;
++                    }
++                }
++            }
++            prev = cur;
++        }
++        if (valid_intervals == 3) {
++            std::sort(mults.begin(), mults.end());
++            // Reject calibration if spread exceeds 0.02% (1 part in 5000); callers fall back to Host GetCNTPCT().
++            if ((mults[2] - mults[0]) * 5000ull <= mults[1]) {
++                return InvariantTscCalibration{true, latest.tsc, latest.ns, mults[1]};
++            }
++        }
++        return {};
++#else
++        return {};
++#endif
++    }();
++    return cal;
++}
++
+ }  // namespace Dynarmic::Backend::X64
+diff --git a/src/dynarmic/backend/x64/a64_memory_address.inc b/src/dynarmic/backend/x64/a64_memory_address.inc
+index c9dc2e36..eabfb777 100644
+--- a/src/dynarmic/backend/x64/a64_memory_address.inc
++++ b/src/dynarmic/backend/x64/a64_memory_address.inc
+@@ -4,14 +4,17 @@ void A64EmitX64::PrepareSharedMemoryAddresses(IR::Block& block) {
+     shared_memory_addresses.clear();
+     shared_memory_cached_values.clear();
+     shared_memory_cached_accesses.clear();
+-    if (!shared_optimized || conf.very_verbose_debugging_output ||
++    // NEMC_OVERLAY_HUNK10_MEM_V3: unlock base+disp32 & cached SP/FP folding on post-HUD Direct-IR.
++    if ((!shared_optimized && direct_loading_mode) || conf.very_verbose_debugging_output ||
+         !conf.optimize_zero_base_fastmem || conf.fastmem_pointer != uintptr_t{0} ||
+         conf.fastmem_address_space_bits != 64 || conf.page_table ||
+         conf.recompile_on_fastmem_failure || !do_not_fastmem.empty() ||
+         !conf.memory_callbacks_preserve_state || !exception_handler.SupportsFastmem())
+         return;
+-    std::map<const IR::Inst*, std::vector<const IR::Inst*>> cached_consumers;
+-    std::set<const IR::Inst*> ordinary_memory;
++    scratch_ordinary_memory.clear();
++    for (auto& entry : scratch_cached_bases) entry.consumers.clear();
++    std::size_t active_cached_bases = 0;
++    auto& ordinary_memory = scratch_ordinary_memory;
+     for (const auto& memory : block) {
+         switch (memory.GetOpcode()) {
+         case IR::Opcode::A64ReadMemory8:
+@@ -54,9 +57,29 @@ void A64EmitX64::PrepareSharedMemoryAddresses(IR::Block& block) {
+         if ((UseCachedSP() && base->GetOpcode() == IR::Opcode::A64GetSP) ||
+             (UseCachedFP() && base->GetOpcode() == IR::Opcode::A64GetX &&
+              base->GetArg(0).GetA64RegRef() == A64::Reg::R29))
+-            cached_consumers[base].push_back(&memory);
++        {
++            // NEMC_OVERLAY_HUNK14_BRACED
++            CachedBaseConsumers* slot = nullptr;
++            for (std::size_t idx = 0; idx < active_cached_bases; ++idx) {
++                if (scratch_cached_bases[idx].base == base) { slot = &scratch_cached_bases[idx]; break; }
++            }
++            if (!slot) {
++                if (active_cached_bases < scratch_cached_bases.size()) {
++                    slot = &scratch_cached_bases[active_cached_bases++];
++                    slot->base = base;
++                    slot->consumers.clear();
++                } else {
++                    scratch_cached_bases.push_back(CachedBaseConsumers{base, {}});
++                    slot = &scratch_cached_bases.back();
++                    ++active_cached_bases;
++                }
++            }
++            slot->consumers.push_back(&memory);
++        }
+     }
+-    for (const auto& [base, consumers] : cached_consumers) {
++    for (std::size_t cb_idx = 0; cb_idx < active_cached_bases; ++cb_idx) {
++        const auto* base = scratch_cached_bases[cb_idx].base;
++        const auto& consumers = scratch_cached_bases[cb_idx].consumers;
+         // Each direct access or single-use folded Add consumes this base once.
+         // A matching count excludes copies, arithmetic and every other use.
+         if (consumers.size() != base->UseCount())
+diff --git a/src/dynarmic/backend/x64/a64_shared_loop.inc b/src/dynarmic/backend/x64/a64_shared_loop.inc
+index 5bef400e..38a3f9e6 100644
+--- a/src/dynarmic/backend/x64/a64_shared_loop.inc
++++ b/src/dynarmic/backend/x64/a64_shared_loop.inc
+@@ -138,7 +138,8 @@ bool SharedLoopNativeFlags(IR::Block& block) {
+ void A64EmitX64::PrepareSharedLoop(IR::Block& block, std::vector<HostLoc>& gpr_order) {
+     shared_loop_registers.fill(std::nullopt);
+     shared_loop_flags = false;
+-    if (!shared_optimized || conf.very_verbose_debugging_output ||
++    // NEMC_OVERLAY_HUNK10_LOOP_V3: unlock loop pinning on post-HUD Direct-IR.
++    if ((!shared_optimized && direct_loading_mode) || conf.very_verbose_debugging_output ||
+         A64::LocationDescriptor{block.Location()}.SingleStepping())
+         return;
+     bool self_edge = false;
+diff --git a/src/dynarmic/backend/x64/a64_shared_state.inc b/src/dynarmic/backend/x64/a64_shared_state.inc
+index 945b3938..38372534 100644
+--- a/src/dynarmic/backend/x64/a64_shared_state.inc
++++ b/src/dynarmic/backend/x64/a64_shared_state.inc
+@@ -13,7 +13,8 @@
+     // lookup safepoints clear the table; generation checks reject stale code
+     // and data pointers before use.
+     struct SharedDispatchCacheEntry {
+-        u64 location = 0;
++        // NEMC_OVERLAY_HUNK19_SENTINEL: never collide with PC=0, FPCR=0 on empty PIC slot.
++        u64 location = 0xFFFF'FFFF'FFFF'FFFFull;
+         const void* entrypoint = nullptr;
+         u64 generation = 0;
+         u64 replacement = 0; // Two-way indirect sites rotate this only on a miss.
+@@ -32,7 +33,7 @@
+     // that table can outlive the shared region's retirement epoch.
+     u8 last_lookup_is_shared = 0;
+     void ResetSharedDispatchHints() {
+-        shared_dispatch_cache.fill({});
++        shared_dispatch_cache.fill(SharedDispatchCacheEntry{});
+         shared_rsb_ptr = 0;
+         shared_rsb_generations.fill(0);
+     }

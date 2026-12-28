@@ -1,0 +1,907 @@
+From 6af021538feebb81482aea60b143f16287c4d93f Mon Sep 17 00:00:00 2001
+From: NEMC-Dev-Runner Maintainers <maintainers@etrnex-studio.org>
+Date: Sun, 27 Dec 2026 23:48:52 +0800
+Subject: [PATCH] a64/x64: native ARMv8.1 LSE atomics (CAS/CASP/SWP/LD*) with
+ x86_64 LOCK lowering
+
+---
+ src/dynarmic/backend/x64/a64_emit_x64.h       |   4 +
+ .../backend/x64/a64_emit_x64_memory.cpp       | 456 ++++++++++++++++++
+ src/dynarmic/frontend/A64/a64_ir_emitter.cpp  |  39 ++
+ src/dynarmic/frontend/A64/a64_ir_emitter.h    |  11 +
+ src/dynarmic/frontend/A64/decoder/a64.inc     |  67 +--
+ .../frontend/A64/translate/impl/impl.h        |  12 +
+ .../translate/impl/load_store_exclusive.cpp   | 128 +++++
+ src/dynarmic/ir/microinstruction.cpp          |  22 +
+ src/dynarmic/ir/opcodes.inc                   |  11 +
+ 9 files changed, 719 insertions(+), 31 deletions(-)
+
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
+index b13698b5..e1cad5fb 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.h
++++ b/src/dynarmic/backend/x64/a64_emit_x64.h
+@@ -241,6 +241,10 @@ protected:
+     void EmitExclusiveReadMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
+     template<std::size_t bitsize, auto callback>
+     void EmitExclusiveWriteMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
++    template<std::size_t bitsize>
++    void EmitAtomicRMW(A64EmitContext& ctx, IR::Inst* inst);
++    template<std::size_t bitsize>
++    void EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst);
+ 
+     // Terminal instruction emitters
+     void EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+index 9afa700d..64006dfd 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
+@@ -4,8 +4,11 @@
+  */
+ 
+ #include <array>
++#include <atomic>
++#include <bit>
+ #include <initializer_list>
+ #include <tuple>
++#include <type_traits>
+ #include <utility>
+ 
+ #include <fmt/format.h>
+@@ -19,9 +22,11 @@
+ #include "dynarmic/backend/x64/emit_x64_memory.h"
+ #include "dynarmic/backend/x64/exclusive_monitor_friend.h"
+ #include "dynarmic/backend/x64/perf_map.h"
++#include "dynarmic/common/atomic.h"
+ #include "dynarmic/common/spin_lock_x64.h"
+ #include "dynarmic/common/x64_disassemble.h"
+ #include "dynarmic/interface/exclusive_monitor.h"
++#include "dynarmic/interface/halt_reason.h"
+ 
+ namespace Dynarmic::Backend::X64 {
+ 
+@@ -427,6 +432,457 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
+     }
+ }
+ 
++// NEMC_OVERLAY_HUNK23_LSE_X64_V2: Native x86-64 ARMv8.1 LSE Atomics + Fastmem/PageTable/Callback safety.
++namespace {
++
++template<typename T>
++T LseReadCallback(A64::UserCallbacks& cb, u64 vaddr) {
++    if constexpr (std::is_same_v<T, u8>) return cb.MemoryRead8(vaddr);
++    else if constexpr (std::is_same_v<T, u16>) return cb.MemoryRead16(vaddr);
++    else if constexpr (std::is_same_v<T, u32>) return cb.MemoryRead32(vaddr);
++    else if constexpr (std::is_same_v<T, u64>) return cb.MemoryRead64(vaddr);
++    else return cb.MemoryRead128(vaddr);
++}
++
++template<typename T>
++bool LseCasCallback(A64::UserCallbacks& cb, u64 vaddr, T desired, T expected) {
++    if constexpr (std::is_same_v<T, u8>) return cb.MemoryWriteExclusive8(vaddr, desired, expected);
++    else if constexpr (std::is_same_v<T, u16>) return cb.MemoryWriteExclusive16(vaddr, desired, expected);
++    else if constexpr (std::is_same_v<T, u32>) return cb.MemoryWriteExclusive32(vaddr, desired, expected);
++    else if constexpr (std::is_same_v<T, u64>) return cb.MemoryWriteExclusive64(vaddr, desired, expected);
++    else return cb.MemoryWriteExclusive128(vaddr, desired, expected);
++}
++
++inline bool LseMemoryAborted(A64JitState* state) noexcept {
++    return (Atomic::Load(&state->halt_reason) & static_cast<u32>(HaltReason::MemoryAbort)) != 0u;
++}
++
++template<typename T, typename ModifyFn>
++T LseAtomicLoopFallback(A64JitState* state, u64 vaddr, ModifyFn&& modify) {
++    const auto& config = *state->runtime_config;
++    auto& cb = *config.callbacks;
++    const bool use_monitor = config.global_monitor != nullptr &&
++        !config.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
++    state->exclusive_state = 0;
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    for (;;) {
++        if (LseMemoryAborted(state)) {
++            return T{};
++        }
++        const T expected = use_monitor
++            ? config.global_monitor->ReadAndMark<T>(config.processor_id, vaddr, [&] { return LseReadCallback<T>(cb, vaddr); })
++            : LseReadCallback<T>(cb, vaddr);
++        if (LseMemoryAborted(state)) {
++            if (use_monitor) config.global_monitor->ClearProcessor(config.processor_id);
++            return T{};
++        }
++        const T desired = modify(expected);
++        const bool ok = use_monitor
++            ? config.global_monitor->DoExclusiveOperation<T>(config.processor_id, vaddr,
++                  [&](T saved) { return LseCasCallback<T>(cb, vaddr, desired, saved); })
++            : LseCasCallback<T>(cb, vaddr, desired, expected);
++        if (LseMemoryAborted(state)) {
++            if (use_monitor) config.global_monitor->ClearProcessor(config.processor_id);
++            return T{};
++        }
++        if (ok) {
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            return expected;
++        }
++    }
++}
++
++template<std::size_t bitsize>
++mcl::unsigned_integer_of_size<bitsize> LseAtomicRMWFallback(A64JitState* state, u64 vaddr, u64 operand_raw, u32 op_flags) {
++    using T = mcl::unsigned_integer_of_size<bitsize>;
++    using S = std::make_signed_t<T>;
++    const T operand = static_cast<T>(operand_raw);
++    const u32 op = op_flags >> 2;
++    return LseAtomicLoopFallback<T>(state, vaddr, [operand, op](T val) -> T {
++        switch (op) {
++        case 0: return static_cast<T>(val + operand);
++        case 1: return static_cast<T>(val & ~operand);
++        case 2: return static_cast<T>(val ^ operand);
++        case 3: return static_cast<T>(val | operand);
++        case 4: return std::bit_cast<S>(val) > std::bit_cast<S>(operand) ? val : operand;
++        case 5: return std::bit_cast<S>(val) < std::bit_cast<S>(operand) ? val : operand;
++        case 6: return val > operand ? val : operand;
++        case 7: return val < operand ? val : operand;
++        case 8: return operand;
++        default: return val;
++        }
++    });
++}
++
++template<std::size_t bitsize>
++mcl::unsigned_integer_of_size<bitsize> LseAtomicCASFallback(A64JitState* state, u64 vaddr, u64 cmp_raw, u64 rep_raw) {
++    using T = mcl::unsigned_integer_of_size<bitsize>;
++    const T cmp = static_cast<T>(cmp_raw);
++    const T rep = static_cast<T>(rep_raw);
++    return LseAtomicLoopFallback<T>(state, vaddr, [cmp, rep](T val) -> T {
++        return val == cmp ? rep : val;
++    });
++}
++
++void LseAtomicCAS128Fallback(A64JitState* state, u64 vaddr, A64::Vector* cmp_io, const A64::Vector* rep_ptr) {
++    const A64::Vector cmp = *cmp_io;
++    const A64::Vector rep = *rep_ptr;
++    *cmp_io = LseAtomicLoopFallback<A64::Vector>(state, vaddr, [cmp, rep](A64::Vector val) -> A64::Vector {
++        return val == cmp ? rep : val;
++    });
++}
++
++}  // namespace
++
++template<std::size_t bitsize>
++void A64EmitX64::EmitAtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const u8 op_flags = args[3].GetImmediateU8();
++    const u8 op = op_flags >> 2;
++    const bool ignore_monitor = !conf.global_monitor || conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
++    const auto fastmem_marker = ShouldFastmem(ctx, inst);
++    const bool use_fastmem = fastmem_marker.has_value() && ignore_monitor && conf.fastmem_exclusive_access;
++    const bool use_page_table = !use_fastmem && (conf.page_table != nullptr) && ignore_monitor;
++
++    if (!use_fastmem && !use_page_table) {
++        EmitSharedLoopFlush();
++        ctx.reg_alloc.HostCall(inst, {}, args[1], args[2]);
++        EmitExclusiveAlignmentCheck(ctx, inst, code.ABI_PARAM2, bitsize);
++        code.mov(code.ABI_PARAM1, r15);
++        code.mov(code.ABI_PARAM4.cvt32(), u32(op_flags));
++        code.CallFunction(&LseAtomicRMWFallback<bitsize>);
++        code.ZeroExtendFrom(bitsize, code.ABI_RETURN);
++        EmitCheckMemoryAbort(ctx, inst);
++        return;
++    }
++
++    SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
++    if (op == 0 || op == 8) {
++        // Direct 1-instruction hardware atomic: LOCK XADD (LDADD) or XCHG (SWP).
++        const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
++        const Xbyak::Reg64 res = ctx.reg_alloc.UseScratchGpr(args[2]);
++        EmitExclusiveAlignmentCheck(ctx, inst, vaddr, bitsize);
++        bool require_abort_handling = false;
++        const auto dest_ptr = use_fastmem
++            ? EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling)
++            : EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
++        const void* const fault_rip = code.getCurr();
++        if (op == 0) {
++            switch (bitsize) {
++            case 8:  code.lock(); code.xadd(code.byte[dest_ptr], res.cvt8()); break;
++            case 16: code.lock(); code.xadd(word[dest_ptr], res.cvt16()); break;
++            case 32: code.lock(); code.xadd(dword[dest_ptr], res.cvt32()); break;
++            case 64: code.lock(); code.xadd(qword[dest_ptr], res.cvt64()); break;
++            default: UNREACHABLE();
++            }
++        } else {
++            switch (bitsize) {
++            case 8:  code.xchg(code.byte[dest_ptr], res.cvt8()); break;
++            case 16: code.xchg(word[dest_ptr], res.cvt16()); break;
++            case 32: code.xchg(dword[dest_ptr], res.cvt32()); break;
++            case 64: code.xchg(qword[dest_ptr], res.cvt64()); break;
++            default: UNREACHABLE();
++            }
++        }
++        code.ZeroExtendFrom(bitsize, res);
++        code.L(*end);
++        ctx.reg_alloc.DefineValue(inst, res);
++        ctx.deferred_emits.emplace_back([=, this, &ctx] {
++            code.L(*abort);
++            const void* const abort_entry = code.getCurr();
++            code.sub(rsp, 8);
++            ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(res.getIdx()));
++            code.sub(rsp, 32);
++            code.mov(qword[rsp + ABI_SHADOW_SPACE + 0], vaddr);
++            code.mov(qword[rsp + ABI_SHADOW_SPACE + 8], res);
++            code.mov(code.ABI_PARAM1, r15);
++            code.mov(code.ABI_PARAM2, qword[rsp + ABI_SHADOW_SPACE + 0]);
++            code.mov(code.ABI_PARAM3, qword[rsp + ABI_SHADOW_SPACE + 8]);
++            code.mov(code.ABI_PARAM4.cvt32(), u32(op_flags));
++            code.CallFunction(&LseAtomicRMWFallback<bitsize>);
++            code.add(rsp, 32);
++            if (res.getIdx() != code.ABI_RETURN.getIdx()) {
++                code.mov(res, code.ABI_RETURN);
++            }
++            code.ZeroExtendFrom(bitsize, res);
++            ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(res.getIdx()));
++            code.add(rsp, 8);
++            if (use_fastmem) {
++                RegisterFastmemPatch(mcl::bit_cast<u64>(fault_rip), FastmemPatchInfo{
++                    0, mcl::bit_cast<u64>(abort_entry), *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure,
++                });
++            }
++            EmitCheckMemoryAbort(ctx, inst, end.get());
++            code.jmp(*end, code.T_NEAR);
++        });
++        return;
++    }
++
++    // Hardware LOCK CMPXCHG retry loop for LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN.
++    const Xbyak::Reg64 old_val = ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
++    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
++    const Xbyak::Reg64 operand = ctx.reg_alloc.UseGpr(args[2]);
++    const Xbyak::Reg64 desired = ctx.reg_alloc.ScratchGpr();
++    EmitExclusiveAlignmentCheck(ctx, inst, vaddr, bitsize);
++    bool require_abort_handling = false;
++    const auto dest_ptr = use_fastmem
++        ? EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling)
++        : EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
++    const void* const load_fault_rip = code.getCurr();
++    switch (bitsize) {
++    case 8:  code.movzx(eax, code.byte[dest_ptr]); break;
++    case 16: code.movzx(eax, word[dest_ptr]); break;
++    case 32: code.mov(eax, dword[dest_ptr]); break;
++    case 64: code.mov(rax, qword[dest_ptr]); break;
++    default: UNREACHABLE();
++    }
++    Xbyak::Label retry;
++    code.L(retry);
++    switch (op) {
++    case 1: // LDCLR: old & ~operand
++        if constexpr (bitsize == 64) { code.mov(desired, operand); code.not_(desired); code.and_(desired, rax); }
++        else { code.mov(desired.cvt32(), operand.cvt32()); code.not_(desired.cvt32()); code.and_(desired.cvt32(), eax); }
++        break;
++    case 2: // LDEOR: old ^ operand
++        if constexpr (bitsize == 64) { code.mov(desired, rax); code.xor_(desired, operand); }
++        else { code.mov(desired.cvt32(), eax); code.xor_(desired.cvt32(), operand.cvt32()); }
++        break;
++    case 3: // LDSET: old | operand
++        if constexpr (bitsize == 64) { code.mov(desired, rax); code.or_(desired, operand); }
++        else { code.mov(desired.cvt32(), eax); code.or_(desired.cvt32(), operand.cvt32()); }
++        break;
++    case 4: case 5: case 6: case 7: { // LDSMAX / LDSMIN / LDUMAX / LDUMIN
++        if constexpr (bitsize == 64) {
++            code.mov(desired, rax);
++            code.cmp(rax, operand);
++            if (op == 4) code.cmovl(desired, operand);
++            else if (op == 5) code.cmovg(desired, operand);
++            else if (op == 6) code.cmovb(desired, operand);
++            else code.cmova(desired, operand);
++        } else {
++            code.mov(desired.cvt32(), eax);
++            if constexpr (bitsize == 8) code.cmp(al, operand.cvt8());
++            else if constexpr (bitsize == 16) code.cmp(ax, operand.cvt16());
++            else code.cmp(eax, operand.cvt32());
++            if (op == 4) code.cmovl(desired.cvt32(), operand.cvt32());
++            else if (op == 5) code.cmovg(desired.cvt32(), operand.cvt32());
++            else if (op == 6) code.cmovb(desired.cvt32(), operand.cvt32());
++            else code.cmova(desired.cvt32(), operand.cvt32());
++        }
++        break;
++    }
++    default:
++        UNREACHABLE();
++    }
++    const void* const cmpxchg_fault_rip = code.getCurr();
++    switch (bitsize) {
++    case 8:  code.lock(); code.cmpxchg(code.byte[dest_ptr], desired.cvt8()); break;
++    case 16: code.lock(); code.cmpxchg(word[dest_ptr], desired.cvt16()); break;
++    case 32: code.lock(); code.cmpxchg(dword[dest_ptr], desired.cvt32()); break;
++    case 64: code.lock(); code.cmpxchg(qword[dest_ptr], desired.cvt64()); break;
++    default: UNREACHABLE();
++    }
++    code.jnz(retry);
++    code.ZeroExtendFrom(bitsize, rax);
++    code.L(*end);
++    ctx.reg_alloc.DefineValue(inst, old_val);
++    ctx.deferred_emits.emplace_back([=, this, &ctx] {
++        code.L(*abort);
++        const void* const abort_entry = code.getCurr();
++        code.sub(rsp, 8);
++        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++        code.sub(rsp, 32);
++        code.mov(qword[rsp + ABI_SHADOW_SPACE + 0], vaddr);
++        code.mov(qword[rsp + ABI_SHADOW_SPACE + 8], operand);
++        code.mov(code.ABI_PARAM1, r15);
++        code.mov(code.ABI_PARAM2, qword[rsp + ABI_SHADOW_SPACE + 0]);
++        code.mov(code.ABI_PARAM3, qword[rsp + ABI_SHADOW_SPACE + 8]);
++        code.mov(code.ABI_PARAM4.cvt32(), u32(op_flags));
++        code.CallFunction(&LseAtomicRMWFallback<bitsize>);
++        code.add(rsp, 32);
++        code.ZeroExtendFrom(bitsize, rax);
++        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++        code.add(rsp, 8);
++        if (use_fastmem) {
++            const FastmemPatchInfo patch{0, mcl::bit_cast<u64>(abort_entry), *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure};
++            RegisterFastmemPatch(mcl::bit_cast<u64>(load_fault_rip), patch);
++            RegisterFastmemPatch(mcl::bit_cast<u64>(cmpxchg_fault_rip), patch);
++        }
++        EmitCheckMemoryAbort(ctx, inst, end.get());
++        code.jmp(*end, code.T_NEAR);
++    });
++}
++
++template<std::size_t bitsize>
++void A64EmitX64::EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const bool ignore_monitor = !conf.global_monitor || conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
++    const auto fastmem_marker = ShouldFastmem(ctx, inst);
++    const bool use_fastmem = fastmem_marker.has_value() && ignore_monitor && conf.fastmem_exclusive_access;
++    const bool use_page_table = !use_fastmem && (conf.page_table != nullptr) && ignore_monitor;
++
++    if constexpr (bitsize == 128) {
++        if (!use_fastmem && !use_page_table) {
++            EmitSharedLoopFlush();
++            ctx.reg_alloc.Use(args[1], ABI_PARAM2);
++            ctx.reg_alloc.Use(args[2], HostLoc::XMM1);
++            ctx.reg_alloc.Use(args[3], HostLoc::XMM2);
++            ctx.reg_alloc.EndOfAllocScope();
++            ctx.reg_alloc.HostCall(nullptr);
++            EmitExclusiveAlignmentCheck(ctx, inst, code.ABI_PARAM2, 128);
++            ctx.reg_alloc.AllocStackSpace(32 + ABI_SHADOW_SPACE);
++            code.mov(code.ABI_PARAM1, r15);
++            code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE + 0]);
++            code.lea(code.ABI_PARAM4, ptr[rsp + ABI_SHADOW_SPACE + 16]);
++            code.movaps(xword[code.ABI_PARAM3], xmm1);
++            code.movaps(xword[code.ABI_PARAM4], xmm2);
++            code.CallFunction(&LseAtomicCAS128Fallback);
++            code.movups(xmm1, xword[rsp + ABI_SHADOW_SPACE + 0]);
++            ctx.reg_alloc.ReleaseStackSpace(32 + ABI_SHADOW_SPACE);
++            ctx.reg_alloc.DefineValue(inst, xmm1);
++            EmitCheckMemoryAbort(ctx, inst);
++            return;
++        }
++        ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
++        ctx.reg_alloc.ScratchGpr(HostLoc::RBX);
++        ctx.reg_alloc.ScratchGpr(HostLoc::RCX);
++        ctx.reg_alloc.ScratchGpr(HostLoc::RDX);
++        const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
++        const Xbyak::Xmm cmp_xmm = ctx.reg_alloc.UseXmm(args[2]);
++        const Xbyak::Xmm rep_xmm = ctx.reg_alloc.UseXmm(args[3]);
++        const Xbyak::Xmm res_xmm = ctx.reg_alloc.ScratchXmm();
++        EmitExclusiveAlignmentCheck(ctx, inst, vaddr, 128);
++        if (code.HasHostFeature(HostFeature::SSE41)) {
++            code.movq(rax, cmp_xmm);
++            code.pextrq(rdx, cmp_xmm, 1);
++            code.movq(rbx, rep_xmm);
++            code.pextrq(rcx, rep_xmm, 1);
++        } else {
++            code.movaps(xmm0, cmp_xmm);
++            code.movq(rax, xmm0);
++            code.punpckhqdq(xmm0, xmm0);
++            code.movq(rdx, xmm0);
++            code.movaps(xmm0, rep_xmm);
++            code.movq(rbx, xmm0);
++            code.punpckhqdq(xmm0, xmm0);
++            code.movq(rcx, xmm0);
++        }
++        SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
++        bool require_abort_handling = false;
++        const auto dest_ptr = use_fastmem
++            ? EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling)
++            : EmitVAddrLookup(code, ctx, 128, *abort, vaddr);
++        const void* const fault_rip = code.getCurr();
++        code.lock();
++        code.cmpxchg16b(xword[dest_ptr]);
++        if (code.HasHostFeature(HostFeature::SSE41)) {
++            code.movq(res_xmm, rax);
++            code.pinsrq(res_xmm, rdx, 1);
++        } else {
++            code.movq(res_xmm, rax);
++            code.movq(xmm0, rdx);
++            code.punpcklqdq(res_xmm, xmm0);
++        }
++        code.L(*end);
++        ctx.reg_alloc.DefineValue(inst, res_xmm);
++        ctx.deferred_emits.emplace_back([=, this, &ctx] {
++            code.L(*abort);
++            const void* const abort_entry = code.getCurr();
++            code.sub(rsp, 8);
++            ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(res_xmm.getIdx()));
++            code.sub(rsp, 32);
++            code.mov(qword[rsp + ABI_SHADOW_SPACE + 0], rax);
++            code.mov(qword[rsp + ABI_SHADOW_SPACE + 8], rdx);
++            code.mov(qword[rsp + ABI_SHADOW_SPACE + 16], rbx);
++            code.mov(qword[rsp + ABI_SHADOW_SPACE + 24], rcx);
++            code.mov(code.ABI_PARAM2, vaddr);
++            code.mov(code.ABI_PARAM1, r15);
++            code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE + 0]);
++            code.lea(code.ABI_PARAM4, ptr[rsp + ABI_SHADOW_SPACE + 16]);
++            code.CallFunction(&LseAtomicCAS128Fallback);
++            code.movups(res_xmm, xword[rsp + ABI_SHADOW_SPACE + 0]);
++            code.add(rsp, 32);
++            ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(res_xmm.getIdx()));
++            code.add(rsp, 8);
++            if (use_fastmem) {
++                RegisterFastmemPatch(mcl::bit_cast<u64>(fault_rip), FastmemPatchInfo{
++                    0, mcl::bit_cast<u64>(abort_entry), *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure,
++                });
++            }
++            EmitCheckMemoryAbort(ctx, inst, end.get());
++            code.jmp(*end, code.T_NEAR);
++        });
++        return;
++    } else {
++        if (!use_fastmem && !use_page_table) {
++            EmitSharedLoopFlush();
++            ctx.reg_alloc.HostCall(inst, {}, args[1], args[2], args[3]);
++            EmitExclusiveAlignmentCheck(ctx, inst, code.ABI_PARAM2, bitsize);
++            code.mov(code.ABI_PARAM1, r15);
++            code.CallFunction(&LseAtomicCASFallback<bitsize>);
++            code.ZeroExtendFrom(bitsize, code.ABI_RETURN);
++            EmitCheckMemoryAbort(ctx, inst);
++            return;
++        }
++        ctx.reg_alloc.UseScratch(args[2], HostLoc::RAX);
++        const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
++        const Xbyak::Reg64 replacement = ctx.reg_alloc.UseGpr(args[3]);
++        EmitExclusiveAlignmentCheck(ctx, inst, vaddr, bitsize);
++        SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
++        bool require_abort_handling = false;
++        const auto dest_ptr = use_fastmem
++            ? EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling)
++            : EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
++        const void* const fault_rip = code.getCurr();
++        switch (bitsize) {
++        case 8:  code.lock(); code.cmpxchg(code.byte[dest_ptr], replacement.cvt8()); break;
++        case 16: code.lock(); code.cmpxchg(word[dest_ptr], replacement.cvt16()); break;
++        case 32: code.lock(); code.cmpxchg(dword[dest_ptr], replacement.cvt32()); break;
++        case 64: code.lock(); code.cmpxchg(qword[dest_ptr], replacement.cvt64()); break;
++        default: UNREACHABLE();
++        }
++        code.ZeroExtendFrom(bitsize, rax);
++        code.L(*end);
++        ctx.reg_alloc.DefineValue(inst, rax);
++        ctx.deferred_emits.emplace_back([=, this, &ctx] {
++            code.L(*abort);
++            const void* const abort_entry = code.getCurr();
++            code.sub(rsp, 8);
++            ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++            code.sub(rsp, 32);
++            code.mov(qword[rsp + ABI_SHADOW_SPACE + 0], vaddr);
++            code.mov(qword[rsp + ABI_SHADOW_SPACE + 8], rax);
++            code.mov(qword[rsp + ABI_SHADOW_SPACE + 16], replacement);
++            code.mov(code.ABI_PARAM1, r15);
++            code.mov(code.ABI_PARAM2, qword[rsp + ABI_SHADOW_SPACE + 0]);
++            code.mov(code.ABI_PARAM3, qword[rsp + ABI_SHADOW_SPACE + 8]);
++            code.mov(code.ABI_PARAM4, qword[rsp + ABI_SHADOW_SPACE + 16]);
++            code.CallFunction(&LseAtomicCASFallback<bitsize>);
++            code.add(rsp, 32);
++            code.ZeroExtendFrom(bitsize, rax);
++            ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
++            code.add(rsp, 8);
++            if (use_fastmem) {
++                RegisterFastmemPatch(mcl::bit_cast<u64>(fault_rip), FastmemPatchInfo{
++                    0, mcl::bit_cast<u64>(abort_entry), *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure,
++                });
++            }
++            EmitCheckMemoryAbort(ctx, inst, end.get());
++            code.jmp(*end, code.T_NEAR);
++        });
++    }
++}
++
++void A64EmitX64::EmitA64AtomicRMW8(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<8>(ctx, inst); }
++void A64EmitX64::EmitA64AtomicRMW16(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<16>(ctx, inst); }
++void A64EmitX64::EmitA64AtomicRMW32(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<32>(ctx, inst); }
++void A64EmitX64::EmitA64AtomicRMW64(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicRMW<64>(ctx, inst); }
++void A64EmitX64::EmitA64AtomicCAS8(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<8>(ctx, inst); }
++void A64EmitX64::EmitA64AtomicCAS16(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<16>(ctx, inst); }
++void A64EmitX64::EmitA64AtomicCAS32(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<32>(ctx, inst); }
++void A64EmitX64::EmitA64AtomicCAS64(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<64>(ctx, inst); }
++void A64EmitX64::EmitA64AtomicCAS128(A64EmitContext& ctx, IR::Inst* inst) { EmitAtomicCAS<128>(ctx, inst); }
++
+ #include "dynarmic/backend/x64/emit_exclusive_alignment_a64.inc"
+ 
+ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end) {
+diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
+index 8fb48c0b..7408a66a 100644
+--- a/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
++++ b/src/dynarmic/frontend/A64/a64_ir_emitter.cpp
+@@ -189,6 +189,45 @@ IR::U32 IREmitter::ExclusiveWriteMemory128(const IR::U64& vaddr, const IR::U128&
+     return Inst<IR::U32>(Opcode::A64ExclusiveWriteMemory128, ImmCurrentLocationDescriptor(), vaddr, value, IR::Value{acc_type});
+ }
+ 
++#if defined(__x86_64__) || defined(_M_X64)
++
++IR::U8 IREmitter::AtomicRMW8(const IR::U64& vaddr, const IR::U8& operand, u8 op_flags) {
++    return Inst<IR::U8>(Opcode::A64AtomicRMW8, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(op_flags));
++}
++
++IR::U16 IREmitter::AtomicRMW16(const IR::U64& vaddr, const IR::U16& operand, u8 op_flags) {
++    return Inst<IR::U16>(Opcode::A64AtomicRMW16, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(op_flags));
++}
++
++IR::U32 IREmitter::AtomicRMW32(const IR::U64& vaddr, const IR::U32& operand, u8 op_flags) {
++    return Inst<IR::U32>(Opcode::A64AtomicRMW32, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(op_flags));
++}
++
++IR::U64 IREmitter::AtomicRMW64(const IR::U64& vaddr, const IR::U64& operand, u8 op_flags) {
++    return Inst<IR::U64>(Opcode::A64AtomicRMW64, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(op_flags));
++}
++
++IR::U8 IREmitter::AtomicCAS8(const IR::U64& vaddr, const IR::U8& compare, const IR::U8& replacement) {
++    return Inst<IR::U8>(Opcode::A64AtomicCAS8, ImmCurrentLocationDescriptor(), vaddr, compare, replacement);
++}
++
++IR::U16 IREmitter::AtomicCAS16(const IR::U64& vaddr, const IR::U16& compare, const IR::U16& replacement) {
++    return Inst<IR::U16>(Opcode::A64AtomicCAS16, ImmCurrentLocationDescriptor(), vaddr, compare, replacement);
++}
++
++IR::U32 IREmitter::AtomicCAS32(const IR::U64& vaddr, const IR::U32& compare, const IR::U32& replacement) {
++    return Inst<IR::U32>(Opcode::A64AtomicCAS32, ImmCurrentLocationDescriptor(), vaddr, compare, replacement);
++}
++
++IR::U64 IREmitter::AtomicCAS64(const IR::U64& vaddr, const IR::U64& compare, const IR::U64& replacement) {
++    return Inst<IR::U64>(Opcode::A64AtomicCAS64, ImmCurrentLocationDescriptor(), vaddr, compare, replacement);
++}
++
++IR::U128 IREmitter::AtomicCAS128(const IR::U64& vaddr, const IR::U128& compare, const IR::U128& replacement) {
++    return Inst<IR::U128>(Opcode::A64AtomicCAS128, ImmCurrentLocationDescriptor(), vaddr, compare, replacement);
++}
++#endif
++
+ IR::U32 IREmitter::GetW(Reg reg) {
+     if (reg == Reg::ZR)
+         return Imm32(0);
+diff --git a/src/dynarmic/frontend/A64/a64_ir_emitter.h b/src/dynarmic/frontend/A64/a64_ir_emitter.h
+index 2eb34a97..d76b305e 100644
+--- a/src/dynarmic/frontend/A64/a64_ir_emitter.h
++++ b/src/dynarmic/frontend/A64/a64_ir_emitter.h
+@@ -77,6 +77,17 @@ public:
+     IR::U32 ExclusiveWriteMemory32(const IR::U64& vaddr, const IR::U32& value, IR::AccType acc_type);
+     IR::U32 ExclusiveWriteMemory64(const IR::U64& vaddr, const IR::U64& value, IR::AccType acc_type);
+     IR::U32 ExclusiveWriteMemory128(const IR::U64& vaddr, const IR::U128& value, IR::AccType acc_type);
++#if defined(__x86_64__) || defined(_M_X64)
++    IR::U8 AtomicRMW8(const IR::U64& vaddr, const IR::U8& operand, u8 op_flags);
++    IR::U16 AtomicRMW16(const IR::U64& vaddr, const IR::U16& operand, u8 op_flags);
++    IR::U32 AtomicRMW32(const IR::U64& vaddr, const IR::U32& operand, u8 op_flags);
++    IR::U64 AtomicRMW64(const IR::U64& vaddr, const IR::U64& operand, u8 op_flags);
++    IR::U8 AtomicCAS8(const IR::U64& vaddr, const IR::U8& compare, const IR::U8& replacement);
++    IR::U16 AtomicCAS16(const IR::U64& vaddr, const IR::U16& compare, const IR::U16& replacement);
++    IR::U32 AtomicCAS32(const IR::U64& vaddr, const IR::U32& compare, const IR::U32& replacement);
++    IR::U64 AtomicCAS64(const IR::U64& vaddr, const IR::U64& compare, const IR::U64& replacement);
++    IR::U128 AtomicCAS128(const IR::U64& vaddr, const IR::U128& compare, const IR::U128& replacement);
++#endif
+ 
+     IR::U32 GetW(Reg source_reg);
+     IR::U64 GetX(Reg source_reg);
+diff --git a/src/dynarmic/frontend/A64/decoder/a64.inc b/src/dynarmic/frontend/A64/decoder/a64.inc
+index 23f8b719..043d0bfc 100644
+--- a/src/dynarmic/frontend/A64/decoder/a64.inc
++++ b/src/dynarmic/frontend/A64/decoder/a64.inc
+@@ -182,10 +182,13 @@ INST(STLLR,                  "STLLRB, STLLRH, STLLR",                     "zz001
+ INST(STLR,                   "STLRB, STLRH, STLR",                        "zz00100010011111111111nnnnnttttt")
+ INST(LDLAR,                  "LDLARB, LDLARH, LDLAR",                     "zz00100011011111011111nnnnnttttt")
+ INST(LDAR,                   "LDARB, LDARH, LDAR",                        "zz00100011011111111111nnnnnttttt")
+-//INST(CASP,                   "CASP, CASPA, CASPAL, CASPL",                "0z0010000L1sssssp11111nnnnnttttt") // ARMv8.1
+-//INST(CASB,                   "CASB, CASAB, CASALB, CASLB",                "000010001L1sssssp11111nnnnnttttt") // ARMv8.1
+-//INST(CASH,                   "CASH, CASAH, CASALH, CASLH",                "010010001L1sssssp11111nnnnnttttt") // ARMv8.1
+-//INST(CAS,                    "CAS, CASA, CASAL, CASL",                    "1z0010001L1sssssp11111nnnnnttttt") // ARMv8.1
++// NEMC_OVERLAY_HUNK23_LSE_DECODE: ARMv8.1 LSE Compare-and-Swap & Atomic RMW
++#if defined(__x86_64__) || defined(_M_X64)
++INST(CASP,                   "CASP, CASPA, CASPAL, CASPL",                "0z0010000L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(CASB,                   "CASB, CASAB, CASALB, CASLB",                "000010001L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(CASH,                   "CASH, CASAH, CASALH, CASLH",                "010010001L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(CAS,                    "CAS, CASA, CASAL, CASL",                    "1z0010001L1sssssp11111nnnnnttttt") // ARMv8.1
++#endif
+ 
+ // Loads and stores - Load register (literal)
+ INST(LDR_lit_gen,            "LDR (literal)",                             "0z011000iiiiiiiiiiiiiiiiiiittttt")
+@@ -239,35 +242,37 @@ INST(LDTR,                   "LDTR",                                      "zz111
+ INST(LDTRSW,                 "LDTRSW",                                    "10111000100iiiiiiiii10nnnnnttttt")
+ 
+ // Loads and stores - Atomic memory options
+-//INST(LDADDB,                 "LDADDB, LDADDAB, LDADDALB, LDADDLB",        "00111000AR1sssss000000nnnnnttttt")
+-//INST(LDCLRB,                 "LDCLRB, LDCLRAB, LDCLRALB, LDCLRLB",        "00111000AR1sssss000100nnnnnttttt")
+-//INST(LDEORB,                 "LDEORB, LDEORAB, LDEORALB, LDEORLB",        "00111000AR1sssss001000nnnnnttttt")
+-//INST(LDSETB,                 "LDSETB, LDSETAB, LDSETALB, LDSETLB",        "00111000AR1sssss001100nnnnnttttt")
+-//INST(LDSMAXB,                "LDSMAXB, LDSMAXAB, LDSMAXALB, LDSMAXLB",    "00111000AR1sssss010000nnnnnttttt")
+-//INST(LDSMINB,                "LDSMINB, LDSMINAB, LDSMINALB, LDSMINLB",    "00111000AR1sssss010100nnnnnttttt")
+-//INST(LDUMAXB,                "LDUMAXB, LDUMAXAB, LDUMAXALB, LDUMAXLB",    "00111000AR1sssss011000nnnnnttttt")
+-//INST(LDUMINB,                "LDUMINB, LDUMINAB, LDUMINALB, LDUMINLB",    "00111000AR1sssss011100nnnnnttttt")
+-//INST(SWPB,                   "SWPB, SWPAB, SWPALB, SWPLB",                "00111000AR1sssss100000nnnnnttttt")
++#if defined(__x86_64__) || defined(_M_X64)
++INST(LDADDB,                 "LDADDB, LDADDAB, LDADDALB, LDADDLB",        "00111000AR1sssss000000nnnnnttttt")
++INST(LDCLRB,                 "LDCLRB, LDCLRAB, LDCLRALB, LDCLRLB",        "00111000AR1sssss000100nnnnnttttt")
++INST(LDEORB,                 "LDEORB, LDEORAB, LDEORALB, LDEORLB",        "00111000AR1sssss001000nnnnnttttt")
++INST(LDSETB,                 "LDSETB, LDSETAB, LDSETALB, LDSETLB",        "00111000AR1sssss001100nnnnnttttt")
++INST(LDSMAXB,                "LDSMAXB, LDSMAXAB, LDSMAXALB, LDSMAXLB",    "00111000AR1sssss010000nnnnnttttt")
++INST(LDSMINB,                "LDSMINB, LDSMINAB, LDSMINALB, LDSMINLB",    "00111000AR1sssss010100nnnnnttttt")
++INST(LDUMAXB,                "LDUMAXB, LDUMAXAB, LDUMAXALB, LDUMAXLB",    "00111000AR1sssss011000nnnnnttttt")
++INST(LDUMINB,                "LDUMINB, LDUMINAB, LDUMINALB, LDUMINLB",    "00111000AR1sssss011100nnnnnttttt")
++INST(SWPB,                   "SWPB, SWPAB, SWPALB, SWPLB",                "00111000AR1sssss100000nnnnnttttt")
+ //INST(LDAPRB,                 "LDAPRB",                                    "0011100010111111110000nnnnnttttt")
+-//INST(LDADDH,                 "LDADDH, LDADDAH, LDADDALH, LDADDLH",        "01111000AR1sssss000000nnnnnttttt")
+-//INST(LDCLRH,                 "LDCLRH, LDCLRAH, LDCLRALH, LDCLRLH",        "01111000AR1sssss000100nnnnnttttt")
+-//INST(LDEORH,                 "LDEORH, LDEORAH, LDEORALH, LDEORLH",        "01111000AR1sssss001000nnnnnttttt")
+-//INST(LDSETH,                 "LDSETH, LDSETAH, LDSETALH, LDSETLH",        "01111000AR1sssss001100nnnnnttttt")
+-//INST(LDSMAXH,                "LDSMAXH, LDSMAXAH, LDSMAXALH, LDSMAXLH",    "01111000AR1sssss010000nnnnnttttt")
+-//INST(LDSMINH,                "LDSMINH, LDSMINAH, LDSMINALH, LDSMINLH",    "01111000AR1sssss010100nnnnnttttt")
+-//INST(LDUMAXH,                "LDUMAXH, LDUMAXAH, LDUMAXALH, LDUMAXLH",    "01111000AR1sssss011000nnnnnttttt")
+-//INST(LDUMINH,                "LDUMINH, LDUMINAH, LDUMINALH, LDUMINLH",    "01111000AR1sssss011100nnnnnttttt")
+-//INST(SWPH,                   "SWPH, SWPAH, SWPALH, SWPLH",                "01111000AR1sssss100000nnnnnttttt")
++INST(LDADDH,                 "LDADDH, LDADDAH, LDADDALH, LDADDLH",        "01111000AR1sssss000000nnnnnttttt")
++INST(LDCLRH,                 "LDCLRH, LDCLRAH, LDCLRALH, LDCLRLH",        "01111000AR1sssss000100nnnnnttttt")
++INST(LDEORH,                 "LDEORH, LDEORAH, LDEORALH, LDEORLH",        "01111000AR1sssss001000nnnnnttttt")
++INST(LDSETH,                 "LDSETH, LDSETAH, LDSETALH, LDSETLH",        "01111000AR1sssss001100nnnnnttttt")
++INST(LDSMAXH,                "LDSMAXH, LDSMAXAH, LDSMAXALH, LDSMAXLH",    "01111000AR1sssss010000nnnnnttttt")
++INST(LDSMINH,                "LDSMINH, LDSMINAH, LDSMINALH, LDSMINLH",    "01111000AR1sssss010100nnnnnttttt")
++INST(LDUMAXH,                "LDUMAXH, LDUMAXAH, LDUMAXALH, LDUMAXLH",    "01111000AR1sssss011000nnnnnttttt")
++INST(LDUMINH,                "LDUMINH, LDUMINAH, LDUMINALH, LDUMINLH",    "01111000AR1sssss011100nnnnnttttt")
++INST(SWPH,                   "SWPH, SWPAH, SWPALH, SWPLH",                "01111000AR1sssss100000nnnnnttttt")
+ //INST(LDAPRH,                 "LDAPRH",                                    "0111100010111111110000nnnnnttttt")
+-//INST(LDADD,                  "LDADD, LDADDA, LDADDAL, LDADDL",            "1-111000AR1sssss000000nnnnnttttt")
+-//INST(LDCLR,                  "LDCLR, LDCLRA, LDCLRAL, LDCLRL",            "1-111000AR1sssss000100nnnnnttttt")
+-//INST(LDEOR,                  "LDEOR, LDEORA, LDEORAL, LDEORL",            "1-111000AR1sssss001000nnnnnttttt")
+-//INST(LDSET,                  "LDSET, LDSETA, LDSETAL, LDSETL",            "1-111000AR1sssss001100nnnnnttttt")
+-//INST(LDSMAX,                 "LDSMAX, LDSMAXA, LDSMAXAL, LDSMAXL",        "1-111000AR1sssss010000nnnnnttttt")
+-//INST(LDSMIN,                 "LDSMIN, LDSMINA, LDSMINAL, LDSMINL",        "1-111000AR1sssss010100nnnnnttttt")
+-//INST(LDUMAX,                 "LDUMAX, LDUMAXA, LDUMAXAL, LDUMAXL",        "1-111000AR1sssss011000nnnnnttttt")
+-//INST(LDUMIN,                 "LDUMIN, LDUMINA, LDUMINAL, LDUMINL",        "1-111000AR1sssss011100nnnnnttttt")
+-//INST(SWP,                    "SWP, SWPA, SWPAL, SWPL",                    "1-111000AR1sssss100000nnnnnttttt")
++INST(LDADD,                  "LDADD, LDADDA, LDADDAL, LDADDL",            "1z111000AR1sssss000000nnnnnttttt")
++INST(LDCLR,                  "LDCLR, LDCLRA, LDCLRAL, LDCLRL",            "1z111000AR1sssss000100nnnnnttttt")
++INST(LDEOR,                  "LDEOR, LDEORA, LDEORAL, LDEORL",            "1z111000AR1sssss001000nnnnnttttt")
++INST(LDSET,                  "LDSET, LDSETA, LDSETAL, LDSETL",            "1z111000AR1sssss001100nnnnnttttt")
++INST(LDSMAX,                 "LDSMAX, LDSMAXA, LDSMAXAL, LDSMAXL",        "1z111000AR1sssss010000nnnnnttttt")
++INST(LDSMIN,                 "LDSMIN, LDSMINA, LDSMINAL, LDSMINL",        "1z111000AR1sssss010100nnnnnttttt")
++INST(LDUMAX,                 "LDUMAX, LDUMAXA, LDUMAXAL, LDUMAXL",        "1z111000AR1sssss011000nnnnnttttt")
++INST(LDUMIN,                 "LDUMIN, LDUMINA, LDUMINAL, LDUMINL",        "1z111000AR1sssss011100nnnnnttttt")
++INST(SWP,                    "SWP, SWPA, SWPAL, SWPL",                    "1z111000AR1sssss100000nnnnnttttt")
++#endif
+ //INST(LDAPR,                  "LDAPR",                                     "1-11100010111111110000nnnnnttttt")
+ //INST(LD64B,                  "LD64B",                                     "1111100000111111110100nnnnnttttt") // v8.7
+ //INST(ST64B,                  "ST64B",                                     "1111100000111111100100nnnnnttttt") // v8.7
+diff --git a/src/dynarmic/frontend/A64/translate/impl/impl.h b/src/dynarmic/frontend/A64/translate/impl/impl.h
+index 91220a03..b259efd4 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/impl.h
++++ b/src/dynarmic/frontend/A64/translate/impl/impl.h
+@@ -313,6 +313,17 @@ struct TranslatorVisitor final {
+     bool LDUMINH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+     bool SWPH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+     bool LDAPRH(Reg Rn, Reg Rt);
++#if defined(__x86_64__) || defined(_M_X64)
++    bool LDADD(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDCLR(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDEOR(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDSET(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDSMAX(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDSMIN(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDUMAX(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool LDUMIN(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++    bool SWP(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++#else
+     bool LDADD(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+     bool LDCLR(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+     bool LDEOR(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+@@ -322,6 +333,7 @@ struct TranslatorVisitor final {
+     bool LDUMAX(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+     bool LDUMIN(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
+     bool SWP(bool A, bool R, Reg Rs, Reg Rn, Reg Rt);
++#endif
+     bool LDAPR(Reg Rn, Reg Rt);
+ 
+     // Loads and stores - Load/Store register (register offset)
+diff --git a/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp b/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp
+index 0e67e11b..81b0ec9b 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp
+@@ -206,4 +206,132 @@ bool TranslatorVisitor::LDAR(Imm<2> sz, Reg Rn, Reg Rt) {
+     return OrderedSharedDecodeAndOperation(*this, size, L, o0, Rn, Rt);
+ }
+ 
++#if defined(__x86_64__) || defined(_M_X64)
++// NEMC_OVERLAY_HUNK23_LSE_TRANSLATE_V2: ARMv8.1 LSE CAS/CASP/SWP/LD* translation
++static IR::U64 AtomicAddress(TranslatorVisitor& v, Reg Rn) {
++    if (Rn == Reg::SP) {
++        return v.SP(64);
++    }
++    return v.X(64, Rn);
++}
++
++static bool AtomicCasScalar(TranslatorVisitor& v, size_t size, Reg Rs, Reg Rn, Reg Rt) {
++    const IR::U64 address = AtomicAddress(v, Rn);
++    switch (size) {
++    case 0: {
++        const IR::U8 old = v.ir.AtomicCAS8(address, v.X(8, Rs), v.X(8, Rt));
++        v.X(32, Rs, v.ZeroExtend(old, 32));
++        break;
++    }
++    case 1: {
++        const IR::U16 old = v.ir.AtomicCAS16(address, v.X(16, Rs), v.X(16, Rt));
++        v.X(32, Rs, v.ZeroExtend(old, 32));
++        break;
++    }
++    case 2: {
++        const IR::U32 old = v.ir.AtomicCAS32(address, v.X(32, Rs), v.X(32, Rt));
++        v.X(32, Rs, old);
++        break;
++    }
++    case 3: {
++        const IR::U64 old = v.ir.AtomicCAS64(address, v.X(64, Rs), v.X(64, Rt));
++        v.X(64, Rs, old);
++        break;
++    }
++    default:
++        UNREACHABLE();
++    }
++    return true;
++}
++
++static bool AtomicRmwOp(TranslatorVisitor& v, size_t size, u8 op_code, bool A, bool R, Reg Rs, Reg Rn, Reg Rt) {
++    const IR::U64 address = AtomicAddress(v, Rn);
++    const bool acquire = A && Rt != Reg::ZR;
++    const u8 op_flags = static_cast<u8>((op_code << 2) | (acquire ? 2u : 0u) | (R ? 1u : 0u));
++    switch (size) {
++    case 0: {
++        const IR::U8 old = v.ir.AtomicRMW8(address, v.X(8, Rs), op_flags);
++        v.X(32, Rt, v.ZeroExtend(old, 32));
++        break;
++    }
++    case 1: {
++        const IR::U16 old = v.ir.AtomicRMW16(address, v.X(16, Rs), op_flags);
++        v.X(32, Rt, v.ZeroExtend(old, 32));
++        break;
++    }
++    case 2: {
++        const IR::U32 old = v.ir.AtomicRMW32(address, v.X(32, Rs), op_flags);
++        v.X(32, Rt, old);
++        break;
++    }
++    case 3: {
++        const IR::U64 old = v.ir.AtomicRMW64(address, v.X(64, Rs), op_flags);
++        v.X(64, Rt, old);
++        break;
++    }
++    default:
++        UNREACHABLE();
++    }
++    return true;
++}
++
++bool TranslatorVisitor::CASP(bool sz, bool /*L*/, Reg Rs, bool /*o0*/, Reg Rn, Reg Rt) {
++    if ((RegNumber(Rs) & 1u) != 0u || (RegNumber(Rt) & 1u) != 0u) {
++        return UnallocatedEncoding();
++    }
++    const Reg Rs2 = static_cast<Reg>(RegNumber(Rs) + 1u);
++    const Reg Rt2 = static_cast<Reg>(RegNumber(Rt) + 1u);
++    const IR::U64 address = AtomicAddress(*this, Rn);
++    if (!sz) {
++        const IR::U64 cmp = ir.Pack2x32To1x64(X(32, Rs), X(32, Rs2));
++        const IR::U64 rep = ir.Pack2x32To1x64(X(32, Rt), X(32, Rt2));
++        const IR::U64 old = ir.AtomicCAS64(address, cmp, rep);
++        X(32, Rs, ir.LeastSignificantWord(old));
++        X(32, Rs2, ir.MostSignificantWord(old).result);
++    } else {
++        const IR::U128 cmp = ir.Pack2x64To1x128(X(64, Rs), X(64, Rs2));
++        const IR::U128 rep = ir.Pack2x64To1x128(X(64, Rt), X(64, Rt2));
++        const IR::U128 old = ir.AtomicCAS128(address, cmp, rep);
++        X(64, Rs, ir.VectorGetElement(64, old, 0));
++        X(64, Rs2, ir.VectorGetElement(64, old, 1));
++    }
++    return true;
++}
++
++bool TranslatorVisitor::CASB(bool /*L*/, Reg Rs, bool /*o0*/, Reg Rn, Reg Rt) { return AtomicCasScalar(*this, 0, Rs, Rn, Rt); }
++bool TranslatorVisitor::CASH(bool /*L*/, Reg Rs, bool /*o0*/, Reg Rn, Reg Rt) { return AtomicCasScalar(*this, 1, Rs, Rn, Rt); }
++bool TranslatorVisitor::CAS(bool sz, bool /*L*/, Reg Rs, bool /*o0*/, Reg Rn, Reg Rt) { return AtomicCasScalar(*this, sz ? 3 : 2, Rs, Rn, Rt); }
++
++bool TranslatorVisitor::LDADDB(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 0, 0, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDCLRB(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 0, 1, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDEORB(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 0, 2, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDSETB(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 0, 3, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDSMAXB(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 0, 4, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDSMINB(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 0, 5, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDUMAXB(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 0, 6, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDUMINB(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 0, 7, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::SWPB(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 0, 8, A, R, Rs, Rn, Rt); }
++
++bool TranslatorVisitor::LDADDH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 1, 0, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDCLRH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 1, 1, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDEORH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 1, 2, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDSETH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 1, 3, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDSMAXH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 1, 4, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDSMINH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 1, 5, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDUMAXH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 1, 6, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDUMINH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 1, 7, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::SWPH(bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, 1, 8, A, R, Rs, Rn, Rt); }
++
++bool TranslatorVisitor::LDADD(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, sz ? 3 : 2, 0, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDCLR(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, sz ? 3 : 2, 1, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDEOR(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, sz ? 3 : 2, 2, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDSET(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, sz ? 3 : 2, 3, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDSMAX(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, sz ? 3 : 2, 4, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDSMIN(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, sz ? 3 : 2, 5, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDUMAX(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, sz ? 3 : 2, 6, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::LDUMIN(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, sz ? 3 : 2, 7, A, R, Rs, Rn, Rt); }
++bool TranslatorVisitor::SWP(bool sz, bool A, bool R, Reg Rs, Reg Rn, Reg Rt) { return AtomicRmwOp(*this, sz ? 3 : 2, 8, A, R, Rs, Rn, Rt); }
++
++#endif
++
+ }  // namespace Dynarmic::A64
+diff --git a/src/dynarmic/ir/microinstruction.cpp b/src/dynarmic/ir/microinstruction.cpp
+index b74134db..12ce4e3d 100644
+--- a/src/dynarmic/ir/microinstruction.cpp
++++ b/src/dynarmic/ir/microinstruction.cpp
+@@ -111,6 +111,17 @@ bool Inst::IsExclusiveMemoryRead() const {
+     case Opcode::A64ExclusiveReadMemory32:
+     case Opcode::A64ExclusiveReadMemory64:
+     case Opcode::A64ExclusiveReadMemory128:
++#if defined(__x86_64__) || defined(_M_X64)
++    case Opcode::A64AtomicRMW8:
++    case Opcode::A64AtomicRMW16:
++    case Opcode::A64AtomicRMW32:
++    case Opcode::A64AtomicRMW64:
++    case Opcode::A64AtomicCAS8:
++    case Opcode::A64AtomicCAS16:
++    case Opcode::A64AtomicCAS32:
++    case Opcode::A64AtomicCAS64:
++    case Opcode::A64AtomicCAS128:
++#endif
+         return true;
+ 
+     default:
+@@ -129,6 +140,17 @@ bool Inst::IsExclusiveMemoryWrite() const {
+     case Opcode::A64ExclusiveWriteMemory32:
+     case Opcode::A64ExclusiveWriteMemory64:
+     case Opcode::A64ExclusiveWriteMemory128:
++#if defined(__x86_64__) || defined(_M_X64)
++    case Opcode::A64AtomicRMW8:
++    case Opcode::A64AtomicRMW16:
++    case Opcode::A64AtomicRMW32:
++    case Opcode::A64AtomicRMW64:
++    case Opcode::A64AtomicCAS8:
++    case Opcode::A64AtomicCAS16:
++    case Opcode::A64AtomicCAS32:
++    case Opcode::A64AtomicCAS64:
++    case Opcode::A64AtomicCAS128:
++#endif
+         return true;
+ 
+     default:
+diff --git a/src/dynarmic/ir/opcodes.inc b/src/dynarmic/ir/opcodes.inc
+index fd2b6250..f1f7a455 100644
+--- a/src/dynarmic/ir/opcodes.inc
++++ b/src/dynarmic/ir/opcodes.inc
+@@ -762,6 +762,17 @@ A64OPC(ExclusiveWriteMemory16,                              U32,            U64,
+ A64OPC(ExclusiveWriteMemory32,                              U32,            U64,            U64,            U32,            AccType         )
+ A64OPC(ExclusiveWriteMemory64,                              U32,            U64,            U64,            U64,            AccType         )
+ A64OPC(ExclusiveWriteMemory128,                             U32,            U64,            U64,            U128,           AccType         )
++#if defined(__x86_64__) || defined(_M_X64)
++A64OPC(AtomicRMW8,                                          U8,             U64,            U64,            U8,             U8              )
++A64OPC(AtomicRMW16,                                         U16,            U64,            U64,            U16,            U8              )
++A64OPC(AtomicRMW32,                                         U32,            U64,            U64,            U32,            U8              )
++A64OPC(AtomicRMW64,                                         U64,            U64,            U64,            U64,            U8              )
++A64OPC(AtomicCAS8,                                          U8,             U64,            U64,            U8,             U8              )
++A64OPC(AtomicCAS16,                                         U16,            U64,            U64,            U16,            U16             )
++A64OPC(AtomicCAS32,                                         U32,            U64,            U64,            U32,            U32             )
++A64OPC(AtomicCAS64,                                         U64,            U64,            U64,            U64,            U64             )
++A64OPC(AtomicCAS128,                                        U128,           U64,            U64,            U128,           U128            )
++#endif
+ 
+ // Coprocessor
+ A32OPC(CoprocInternalOperation,                             Void,           CoprocInfo                                                      )

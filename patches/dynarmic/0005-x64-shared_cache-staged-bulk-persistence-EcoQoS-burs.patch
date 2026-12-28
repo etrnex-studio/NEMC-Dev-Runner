@@ -1,0 +1,2578 @@
+From 5011932f78ec7d3793952cc51e175f508eab5557 Mon Sep 17 00:00:00 2001
+From: NEMC-Dev-Runner Maintainers <maintainers@etrnex-studio.org>
+Date: Sun, 27 Dec 2026 23:48:53 +0800
+Subject: [PATCH] x64/shared_cache: staged bulk persistence, EcoQoS burst
+ relief, batched RegisterIncoming and fast promotion
+
+---
+ CMakeLists.txt                                |   1 +
+ src/dynarmic/CMakeLists.txt                   |   3 +-
+ .../backend/x64/a64_baseline_emit.inc         |  14 +
+ src/dynarmic/backend/x64/a64_baseline_jit.inc |  23 +-
+ .../backend/x64/a64_baseline_system.cpp       |   8 +-
+ src/dynarmic/backend/x64/a64_emit_x64.cpp     |  65 +-
+ src/dynarmic/backend/x64/a64_emit_x64.h       |  19 +-
+ src/dynarmic/backend/x64/a64_interface.cpp    |   2 +-
+ .../backend/x64/a64_persistent_cache.cpp      |  47 +-
+ .../backend/x64/a64_persistent_cache.h        |   3 +
+ .../backend/x64/a64_persistent_cache.inc      | 823 ++++++++++++++++--
+ .../backend/x64/a64_shared_code_cache.cpp     | 701 +++++++++++++--
+ .../backend/x64/a64_shared_code_cache.h       |   9 +
+ src/dynarmic/backend/x64/a64_shared_state.inc |   4 +
+ src/dynarmic/backend/x64/block_of_code.cpp    |  39 +-
+ src/dynarmic/backend/x64/block_of_code.h      |   9 +-
+ .../interface/A64/shared_code_cache.h         |   7 +
+ 17 files changed, 1586 insertions(+), 191 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d67820c6..f4269976 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -26,6 +26,7 @@ option(DYNARMIC_WARNINGS_AS_ERRORS "Warnings as errors" ${MASTER_PROJECT})
+ option(A2E_DYNARMIC_SHARDED_MONITOR "Use bucketed x64 exclusive reservations" ON)
+ option(A2E_DYNARMIC_PAGE_RANGE_INDEX "Use the compact JIT page-range index" ON)
+ option(A2E_DYNARMIC_LINEAR_IDENTITIES "Optimize IR identity chains and removal bookkeeping" ON)
++option(DYNARMIC_NEMC_SHARED_CACHE "Enable NEMC SharedCodeCache and Direct-IR extensions" ON)
+ if (NOT DEFINED DYNARMIC_FRONTENDS)
+     set(DYNARMIC_FRONTENDS "A32;A64" CACHE STRING "Selects which frontends to enable")
+ endif()
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index cb813a6d..ab9eef34 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -554,7 +554,8 @@ target_compile_definitions(dynarmic PRIVATE FMT_USE_USER_DEFINED_LITERALS=1)
+ target_compile_definitions(dynarmic PUBLIC
+     A2E_DYNARMIC_SHARDED_MONITOR=$<BOOL:${A2E_DYNARMIC_SHARDED_MONITOR}>
+     A2E_DYNARMIC_PAGE_RANGE_INDEX=$<BOOL:${A2E_DYNARMIC_PAGE_RANGE_INDEX}>
+-    A2E_DYNARMIC_LINEAR_IDENTITIES=$<BOOL:${A2E_DYNARMIC_LINEAR_IDENTITIES}>)
++    A2E_DYNARMIC_LINEAR_IDENTITIES=$<BOOL:${A2E_DYNARMIC_LINEAR_IDENTITIES}>
++    DYNARMIC_NEMC_SHARED_CACHE=$<BOOL:${DYNARMIC_NEMC_SHARED_CACHE}>)
+ 
+ if (DYNARMIC_USE_PRECOMPILED_HEADERS)
+     set(PRECOMPILED_HEADERS "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/ir/ir_emitter.h>")
+diff --git a/src/dynarmic/backend/x64/a64_baseline_emit.inc b/src/dynarmic/backend/x64/a64_baseline_emit.inc
+index b8bfd8e4..aea9c753 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_emit.inc
++++ b/src/dynarmic/backend/x64/a64_baseline_emit.inc
+@@ -143,6 +143,20 @@ void A64EmitX64::GenBaselineReturn() {
+     code.mov(code.qword[code.rbx + offsetof(A64JitState::SharedDispatchCacheEntry, entrypoint)], code.rax);
+     code.mov(code.qword[code.rbx + offsetof(A64JitState::SharedDispatchCacheEntry, generation)], code.rdx);
+     code.jmp(code.rax);
++
++    code.align();
++    shared_call_svc = code.getCurr<const void*>();
++    // Tail-jumped from SharedCodeCache blocks with EAX = swi and guest PC
++    // already stored in jit_state.pc. Zero shared return frames remain on the
++    // host stack, so SharedCodeCacheAccess::CallSVC can safely unpin the reader
++    // epoch across blocking syscalls and re-pin before returning to native code.
++    code.SwitchMxcsrOnExit();
++    code.mov(code.ABI_PARAM1, code.r15);
++    code.mov(code.ABI_PARAM2.cvt32(), code.eax);
++    code.call(code.qword[code.r15 + offsetof(A64JitState, shared_call_svc_helper)]);
++    EmitReloadCachedRegisters();
++    code.SwitchMxcsrOnEntry();
++    code.jmp(baseline_return);
+ }
+ 
+ A64EmitX64::BlockDescriptor A64EmitX64::EmitBaseline(
+diff --git a/src/dynarmic/backend/x64/a64_baseline_jit.inc b/src/dynarmic/backend/x64/a64_baseline_jit.inc
+index 5d308451..8833ced1 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_jit.inc
++++ b/src/dynarmic/backend/x64/a64_baseline_jit.inc
+@@ -17,9 +17,13 @@
+         jit_state.baseline_hot_return = emitter.GetBaselineHotReturn();
+         jit_state.shared_dispatch = emitter.GetBaselineReturn();
+         jit_state.shared_indirect_lookup = emitter.GetSharedIndirectLookup();
++        jit_state.shared_call_svc = emitter.GetSharedCallSVC();
+         if (shared_reader) {
+             jit_state.shared_dispatch_table = SharedCodeCacheAccess::DispatchTable(*conf.shared_code_cache);
+             jit_state.shared_dispatch_mask = SharedCodeCacheAccess::DispatchMask(*conf.shared_code_cache);
++            jit_state.shared_cache_ptr = conf.shared_code_cache.get();
++            jit_state.shared_cache_reader = shared_reader.get();
++            jit_state.shared_call_svc_helper = &SharedCodeCacheAccess::CallSVC;
+         }
+ #if A2E_DYNARMIC_SHARDED_MONITOR
+         if (conf.global_monitor)
+@@ -40,7 +44,7 @@
+             hot_sample_sequence = hot_sample_sequence * 1664525u + 1013904223u;
+             // Sparse jittered sampling keeps short loops out of the C++
+             // dispatcher and limits callbacks for short-lived code.
+-            jit_state.baseline_hot_countdown = 64 + (hot_sample_sequence >> 26);
++            jit_state.baseline_hot_countdown = 16 + (hot_sample_sequence >> 28);
+             ++cache_statistics.hot_samples;
+         }
+ 
+@@ -50,7 +54,8 @@
+                 ++cache_statistics.shared_cache_hits;
+                 return optimized;
+             }
+-            if (SharedCodeCacheAccess::RestoreForLocation(*conf.shared_code_cache, current_location.Value())) {
++            if (!emitter.GetBasicBlock(current_location) &&
++                SharedCodeCacheAccess::RestoreForLocation(*conf.shared_code_cache, current_location.Value())) {
+                 // Restoring can perform I/O and permit region retirement. Do
+                 // not carry an entry across that work or the epoch refresh.
+                 RefreshSharedCacheReader();
+@@ -63,18 +68,14 @@
+             if (sampled && conf.enable_baseline_hot_optimization) {
+                 using Clock = std::chrono::steady_clock;
+                 const auto now = Clock::now();
++                if (hot_samples.size() >= 65536u && !hot_samples.contains(current_location.Value()))
++                    hot_samples.clear();
+                 auto& heat = hot_samples[current_location.Value()];
+                 if (heat.observations == 0)
+                     heat.first_observation = now;
+                 if (heat.observations != std::numeric_limits<u32>::max())
+                     ++heat.observations;
+-                // Repetition within a microsecond-long one-shot invocation
+-                // is poor evidence for asynchronous compilation: the worker
+-                // usually finishes after that code has stopped executing.
+-                // Require repeated observations spanning time, then retry
+-                // with backoff if publication/capacity is not ready yet.
+-                if (heat.observations >= 2 && now >= heat.next_request &&
+-                    now - heat.first_observation >= std::chrono::microseconds(50)) {
++                if (heat.observations >= 2 && now >= heat.next_request) {
+                     SharedCodeSnapshot snapshot;
+                     snapshot.location = current_location.Value();
+                     snapshot.revision = SharedCodeCacheAccess::Revision(*conf.shared_code_cache);
+@@ -111,8 +112,8 @@
+                     cache_statistics.baseline_reclamation_max_nanoseconds, elapsed);
+             }
+             jit_state.ResetRSB();
+-            for (const auto key : reclaimed.evicted_locations)
+-                hot_samples.erase(key);
++            if (hot_samples.size() > 65536u)
++                hot_samples.clear();
+             cache_statistics.baseline_reclaimed_blocks += reclaimed.reclaimed_blocks;
+             cache_statistics.baseline_reclaimed_bytes += reclaimed.reclaimed_bytes;
+             cache_statistics.baseline_reclaimed_segments += reclaimed.reclaimed_segments;
+diff --git a/src/dynarmic/backend/x64/a64_baseline_system.cpp b/src/dynarmic/backend/x64/a64_baseline_system.cpp
+index 0a1128d6..5bcdff49 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_system.cpp
++++ b/src/dynarmic/backend/x64/a64_baseline_system.cpp
+@@ -196,7 +196,13 @@ bool ExecuteBaselineSystem(A64JitState* pointer, u32 instruction, StackLayout* s
+     }
+     if ((instruction & 0xffe0001fu) == 0xd4000001u) {
+         state.pc += 4;
+-        callbacks.CallSVC((instruction >> 5) & 65535);
++        state.exclusive_state = 0;
++        const u32 swi = (instruction >> 5) & 65535;
++        if (state.shared_call_svc_helper) {
++            state.shared_call_svc_helper(&state, swi);
++        } else {
++            callbacks.CallSVC(swi);
++        }
+         return true;
+     }
+     // BRK uses the configured architectural breakpoint callback. HLT needs a
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index 613c57dd..0b4c74a1 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -57,8 +57,10 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
+         : EmitX64(code), shared_optimized(shared_optimized), conf(conf), jit_interface{jit_interface}
+         , fast_dispatch_table(shared_optimized ? nullptr : std::make_unique<FastDispatchEntry[]>(fast_dispatch_table_size))
+         , shared_fastmem_buckets(shared_optimized ? std::make_unique<std::atomic<const SharedFastmemRecord*>[]>(shared_fastmem_bucket_count) : nullptr) {
+-    GenMemory128Accessors();
+-    GenFastmemFallbacks();
++    if (shared_optimized || !conf.enable_baseline_hot_optimization) {
++        GenMemory128Accessors();
++        GenFastmemFallbacks();
++    }
+     if (!shared_optimized) {
+         GenTerminalHandlers();
+         GenBaselineReturn();
+@@ -332,14 +334,16 @@ void A64EmitX64::RegisterFastmemPatch(u64 rip, FastmemPatchInfo info) {
+         fastmem_patch_info.emplace(rip, std::move(info));
+         return;
+     }
+-    info.recompile = false;
+     const size_t bucket = ((rip >> 4) ^ (rip >> 16)) & (shared_fastmem_bucket_count - 1);
+     auto& head = shared_fastmem_buckets[bucket];
+-    auto node = std::make_unique<SharedFastmemRecord>(SharedFastmemRecord{
+-        rip, std::move(info), head.load(std::memory_order_relaxed)});
+-    const auto* published = node.get();
+-    shared_fastmem_records.push_back(std::move(node));
+-    head.store(published, std::memory_order_release);
++    if (shared_fastmem_chunks.empty() || shared_fastmem_chunks.back()->count >= SharedFastmemChunk::kCapacity) {
++        shared_fastmem_chunks.push_back(std::make_unique<SharedFastmemChunk>());
++    }
++    auto& chunk = *shared_fastmem_chunks.back();
++    auto& node = chunk.items[chunk.count++];
++    node = SharedFastmemRecord{rip, info.resume_rip, info.callback, head.load(std::memory_order_relaxed)};
++    ++shared_fastmem_count;
++    head.store(&node, std::memory_order_release);
+ }
+ 
+ FakeCall A64EmitX64::SharedFastmemCallback(u64 rip) const {
+@@ -347,7 +351,7 @@ FakeCall A64EmitX64::SharedFastmemCallback(u64 rip) const {
+     for (const auto* node = shared_fastmem_buckets[bucket].load(std::memory_order_acquire);
+          node; node = node->next) {
+         if (node->rip == rip) {
+-            return FakeCall{.call_rip = node->info.callback, .ret_rip = node->info.resume_rip};
++            return FakeCall{.call_rip = node->callback, .ret_rip = node->resume_rip};
+         }
+     }
+     fmt::print("dynarmic: Segfault in shared JIT code is not a registered fastmem access: {:016x}\n", rip);
+@@ -357,10 +361,14 @@ FakeCall A64EmitX64::SharedFastmemCallback(u64 rip) const {
+ std::vector<A64EmitX64::PersistentFault> A64EmitX64::PersistentFaults() const {
+     std::vector<PersistentFault> result;
+     const auto base = reinterpret_cast<u64>(code.getCode());
+-    result.reserve(shared_fastmem_records.size());
+-    for (const auto& fault : shared_fastmem_records)
+-        result.push_back({fault->rip - base, fault->info.resume_rip ? fault->info.resume_rip - base : 0,
+-                          fault->info.callback - base});
++    result.reserve(shared_fastmem_count);
++    for (const auto& chunk : shared_fastmem_chunks) {
++        for (size_t i = 0; i < chunk->count; ++i) {
++            const auto& fault = chunk->items[i];
++            result.push_back({fault.rip - base, fault.resume_rip ? fault.resume_rip - base : 0,
++                              fault.callback - base});
++        }
++    }
+     return result;
+ }
+ 
+@@ -517,6 +525,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+ 
+     ASSERT(block.GetCondition() == IR::Cond::AL);
+ 
++    bool shared_svc_tail_jumped = false;
+     for (auto iter = block.begin(); iter != block.end(); ++iter) {
+         IR::Inst* inst = &*iter;
+ 
+@@ -531,6 +540,28 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+             continue;
+         }
+ 
++        if (shared_optimized && inst->GetOpcode() == IR::Opcode::A64CallSupervisor &&
++            std::next(iter) == block.end()) {
++            ctx.reg_alloc.HostCall(nullptr);
++            auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++            ASSERT(args[0].IsImmediate());
++            const u32 imm = args[0].GetImmediateU32();
++            EmitSharedLoopFlush();
++            EmitSharedPCFlush();
++            code.mov(code.byte[r15 + offsetof(A64JitState, exclusive_state)], u8(0));
++            if (conf.enable_cycle_counting) {
++                EmitAddCycles(block.CycleCount());
++            }
++            code.mov(eax, imm);
++            // Tail-jump into the owning thread's permanent prelude trampoline so
++            // zero evictable SharedCodeCache return addresses sit on the stack
++            // during potentially blocking CallSVC syscalls.
++            code.jmp(qword[r15 + offsetof(A64JitState, shared_call_svc)]);
++            ctx.reg_alloc.EndOfAllocScope();
++            shared_svc_tail_jumped = true;
++            break;
++        }
++
+         // Call the relevant Emit* member function.
+         switch (inst->GetOpcode()) {
+ #define OPCODE(name, type, ...)            \
+@@ -561,10 +592,12 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+ 
+     reg_alloc.AssertNoMoreUses();
+ 
+-    if (conf.enable_cycle_counting) {
+-        EmitAddCycles(block.CycleCount());
++    if (!shared_svc_tail_jumped) {
++        if (conf.enable_cycle_counting) {
++            EmitAddCycles(block.CycleCount());
++        }
++        EmitX64::EmitTerminal(block.GetTerminal(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+     }
+-    EmitX64::EmitTerminal(block.GetTerminal(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+     code.int3();
+ 
+     for (auto& deferred_emit : ctx.deferred_emits) {
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
+index e1cad5fb..daecf22c 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.h
++++ b/src/dynarmic/backend/x64/a64_emit_x64.h
+@@ -70,6 +70,7 @@ public:
+     const void* GetBaselineReturn() const { return baseline_return; }
+     const void* GetBaselineHotReturn() const { return baseline_hot_return; }
+     const void* GetSharedIndirectLookup() const { return shared_indirect_lookup; }
++    const void* GetSharedCallSVC() const { return shared_call_svc; }
+     struct PersistentFault { u64 rip, resume, callback; };
+     std::vector<PersistentFault> PersistentFaults() const;
+     void RestorePersistentFaults(std::span<const PersistentFault> faults);
+@@ -101,9 +102,9 @@ protected:
+     std::unique_ptr<FastDispatchEntry[]> fast_dispatch_table;
+     void ClearFastDispatchTable();
+ 
+-    void (*memory_read_128)();
+-    void (*memory_write_128)();
+-    void (*memory_exclusive_write_128)();
++    void (*memory_read_128)() = nullptr;
++    void (*memory_write_128)() = nullptr;
++    void (*memory_exclusive_write_128)() = nullptr;
+     void GenMemory128Accessors();
+ 
+     std::map<std::tuple<bool, size_t, int, int>, void (*)()> read_fallbacks;
+@@ -119,6 +120,7 @@ protected:
+     const void* baseline_return = nullptr;
+     const void* baseline_hot_return = nullptr;
+     const void* shared_indirect_lookup = nullptr;
++    const void* shared_call_svc = nullptr;
+ 
+     // Only the owning execution thread reads or changes this arena metadata.
+     // Shared optimized emitters never allocate from it.
+@@ -162,12 +164,19 @@ protected:
+     // complete shared region is destroyed after its reader grace period.
+     struct SharedFastmemRecord {
+         u64 rip;
+-        FastmemPatchInfo info;
++        u64 resume_rip;
++        u64 callback;
+         const SharedFastmemRecord* next;
+     };
++    struct SharedFastmemChunk {
++        static constexpr size_t kCapacity = 1024;
++        std::array<SharedFastmemRecord, kCapacity> items{};
++        size_t count = 0;
++    };
+     static constexpr size_t shared_fastmem_bucket_count = 4096;
+     std::unique_ptr<std::atomic<const SharedFastmemRecord*>[]> shared_fastmem_buckets;
+-    std::vector<std::unique_ptr<SharedFastmemRecord>> shared_fastmem_records;
++    std::vector<std::unique_ptr<SharedFastmemChunk>> shared_fastmem_chunks;
++    size_t shared_fastmem_count = 0;
+     void RegisterFastmemPatch(u64 rip, FastmemPatchInfo info);
+     FakeCall SharedFastmemCallback(u64 rip) const;
+ 
+diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
+index 0a9381d4..56634783 100644
+--- a/src/dynarmic/backend/x64/a64_interface.cpp
++++ b/src/dynarmic/backend/x64/a64_interface.cpp
+@@ -113,7 +113,7 @@ struct Jit::Impl final {
+ public:
+     Impl(Jit* jit, UserConfig config)
+             : conf(PrepareConfig(std::move(config)))
+-            , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf))
++            , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf), false, conf.enable_baseline_hot_optimization ? (64u * 1024u) : 0u, conf.enable_baseline_hot_optimization ? (64u * 1024u) : 0u)
+             , emitter(block_of_code, conf, jit)
+             , polyfill_options(GenPolyfillOptions(block_of_code)) {
+         ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
+diff --git a/src/dynarmic/backend/x64/a64_persistent_cache.cpp b/src/dynarmic/backend/x64/a64_persistent_cache.cpp
+index 54ea5309..4e06ae13 100644
+--- a/src/dynarmic/backend/x64/a64_persistent_cache.cpp
++++ b/src/dynarmic/backend/x64/a64_persistent_cache.cpp
+@@ -478,11 +478,24 @@ std::vector<std::uint8_t> ReadData(const Index& index) {
+     return bytes;
+ }
+ 
++std::vector<std::uint8_t> ReadPayload(const Index& index) {
++    if (!index.file || index.data_file_offset > index.file_size)
++        throw std::runtime_error("A64 cache file is not open");
++    return index.file->Read(index.data_file_offset, index.file_size - index.data_file_offset);
++}
++
+ BlockRecord ReadBlock(const Index& index, std::size_t ordinal) {
+     if (!index.file || ordinal >= index.blocks.size()) throw std::runtime_error("Invalid A64 cache block ordinal");
+     const auto& indexed = index.blocks[ordinal];
+     const auto bytes = index.file->Read(indexed.record_offset, indexed.record_size);
+-    if (Hash(bytes) != indexed.record_checksum) throw std::runtime_error("Damaged A64 cache block record");
++    return ParseBlock(index, ordinal, bytes);
++}
++
++BlockRecord ParseBlock(const Index& index, std::size_t ordinal, std::span<const std::uint8_t> bytes) {
++    if (ordinal >= index.blocks.size()) throw std::runtime_error("Invalid A64 cache block ordinal");
++    const auto& indexed = index.blocks[ordinal];
++    if (bytes.size() != indexed.record_size || Hash(bytes) != indexed.record_checksum)
++        throw std::runtime_error("Damaged A64 cache block record");
+     Reader r{bytes}; BlockRecord record; record.read_bytes = bytes.size();
+     auto& block = record.block;
+     block.location = r.Ref(); block.entry = r.Integer<std::uint64_t>(); block.size = r.Integer<std::uint64_t>();
+@@ -544,4 +557,36 @@ void Trim(const std::filesystem::path& directory, std::uint64_t maximum_bytes) {
+ #endif
+     }
+ }
++
++void TrimFileCount(const std::filesystem::path& directory, std::size_t max_files) {
++    struct Entry { std::filesystem::path path; std::uint64_t size; std::filesystem::file_time_type time; };
++    std::vector<Entry> files;
++    std::error_code ec;
++    if (!std::filesystem::is_directory(directory, ec)) return;
++    for (const auto& file : std::filesystem::directory_iterator(directory, ec)) {
++        if (!file.is_regular_file() || file.path().extension() != ".a64c") continue;
++        std::error_code f_ec;
++        const auto sz = file.file_size(f_ec);
++        const auto tm = file.last_write_time(f_ec);
++        if (!f_ec) files.push_back({file.path(), sz, tm});
++    }
++    if (files.size() <= max_files) return;
++    constexpr std::uint64_t kHealthyMinBytes = 2ULL * 1024ULL * 1024ULL;
++    std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) {
++        const bool a_healthy = (a.size >= kHealthyMinBytes);
++        const bool b_healthy = (b.size >= kHealthyMinBytes);
++        if (a_healthy != b_healthy) return !a_healthy;
++        if (a.time != b.time) return a.time < b.time;
++        return a.size < b.size;
++    });
++    const std::size_t to_remove = files.size() - max_files;
++    for (std::size_t i = 0; i < to_remove; ++i) {
++#ifdef _WIN32
++        (void)Remove(files[i].path);
++#else
++        std::error_code rem_ec;
++        (void)std::filesystem::remove(files[i].path, rem_ec);
++#endif
++    }
++}
+ } // namespace Dynarmic::A64::Persistent
+diff --git a/src/dynarmic/backend/x64/a64_persistent_cache.h b/src/dynarmic/backend/x64/a64_persistent_cache.h
+index ce235c3f..313ca477 100644
+--- a/src/dynarmic/backend/x64/a64_persistent_cache.h
++++ b/src/dynarmic/backend/x64/a64_persistent_cache.h
+@@ -78,8 +78,11 @@ std::uint64_t Hash(std::span<const std::uint8_t> bytes, std::uint64_t seed = 146
+ std::string Key(const Region& region);
+ Index ReadIndex(const std::filesystem::path& path, std::uint64_t maximum_bytes);
+ std::vector<std::uint8_t> ReadData(const Index& index);
++std::vector<std::uint8_t> ReadPayload(const Index& index);
++BlockRecord ParseBlock(const Index& index, std::size_t ordinal, std::span<const std::uint8_t> bytes);
+ BlockRecord ReadBlock(const Index& index, std::size_t ordinal);
+ void Write(const std::filesystem::path& path, const Region& region);
+ void Trim(const std::filesystem::path& directory, std::uint64_t maximum_bytes);
++void TrimFileCount(const std::filesystem::path& directory, std::size_t max_files);
+ 
+ } // namespace Dynarmic::A64::Persistent
+diff --git a/src/dynarmic/backend/x64/a64_persistent_cache.inc b/src/dynarmic/backend/x64/a64_persistent_cache.inc
+index eb81c8fa..a374c7cd 100644
+--- a/src/dynarmic/backend/x64/a64_persistent_cache.inc
++++ b/src/dynarmic/backend/x64/a64_persistent_cache.inc
+@@ -6,7 +6,7 @@ std::uint64_t SharedCodeCache::Impl::PersistentContract() const {
+     const auto& c = *compile_config;
+     // Pointer presence and code-generation choices belong to the contract;
+     // process addresses are supplied by relocation or the executing Jit.
+-    const std::array<std::uint64_t, 29> values{
++    const std::array<std::uint64_t, 30> values{
+         c.global_monitor != nullptr, static_cast<u64>(c.optimizations), c.unsafe_optimizations,
+         c.hook_data_cache_operations, c.hook_isb, c.hook_hint_instructions,
+         c.cntfrq_el0, c.ctr_el0, c.dczid_el0, c.tpidr_el0 != nullptr, c.tpidrro_el0 != nullptr,
+@@ -16,7 +16,8 @@ std::uint64_t SharedCodeCache::Impl::PersistentContract() const {
+         c.fastmem_pointer == uintptr_t{0}, c.optimize_zero_base_fastmem, c.fastmem_address_space_bits,
+         c.silently_mirror_fastmem, c.fastmem_exclusive_access, c.define_unpredictable_behaviour,
+         c.wall_clock_cntpct, c.check_halt_on_memory_access, c.memory_callbacks_preserve_state,
+-        c.enable_cycle_counting};
++        c.enable_cycle_counting,
++        u64{1}}; // v2: tail-jumped shared_call_svc epoch-unpinning ABI
+     return Persistent::Hash({reinterpret_cast<const std::uint8_t*>(values.data()), sizeof(values)});
+ }
+ 
+@@ -179,44 +180,93 @@ void SharedCodeCache::Impl::SavePersistent(bool force) {
+         std::size_t budget;
+         {
+             std::lock_guard lock(mutex);
++            // Skip mid-run post-shrink writes once boot files already fill MaxPersistentFileCount()
++            // so post-HUD gameplay never writes .a64c files only to immediately delete them.
++            if (!force && PostShrinkPersistenceSaturatedLocked())
++                return;
+             budget = regions.size();
+         }
+         std::unordered_set<std::uintptr_t> visited;
+         visited.reserve(budget);
++        const auto flush_deadline = force
++            ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(50))
++            : std::chrono::steady_clock::time_point{};
+         bool wrote = false;
+         while (budget--) {
+             std::optional<Persistent::Region> saved;
+             std::string filename;
+             bool selected = false;
++            std::vector<std::vector<std::pair<std::uint64_t, std::uint32_t>>> released_source_words;
++            std::vector<BlockOfCode::Relocation> released_relocations;
+             {
+-                std::lock_guard lock(mutex);
++                std::unique_lock lock(mutex);
+                 const auto started = std::chrono::steady_clock::now();
+-                for (auto& region : regions) {
+-                    if (region->restored || region->retired || region->building || region->records.empty() ||
+-                        region->saved_records == region->records.size() ||
+-                        visited.contains(reinterpret_cast<std::uintptr_t>(region.get())) ||
+-                        (!force && !region->sealed && started - region->last_checkpoint < std::chrono::seconds(5)))
+-                        continue;
+-                    visited.insert(reinterpret_cast<std::uintptr_t>(region.get()));
+-                    selected = true;
+-                    try {
+-                        saved = SnapshotPersistent(*region);
+-                        if (saved) {
+-                            if (region->save_file.empty()) region->save_file = Persistent::Key(*saved) + ".a64c";
+-                            filename = region->save_file;
++                for (;;) {
++                    bool saw_building = false;
++                    for (auto& region : regions) {
++                        // NEMC_OVERLAY_HUNK8_V3 NEMC_OVERLAY_HUNK15_JA2: coalesce unsealed writes at shutdown (force=true); mid-run only persist sealed regions.
++                        if (region->restored || region->retired || region->records.empty() ||
++                            region->saved_records == region->records.size() ||
++                            visited.contains(reinterpret_cast<std::uintptr_t>(region.get())) ||
++                            (!force && !region->sealed))
++                            continue;
++                        if (region->building) {
++                            if (force) saw_building = true;
++                            continue;
+                         }
+-                    } catch (...) { ++statistics.persistence_failures; }
+-                    // Unrepresentable records must not prevent reclamation.
+-                    // A captured snapshot owns every byte before retirement.
+-                    region->saved_records = region->records.size();
+-                    region->last_checkpoint = started;
+-                    break;
++                        const std::size_t region_body = (region->code.getSize() > region->code.PreludeSize())
++                            ? (region->code.getSize() - region->code.PreludeSize()) : std::size_t{0};
++                        if (!region->sealed) {
++                            // At shutdown (force=true), seal & persist non-trivial active partial
++                            // regions (>= 256 KiB or >= 64 blocks) so tail blocks from up to 8
++                            // compiler workers are not lost across warm restarts.
++                            if (region_body < (256U * 1024U) && region->records.size() < 64U) {
++                                visited.insert(reinterpret_cast<std::uintptr_t>(region.get()));
++                                continue;
++                            }
++                            region->sealed = true;
++                            for (auto*& ptr : active)
++                                if (ptr == region.get()) ptr = nullptr;
++                        }
++                        visited.insert(reinterpret_cast<std::uintptr_t>(region.get()));
++                        selected = true;
++                        try {
++                            saved = SnapshotPersistent(*region);
++                            if (saved) {
++                                if (region->save_file.empty()) region->save_file = Persistent::Key(*saved) + ".a64c";
++                                filename = region->save_file;
++                            }
++                        } catch (...) { ++statistics.persistence_failures; }
++                        // Unrepresentable records must not prevent reclamation.
++                        // A captured snapshot owns every byte before retirement.
++                        region->saved_records = region->records.size();
++                        region->last_checkpoint = started;
++                        // Release dead source_words and relocations outside mutex once sealed & snapshotted.
++                        if (region->sealed) {
++                            released_source_words.reserve(region->records.size());
++                            for (auto& rec : region->records) {
++                                if (!rec->source_words.empty()) {
++                                    released_source_words.emplace_back();
++                                    released_source_words.back().swap(rec->source_words);
++                                }
++                            }
++                            released_relocations = region->code.TakeRelocations();
++                        }
++                        break;
++                    }
++                    if (selected || !saw_building || std::chrono::steady_clock::now() >= flush_deadline)
++                        break;
++                    ++persistence_flush_waiters;
++                    changed.wait_until(lock, flush_deadline);
++                    --persistence_flush_waiters;
+                 }
+                 const auto elapsed = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     std::chrono::steady_clock::now() - started).count());
+                 statistics.snapshot_nanoseconds += elapsed;
+                 statistics.snapshot_max_nanoseconds = std::max(statistics.snapshot_max_nanoseconds, elapsed);
+             }
++            released_source_words.clear();
++            released_relocations.clear();
+             if (!selected) break;
+             changed.notify_all();
+             if (!saved) continue;
+@@ -227,6 +277,10 @@ void SharedCodeCache::Impl::SavePersistent(bool force) {
+                 const auto bytes = std::filesystem::file_size(path);
+                 std::lock_guard lock(mutex);
+                 ++statistics.persisted_regions; statistics.persistent_bytes += bytes;
++                if (soft_capacity_bytes == config.capacity_bytes) {
++                    preserved_boot_files.insert(filename);
++                    UpdatePostShrinkPersistenceFlagsLocked();
++                }
+                 wrote = true;
+             } catch (...) {
+                 std::lock_guard lock(mutex); ++statistics.persistence_failures;
+@@ -241,7 +295,29 @@ void SharedCodeCache::Impl::SavePersistent(bool force) {
+         }
+         if (wrote) {
+             const auto started = std::chrono::steady_clock::now();
++            // Refresh mtime on resident restored regions before trimming so LRU
++            // disk eviction retains the proven cross-session boot core instead
++            // of deleting the oldest boot regions in favor of late tail files.
++            std::unordered_set<std::string> live_restored_files;
++            {
++                std::lock_guard lock(mutex);
++                live_restored_files.reserve(regions.size() + preserved_boot_files.size());
++                for (const auto& name : preserved_boot_files)
++                    live_restored_files.insert(name);
++                for (const auto& region : regions) {
++                    if (region->restored && !region->retired && !region->persistent_file.empty())
++                        live_restored_files.insert(region->persistent_file);
++                }
++            }
++            if (!live_restored_files.empty()) {
++                const auto touch_time = std::filesystem::file_time_type::clock::now() + std::chrono::seconds(1);
++                for (const auto& name : live_restored_files) {
++                    std::error_code ec;
++                    std::filesystem::last_write_time(config.persistent_directory / name, touch_time, ec);
++                }
++            }
+             Persistent::Trim(config.persistent_directory, config.persistent_capacity_bytes);
++            Persistent::TrimFileCount(config.persistent_directory, MaxPersistentFileCount());
+             const auto elapsed = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                 std::chrono::steady_clock::now() - started).count());
+             std::lock_guard lock(mutex);
+@@ -254,69 +330,672 @@ void SharedCodeCache::Impl::SavePersistent(bool force) {
+ }
+ 
+ void SharedCodeCache::Impl::PersistenceWorker() {
++    ApplySharedWorkerBackgroundPriority();
++    std::size_t active_shrink_target = 0;
+     for (;;) {
+-        std::unique_lock lock(mutex);
+-        changed.wait_for(lock, std::chrono::milliseconds(250), [&] { return stopping || persistence_requested; });
+-        if (stopping) return;
+-        persistence_requested = false;
+-        lock.unlock();
+-        SavePersistent(false);
++        bool run_save = false;
++        {
++            std::unique_lock lock(mutex);
++            if (active_shrink_target == 0) {
++                changed.wait_for(lock, std::chrono::milliseconds(1000), [&] {
++                    return stopping || persistence_requested || pending_shrink_target_bytes != 0;
++                });
++            }
++            if (stopping) return;
++            persistence_requested = false;
++            if (pending_shrink_target_bytes != 0) {
++                active_shrink_target = pending_shrink_target_bytes;
++                pending_shrink_target_bytes = 0;
++                SealActiveRegionsForShrinkLocked(active_shrink_target);
++                run_save = !PostShrinkPersistenceSaturatedLocked();
++            } else if (active_shrink_target == 0) {
++                run_save = !PostShrinkPersistenceSaturatedLocked();
++            }
++        }
++        if (run_save)
++            SavePersistent(false);
++        if (active_shrink_target != 0) {
++            // Pace post-HUD shrink: retire at most 2 regions per 30 ms step and wait for
++            // serialized reclamation to clear retired_regions, preventing 35-region bursts.
++            std::unique_lock lock(mutex);
++            if (stopping) return;
++            if (pending_shrink_target_bytes != 0) continue;
++            if (retired_regions != 0) {
++                changed.wait_for(lock, std::chrono::milliseconds(25), [&] {
++                    return stopping || retired_regions == 0 || pending_shrink_target_bytes != 0;
++                });
++                if (stopping) return;
++                if (pending_shrink_target_bytes != 0) continue;
++            }
++            SealActiveRegionsForShrinkLocked(active_shrink_target);
++            const std::size_t retired_now = ApplyShrinkStepLocked(active_shrink_target, /*max_retire=*/2);
++            const bool done = (NonRetiredBytesLocked() <= active_shrink_target);
++            if (done) {
++                active_shrink_target = 0;
++                changed.notify_all();
++            } else if (retired_now == 0) {
++                const bool any_building = std::any_of(regions.begin(), regions.end(), [](const auto& r) {
++                    return r->building && !r->retired;
++                });
++                if (!any_building && retired_regions == 0) {
++                    active_shrink_target = 0;
++                } else {
++                    changed.wait_for(lock, std::chrono::milliseconds(25), [&] {
++                        return stopping || pending_shrink_target_bytes != 0;
++                    });
++                }
++            } else {
++                changed.notify_all();
++                changed.wait_for(lock, std::chrono::milliseconds(30), [&] {
++                    return stopping || pending_shrink_target_bytes != 0;
++                });
++            }
++        }
++    }
++}
++
++std::size_t SharedCodeCache::Impl::MaxRestoreBytesLocked() const noexcept {
++    // Allow restoring up to 80% of cache capacity (e.g. >= 384 MiB on 512 MiB,
++    // >= 288 MiB on 384 MiB) while preserving headroom for active compiler
++    // workers so eager restore never triggers immediate region eviction.
++    const std::size_t cap_pct = (config.capacity_bytes * 80U) / 100U;
++    const std::size_t worker_reserve = config.region_size * std::max<std::size_t>(1U, config.worker_count);
++    const std::size_t headroom_cap = (config.capacity_bytes > worker_reserve)
++        ? (config.capacity_bytes - worker_reserve)
++        : std::size_t{0};
++    return std::min(cap_pct, headroom_cap);
++}
++
++std::size_t SharedCodeCache::Impl::MaxPersistentFileCount() const noexcept {
++    const std::size_t restore_slots = MaxRestoreBytesLocked() / config.region_size;
++    return std::clamp<std::size_t>(restore_slots, std::size_t{1}, std::size_t{64});
++}
++
++bool SharedCodeCache::Impl::RestorePersistentFile(const std::shared_ptr<const PersistentIndexFile>& file_ptr) {
++    if (config.persistent_directory.empty() || !file_ptr) return false;
++    const auto started = std::chrono::steady_clock::now();
++    const auto& filename = file_ptr->filename;
++    const auto& saved = file_ptr->saved;
++    {
++        std::lock_guard io(persistence_io);
++        if (stopping_io || restored_files.contains(filename) || restoring_files.contains(filename) ||
++            persistent_pending.contains(filename))
++            return false;
++        restoring_files.insert(filename);
++    }
++    bool fully_done = false;
++    SCOPE_EXIT {
++        {
++            std::lock_guard io(persistence_io);
++            restoring_files.erase(filename);
++            if (fully_done) {
++                restored_files.insert(filename);
++                persistent_pending.erase(filename);
++            }
++        }
++        restore_cv.notify_all();
++    };
++    std::list<std::unique_ptr<SharedRegion>> created;
++    bool charged = false;
++    SCOPE_EXIT {
++        created.clear();
++        if (charged) {
++            std::lock_guard lock(mutex);
++            statistics.allocated_bytes -= config.region_size;
++            if (restored_allocated_bytes >= config.region_size)
++                restored_allocated_bytes -= config.region_size;
++            changed.notify_all();
++        }
++    };
++    try {
++        UserConfig conf;
++        u64 start_revision = 0;
++        std::vector<std::optional<PersistentImage>> bindings(saved.images.size());
++        {
++            std::lock_guard lock(mutex);
++            if (!compile_config || stopping || compile_config->very_verbose_debugging_output) return false;
++            if (statistics.allocated_bytes + config.region_size > soft_capacity_bytes ||
++                restored_allocated_bytes + config.region_size > MaxRestoreBytesLocked())
++                return false;
++            start_revision = revision.load(std::memory_order_acquire);
++            for (std::size_t i = 0; i < saved.images.size(); ++i) {
++                const auto image = persistent_image_index.find(saved.images[i]);
++                if (image != persistent_image_index.end())
++                    bindings[i] = persistent_images[image->second];
++            }
++            statistics.allocated_bytes += config.region_size;
++            restored_allocated_bytes += config.region_size;
++            charged = true;
++            conf = *compile_config;
++        }
++        if (stopping_flag.load(std::memory_order_acquire)) return false;
++        std::vector<Persistent::HostImage> hosts;
++        hosts.reserve(saved.hosts.size());
++        for (const auto& host : saved.hosts) hosts.push_back(Persistent::ResolveHostImage(host));
++        const auto resolve = [&](const Persistent::Reference& ref, bool location) {
++            if (ref.image >= bindings.size()) throw std::runtime_error("Invalid persistent A64 image reference");
++            const auto& image = bindings[ref.image];
++            if (!image) throw MissingPersistentImage{};
++            const auto address = image->address + ref.offset;
++            if (!location && ref.flags) throw std::runtime_error("Invalid persistent A64 address flags");
++            return location ? (address & LocationDescriptor::pc_mask) | ref.flags : address;
++        };
++        const auto payload_bytes = Persistent::ReadPayload(saved);
++        if (stopping_flag.load(std::memory_order_acquire)) return false;
++        if (saved.data_size > payload_bytes.size()) throw std::runtime_error("Truncated A64 cache payload");
++        const auto data_span = std::span<const std::uint8_t>(payload_bytes.data(), static_cast<std::size_t>(saved.data_size));
++        if (Persistent::Hash(data_span) != saved.data_checksum)
++            throw std::runtime_error("Damaged A64 cache shared data");
++        created.push_back(std::make_unique<SharedRegion>(conf, config.region_size));
++        auto* region = created.front().get();
++        if (region->code.HostFeatures() != saved.features || region->code.PreludeSize() != saved.prelude ||
++            region->code.PersistentDataOffset() != saved.data_offset)
++            throw std::runtime_error("Persistent A64 prelude contract differs");
++        region->code.InitializePersistentBody(data_span, saved.body_end);
++        region->sealed = true;
++        region->restored = true;
++        region->persistent_file = filename;
++        const auto base = reinterpret_cast<u64>(region->code.getCode());
++        std::vector<std::unique_ptr<SharedPublishedBlock>> staged_records;
++        staged_records.reserve(saved.blocks.size());
++        std::vector<std::pair<u64, Persistent::Link>> staged_links;
++        std::vector<A64EmitX64::PersistentFault> staged_faults;
++        std::unordered_set<u64> used_cells;
++        bool had_missing_image = false;
++        for (std::size_t block_ordinal = 0; block_ordinal < saved.blocks.size(); ++block_ordinal) {
++            if ((block_ordinal & 15U) == 0U &&
++                (stopping_flag.load(std::memory_order_acquire) ||
++                 start_revision != revision.load(std::memory_order_acquire))) {
++                return false;
++            }
++            const auto& indexed = saved.blocks[block_ordinal];
++            if (indexed.record_offset < saved.data_file_offset ||
++                indexed.record_offset - saved.data_file_offset > payload_bytes.size() ||
++                indexed.record_size > payload_bytes.size() - (indexed.record_offset - saved.data_file_offset))
++                throw std::runtime_error("Invalid A64 cache block slice");
++            const auto rec_span = std::span<const std::uint8_t>(
++                payload_bytes.data() + (indexed.record_offset - saved.data_file_offset),
++                static_cast<std::size_t>(indexed.record_size));
++            try {
++                auto parsed = Persistent::ParseBlock(saved, block_ordinal, rec_span);
++                const auto& block = parsed.block;
++                auto record = std::make_unique<SharedPublishedBlock>();
++                record->location = resolve(block.location, true);
++                record->host_size = block.size;
++                bool words_match = true;
++                for (const auto& word : block.words) {
++                    const auto address = resolve(word.address, false);
++                    const auto& image = *bindings.at(word.address.image);
++                    if (image.size < 4 || address < image.address || address - image.address > image.size - 4 ||
++                        image.read_code(address) != word.instruction) {
++                        words_match = false;
++                        break;
++                    }
++                    if (!record->guest_ranges.empty() &&
++                        record->guest_ranges.back().last != std::numeric_limits<u64>::max() &&
++                        record->guest_ranges.back().last + 1 == address)
++                        record->guest_ranges.back().last = address + 3;
++                    else
++                        record->guest_ranges.push_back({address, address + 3});
++                }
++                if (!words_match || record->guest_ranges.empty()) continue;
++                std::vector<std::pair<u64, Persistent::Link>> block_links;
++                block_links.reserve(parsed.links.size());
++                for (const auto& link : parsed.links) {
++                    if (!used_cells.insert(link.cell).second)
++                        throw std::runtime_error("Duplicate persistent A64 link cell");
++                    block_links.emplace_back(resolve(link.location, true), link);
++                }
++                for (const auto& relocation : parsed.relocations) {
++                    u64 value = 0;
++                    switch (static_cast<BlockOfCode::RelocationKind>(relocation.kind)) {
++                    case BlockOfCode::RelocationKind::HostAddress: {
++                        const auto& host = hosts.at(relocation.target.image);
++                        if (relocation.target.flags || relocation.target.offset >= host.size)
++                            throw std::runtime_error("Invalid persistent A64 helper offset");
++                        value = host.base + relocation.target.offset;
++                        break;
++                    }
++                    case BlockOfCode::RelocationKind::GuestAddress:
++                    case BlockOfCode::RelocationKind::GuestPC:
++                        value = resolve(relocation.target, false);
++                        break;
++                    case BlockOfCode::RelocationKind::GuestLocation:
++                        value = resolve(relocation.target, true);
++                        break;
++                    case BlockOfCode::RelocationKind::GlobalMonitor:
++                        value = reinterpret_cast<u64>(conf.global_monitor);
++                        break;
++                    case BlockOfCode::RelocationKind::ExclusiveBuckets:
++#if A2E_DYNARMIC_SHARDED_MONITOR
++                        value = reinterpret_cast<u64>(GetExclusiveMonitorBuckets(conf.global_monitor));
++                        break;
++#else
++                        throw std::runtime_error("Persistent A64 monitor contract is unavailable");
++#endif
++                    default:
++                        throw std::runtime_error("Unknown persistent A64 relocation");
++                    }
++                    std::memcpy(parsed.body.data() + relocation.offset - block.entry, &value, sizeof(value));
++                }
++                if (record->guest_ranges.size() > SharedPublishedBlock::maximum_guest_ranges)
++                    throw std::runtime_error("Persistent A64 block has too many ranges");
++                record->guest_start = record->guest_ranges.front().first;
++                record->guest_end = record->guest_ranges.back().last;
++                record->entrypoint = reinterpret_cast<const void*>(base + block.entry);
++                for (auto& range : record->guest_ranges) range.owner = record.get();
++                region->code.ImportPersistentBlockStaged(block.entry, parsed.body);
++                for (const auto& fault : parsed.faults)
++                    staged_faults.push_back({fault.rip, fault.resume, fault.callback});
++                for (auto& link : block_links) staged_links.push_back(std::move(link));
++                staged_records.push_back(std::move(record));
++            } catch (const MissingPersistentImage&) {
++                had_missing_image = true;
++            }
++        }
++        if (staged_records.empty()) {
++            if (had_missing_image) eager_had_missing_image.store(true, std::memory_order_release);
++            fully_done = !had_missing_image;
++            return false;
++        }
++        region->code.SealPersistentBody();
++        {
++            std::lock_guard lock(mutex);
++            if (stopping || start_revision != revision.load(std::memory_order_acquire)) return false;
++            // Transfer ownership into `regions` BEFORE publishing any raw pointers
++            // into `incoming`, `published_ranges`, `completed`, or `index[]`.
++            // `list::splice` is noexcept; once spliced, any exception retires
++            // `region` via epoch-based reclamation so no dangling pointer or
++            // live-reader UAF is possible.
++            regions.splice(regions.end(), created);
++            charged = false;
++            try {
++                region->emitter.RestorePersistentFaults(staged_faults);
++                for (const auto& [target, link] : staged_links) {
++                    auto* cell = reinterpret_cast<std::atomic<const void*>*>(base + link.cell);
++                    const auto* fallback = reinterpret_cast<const void*>(base + link.fallback);
++                    std::construct_at(cell, fallback);
++                    RegisterIncomingLocked(*region, target, cell, fallback);
++                }
++                region->records = std::move(staged_records);
++                for (const auto& record : region->records) {
++                    const auto* published = record.get();
++                    if (!completed.contains(published->location)) {
++                        try {
++                            for (const auto& range : published->guest_ranges)
++                                published_ranges.Add(range.first, range.last, RangeKey(range));
++                            completed.emplace(published->location, published);
++                        } catch (...) {
++                            for (const auto& range : published->guest_ranges)
++                                published_ranges.Remove(RangeKey(range));
++                            throw;
++                        }
++                        PublishIndex(published);
++                        UpdateIncoming(published->location, published->entrypoint);
++                        ++statistics.restored_blocks;
++                    }
++                }
++            } catch (...) {
++                // `region` is already sealed, !building, !retired, and owned by
++                // `regions`. Retire() unpublishes any inserted records and
++                // schedules epoch-safe RemoveIncomingSource() + unmap.
++                Retire(*region);
++                throw;
++            }
++            statistics.live_blocks = completed.size();
++            ++statistics.restored_regions;
++            preserved_boot_files.insert(filename);
++            UpdatePostShrinkPersistenceFlagsLocked();
++            ++statistics.payload_files;
++            statistics.payload_bytes += payload_bytes.size();
++            const auto elapsed = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now() - started).count());
++            statistics.restore_nanoseconds += elapsed;
++            statistics.restore_max_nanoseconds = std::max(statistics.restore_max_nanoseconds, elapsed);
++        }
++        if (had_missing_image) eager_had_missing_image.store(true, std::memory_order_release);
++        fully_done = true;
++        return true;
++    } catch (...) {
++        std::lock_guard lock(mutex);
++        ++statistics.persistence_failures;
++        fully_done = true;
++        return false;
++    }
++}
++
++bool SharedCodeCache::Impl::LookupPersistentFiles(
++        std::uint64_t location, bool nonblocking,
++        std::vector<std::shared_ptr<const PersistentIndexFile>>& out_files,
++        bool& already_completed,
++        std::size_t& out_image_count, u64& out_epoch, u64& out_allocated) {
++    already_completed = false;
++    out_files.clear();
++    if (!persistent_index_nonempty.load(std::memory_order_acquire)) return false;
++    const auto pc = LocationDescriptor{IR::LocationDescriptor{location}}.PC();
++    const auto flags = location & ~LocationDescriptor::pc_mask;
++    std::string identity;
++    u64 offset = 0;
++    {
++        std::unique_lock lock(mutex, std::defer_lock);
++        if (nonblocking) {
++            if (!lock.try_lock()) return false;
++        } else {
++            lock.lock();
++        }
++        if (stopping) return false;
++        if (completed.contains(location)) {
++            already_completed = true;
++            return false;
++        }
++        out_image_count = persistent_images.size();
++        if (out_image_count == 0) return false;
++        out_epoch = generation.load(std::memory_order_relaxed);
++        out_allocated = statistics.allocated_bytes;
++        const auto missed = persistent_misses.find(location);
++        if (missed != persistent_misses.end() && missed->second == std::tuple{out_image_count, out_epoch, out_allocated})
++            return false;
++        if (persistent_image_order.size() != out_image_count) {
++            persistent_image_order.clear();
++            persistent_image_order.reserve(out_image_count);
++            for (std::size_t i = 0; i < out_image_count; ++i) persistent_image_order.push_back(i);
++            std::sort(persistent_image_order.begin(), persistent_image_order.end(), [&](auto left, auto right) {
++                return persistent_images[left].address < persistent_images[right].address;
++            });
++        }
++        auto image = std::upper_bound(persistent_image_order.begin(), persistent_image_order.end(), pc,
++            [&](u64 address, auto candidate) { return address < persistent_images[candidate].address; });
++        if (image == persistent_image_order.begin()) {
++            if (persistent_misses.size() >= config.max_pending_jobs) persistent_misses.clear();
++            persistent_misses[location] = {out_image_count, out_epoch, out_allocated};
++            return false;
++        }
++        const auto& registered = persistent_images[*std::prev(image)];
++        if (pc - registered.address >= registered.size) {
++            if (persistent_misses.size() >= config.max_pending_jobs) persistent_misses.clear();
++            persistent_misses[location] = {out_image_count, out_epoch, out_allocated};
++            return false;
++        }
++        identity = registered.identity;
++        offset = pc - registered.address;
++    }
++    {
++        std::shared_lock loc_lock(persistent_locations_mu);
++        const auto found = persistent_locations.find(identity);
++        if (found != persistent_locations.end()) {
++            const auto& entries = found->second;
++            auto candidate = std::lower_bound(entries.begin(), entries.end(), std::pair{offset, flags},
++                [](const auto& entry, const auto& key) { return std::pair{entry.offset, entry.flags} < key; });
++            auto previous_file = std::numeric_limits<std::size_t>::max();
++            for (; candidate != entries.end() && candidate->offset == offset && candidate->flags == flags; ++candidate) {
++                if (candidate->file == previous_file) continue;
++                previous_file = candidate->file;
++                if (candidate->file < persistent_index_files.size() && persistent_index_files[candidate->file])
++                    out_files.push_back(persistent_index_files[candidate->file]);
++            }
++        }
++    }
++    if (out_files.empty()) {
++        RecordPersistentMiss(location, nonblocking, out_image_count, out_epoch, out_allocated);
++        return false;
++    }
++    return true;
++}
++
++void SharedCodeCache::Impl::RecordPersistentMiss(
++        std::uint64_t location, bool nonblocking,
++        std::size_t image_count, u64 epoch, u64 allocated) {
++    std::unique_lock lock(mutex, std::defer_lock);
++    if (nonblocking) {
++        if (!lock.try_lock()) return;
++    } else {
++        lock.lock();
++    }
++    if (image_count == persistent_images.size() && epoch == generation.load(std::memory_order_relaxed) &&
++        allocated == statistics.allocated_bytes) {
++        if (persistent_misses.size() >= config.max_pending_jobs) persistent_misses.clear();
++        persistent_misses[location] = {image_count, epoch, allocated};
++    }
++}
++
++bool SharedCodeCache::Impl::TryRestoreForWorker(std::uint64_t location) {
++    if (!persistent_index_nonempty.load(std::memory_order_acquire) ||
++        stopping_flag.load(std::memory_order_acquire))
++        return false;
++    try {
++        std::vector<std::shared_ptr<const PersistentIndexFile>> targets;
++        bool already_completed = false;
++        std::size_t image_count = 0;
++        u64 epoch = 0, allocated = 0;
++        if (!LookupPersistentFiles(location, /*nonblocking=*/false, targets,
++                                   already_completed, image_count, epoch, allocated)) {
++            return already_completed;
++        }
++        for (const auto& file_ptr : targets) {
++            if (!file_ptr || stopping_flag.load(std::memory_order_acquire)) return false;
++            for (;;) {
++                bool need_restore = false;
++                {
++                    std::unique_lock io(persistence_io);
++                    if (stopping_io) return false;
++                    if (restored_files.contains(file_ptr->filename))
++                        break;
++                    if (restoring_files.contains(file_ptr->filename)) {
++                        restore_cv.wait(io, [&] {
++                            return stopping_io || !restoring_files.contains(file_ptr->filename);
++                        });
++                        if (stopping_io) return false;
++                        break;
++                    }
++                    need_restore = true;
++                }
++                if (need_restore) {
++                    (void)RestorePersistentFile(file_ptr);
++                    std::lock_guard io(persistence_io);
++                    if (!stopping_io && restoring_files.contains(file_ptr->filename))
++                        continue;
++                }
++                break;
++            }
++            {
++                std::lock_guard lock(mutex);
++                if (stopping) return false;
++                if (completed.contains(location)) return true;
++            }
++        }
++        RecordPersistentMiss(location, /*nonblocking=*/false, image_count, epoch, allocated);
++    } catch (...) {
++        std::lock_guard lock(mutex);
++        ++statistics.persistence_failures;
++    }
++    return false;
++}
++
++void SharedCodeCache::Impl::ReleasePersistentIndex() {
++    if (eager_had_missing_image.load(std::memory_order_acquire)) return;
++    {
++        std::unique_lock io(persistence_io);
++        restore_cv.wait(io, [&] { return stopping_io || restoring_files.empty(); });
++        if (stopping_io) return;
++        persistent_pending.clear();
++    }
++    persistent_index_nonempty.store(false, std::memory_order_release);
++    {
++        std::unique_lock loc_lock(persistent_locations_mu);
++        persistent_locations.clear();
++        persistent_locations.rehash(0);
++        persistent_index_files.clear();
++        persistent_index_files.shrink_to_fit();
++    }
++    {
++        std::lock_guard lock(mutex);
++        persistent_misses.clear();
++    }
++}
++
++void SharedCodeCache::Impl::StartEagerRestore() {
++    std::size_t file_count = 0;
++    {
++        std::shared_lock loc_lock(persistent_locations_mu);
++        file_count = persistent_index_files.size();
++    }
++    if (file_count == 0) return;
++    std::lock_guard lock(mutex);
++    if (stopping || !restore_workers.empty()) return;
++    next_eager_file.store(0, std::memory_order_release);
++    eager_had_missing_image.store(false, std::memory_order_release);
++    const std::size_t hw_threads = std::max<std::size_t>(
++        1U, static_cast<std::size_t>(std::thread::hardware_concurrency()));
++    const std::size_t target_threads = std::clamp<std::size_t>(hw_threads / 2U, 4U, 6U);
++    const std::size_t thread_count = std::min<std::size_t>(target_threads, file_count);
++    eager_restore_active.store(thread_count, std::memory_order_release);
++    restore_workers.reserve(thread_count);
++    for (std::size_t i = 0; i < thread_count; ++i) {
++        restore_workers.emplace_back([this] {
++            // Run eager disk restore at NORMAL priority (non-EcoQoS) during boot
++            // so it completes rapidly in parallel during P0/P1; step down to
++            // BELOW_NORMAL + EcoQoS if post-HUD throttling is already active.
++            {
++                std::lock_guard lk(mutex);
++                ApplySharedWorkerPriority(nullptr, post_hud_throttled);
++            }
++            SCOPE_EXIT {
++                if (eager_restore_active.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
++                    if (!stopping_flag.load(std::memory_order_acquire))
++                        ReleasePersistentIndex();
++                }
++            };
++            for (;;) {
++                if (stopping_flag.load(std::memory_order_acquire))
++                    return;
++                {
++                    std::lock_guard lk(mutex);
++                    if (stopping ||
++                        statistics.allocated_bytes + config.region_size > soft_capacity_bytes ||
++                        restored_allocated_bytes + config.region_size > MaxRestoreBytesLocked())
++                        return;
++                }
++                const std::size_t ordinal = next_eager_file.fetch_add(1U, std::memory_order_acq_rel);
++                std::shared_ptr<const PersistentIndexFile> file_ptr;
++                {
++                    std::shared_lock loc_lock(persistent_locations_mu);
++                    if (ordinal >= persistent_index_files.size()) return;
++                    file_ptr = persistent_index_files[ordinal];
++                }
++                if (file_ptr)
++                    (void)RestorePersistentFile(file_ptr);
++            }
++        });
+     }
+ }
+ 
+ void SharedCodeCache::Impl::LoadPersistent() {
+     if (config.persistent_directory.empty() || persistent_index_ready.load(std::memory_order_acquire)) return;
+     const auto started = std::chrono::steady_clock::now();
++    bool should_start_eager = false;
+     try {
+         std::lock_guard io(persistence_io);
+-        if (persistent_index_ready.load(std::memory_order_relaxed)) return;
++        if (stopping_io || persistent_index_ready.load(std::memory_order_relaxed)) return;
+         u64 contract;
++        std::size_t max_index_files = 1U;
+         {
+             std::lock_guard lock(mutex);
+             if (!compile_config || stopping || compile_config->very_verbose_debugging_output) return;
+             contract = PersistentContract();
++            max_index_files = std::max<std::size_t>(1U, MaxRestoreBytesLocked() / config.region_size);
+         }
+-        std::vector<PersistentIndexFile> files;
+-        std::unordered_map<std::string, std::vector<PersistentIndexLocation>> locations;
+-        u64 index_bytes = 0, failures = 0;
++        struct CandidateFile {
++            std::filesystem::path path;
++            std::uint64_t size = 0;
++            std::filesystem::file_time_type mtime{};
++        };
++        std::vector<CandidateFile> candidates;
+         std::error_code error;
+         if (std::filesystem::is_directory(config.persistent_directory, error)) {
+-            for (const auto& file : std::filesystem::directory_iterator(config.persistent_directory)) {
++            for (const auto& file : std::filesystem::directory_iterator(config.persistent_directory, error)) {
+                 if (!file.is_regular_file() || file.path().extension() != ".a64c") continue;
++                std::error_code f_ec;
++                const auto sz = file.file_size(f_ec);
++                const auto tm = file.last_write_time(f_ec);
++                if (!f_ec) candidates.push_back({file.path(), sz, tm});
++            }
++        }
++        constexpr std::uint64_t kHealthyMinBytes = 2ULL * 1024ULL * 1024ULL;
++        std::sort(candidates.begin(), candidates.end(), [](const CandidateFile& a, const CandidateFile& b) {
++            const bool a_healthy = (a.size >= kHealthyMinBytes);
++            const bool b_healthy = (b.size >= kHealthyMinBytes);
++            if (a_healthy != b_healthy) return a_healthy;
++            if (a.mtime != b.mtime) return a.mtime > b.mtime;
++            return a.size > b.size;
++        });
++        if (candidates.size() > max_index_files) candidates.resize(max_index_files);
++        std::vector<std::optional<PersistentIndexFile>> loaded(candidates.size());
++        std::atomic<std::size_t> next_idx{0};
++        std::atomic<u64> index_bytes{0}, failures{0};
++        const std::size_t hw_threads = std::max<std::size_t>(
++            1U, static_cast<std::size_t>(std::thread::hardware_concurrency()));
++        const std::size_t idx_threads = std::min<std::size_t>(
++            std::clamp<std::size_t>(hw_threads / 2U, 4U, 6U), candidates.size());
++        const auto run_index = [&] {
++            for (;;) {
++                const std::size_t i = next_idx.fetch_add(1U, std::memory_order_acq_rel);
++                if (i >= candidates.size()) return;
+                 try {
+-                    auto index = Persistent::ReadIndex(file.path(), config.region_size * 8 + 16 * 1024 * 1024);
+-                    index_bytes += index.read_bytes;
++                    auto index = Persistent::ReadIndex(candidates[i].path, config.region_size * 8 + 16 * 1024 * 1024);
++                    index_bytes.fetch_add(index.read_bytes, std::memory_order_relaxed);
+                     if (index.runtime_identity != Persistent::RuntimeIdentity() || index.contract != contract ||
+                         index.capacity != config.region_size) continue;
+-                    const auto ordinal = files.size();
+-                    for (std::size_t block = 0; block < index.blocks.size(); ++block) {
+-                        const auto& location = index.blocks[block].location;
+-                        locations[index.images.at(location.image)].push_back({location.offset, location.flags, ordinal, block});
+-                    }
+-                    files.push_back({file.path().filename().string(), std::move(index)});
+-                } catch (...) { ++failures; }
++                    loaded[i] = PersistentIndexFile{candidates[i].path.filename().string(), std::move(index)};
++                } catch (...) { failures.fetch_add(1U, std::memory_order_relaxed); }
+             }
++        };
++        if (idx_threads <= 1U) {
++            run_index();
++        } else {
++            std::vector<std::thread> idx_workers;
++            idx_workers.reserve(idx_threads);
++            for (std::size_t t = 0; t < idx_threads; ++t) idx_workers.emplace_back(run_index);
++            for (auto& w : idx_workers) w.join();
++        }
++        std::vector<std::shared_ptr<const PersistentIndexFile>> files;
++        std::unordered_map<std::string, std::vector<PersistentIndexLocation>> locations;
++        files.reserve(candidates.size());
++        for (auto& item : loaded) {
++            if (!item) continue;
++            const auto ordinal = files.size();
++            for (std::size_t block = 0; block < item->saved.blocks.size(); ++block) {
++                const auto& location = item->saved.blocks[block].location;
++                locations[item->saved.images.at(location.image)].push_back({location.offset, location.flags, ordinal, block});
++            }
++            files.push_back(std::make_shared<const PersistentIndexFile>(std::move(*item)));
+         }
+         for (auto& [image, entries] : locations) {
+             std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) {
+                 return std::tie(left.offset, left.flags, left.file) < std::tie(right.offset, right.flags, right.file);
+             });
+         }
+-        persistent_index_files = std::move(files);
+-        persistent_locations = std::move(locations);
++        const std::size_t file_count = files.size();
++        {
++            std::unique_lock loc_lock(persistent_locations_mu);
++            persistent_index_files = std::move(files);
++            persistent_locations = std::move(locations);
++        }
+         {
+             std::lock_guard lock(mutex);
+-            statistics.index_files += persistent_index_files.size();
+-            statistics.index_bytes += index_bytes;
+-            statistics.persistence_failures += failures;
++            statistics.index_files += file_count;
++            statistics.index_bytes += index_bytes.load(std::memory_order_relaxed);
++            statistics.persistence_failures += failures.load(std::memory_order_relaxed);
+             statistics.restore_nanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                 std::chrono::steady_clock::now() - started).count();
+         }
+-        persistent_index_nonempty.store(!persistent_locations.empty(), std::memory_order_release);
++        should_start_eager = (file_count != 0);
++        persistent_index_nonempty.store(should_start_eager, std::memory_order_release);
+         persistent_index_ready.store(true, std::memory_order_release);
+     } catch (...) {
+         std::lock_guard lock(mutex); ++statistics.persistence_failures;
+     }
++    if (should_start_eager)
++        StartEagerRestore();
+ }
+ 
+ void SharedCodeCache::Impl::RestorePersistentBlock(std::size_t file_ordinal, std::size_t block_ordinal) {
+@@ -338,10 +1017,16 @@ void SharedCodeCache::Impl::RestorePersistentBlock(std::size_t file_ordinal, std
+             statistics.restore_wait_nanoseconds += waited;
+             statistics.restore_wait_max_nanoseconds = std::max(statistics.restore_wait_max_nanoseconds, waited);
+         }
+-        const auto& file = persistent_index_files.at(file_ordinal);
+-        const auto& filename = file.filename;
+-        const auto& saved = file.saved;
+-        if (restored_files.contains(filename)) return;
++        std::shared_ptr<const PersistentIndexFile> file_ptr;
++        {
++            std::shared_lock loc_lock(persistent_locations_mu);
++            if (file_ordinal >= persistent_index_files.size()) return;
++            file_ptr = persistent_index_files[file_ordinal];
++        }
++        if (!file_ptr) return;
++        const auto& filename = file_ptr->filename;
++        const auto& saved = file_ptr->saved;
++        if (restored_files.contains(filename) || restoring_files.contains(filename)) return;
+         const auto finish = [&] {
+             restored_files.insert(filename);
+             persistent_pending.erase(filename);
+@@ -361,6 +1046,8 @@ void SharedCodeCache::Impl::RestorePersistentBlock(std::size_t file_ordinal, std
+             }
+             if (charged) {
+                 statistics.allocated_bytes -= config.region_size;
++                if (restored_allocated_bytes >= config.region_size)
++                    restored_allocated_bytes -= config.region_size;
+                 changed.notify_all();
+             }
+         };
+@@ -391,8 +1078,18 @@ void SharedCodeCache::Impl::RestorePersistentBlock(std::size_t file_ordinal, std
+                 } else {
+                     // Admission precedes disk reads and source validation. A
+                     // full cache must not repeatedly validate an unused file.
+-                    if (statistics.allocated_bytes + config.region_size > config.capacity_bytes) return;
+-                    statistics.allocated_bytes += config.region_size; charged = true;
++                    const bool already_resident = std::any_of(regions.begin(), regions.end(), [&](const auto& candidate) {
++                        return candidate->persistent_file == filename && !candidate->retired && !candidate->retire_requested;
++                    });
++                    if (already_resident) { retired = true; }
++                    else {
++                        if (statistics.allocated_bytes + config.region_size > soft_capacity_bytes ||
++                            restored_allocated_bytes + config.region_size > MaxRestoreBytesLocked())
++                            return;
++                        statistics.allocated_bytes += config.region_size;
++                        restored_allocated_bytes += config.region_size;
++                        charged = true;
++                    }
+                 }
+                 conf = *compile_config;
+             }
+@@ -446,7 +1143,16 @@ void SharedCodeCache::Impl::RestorePersistentBlock(std::size_t file_ordinal, std
+                     pending_file.processed[block_ordinal] = true;
+                     return;
+                 }
+-                record->source_words.emplace_back(address, word.instruction);
++                if (!record->guest_ranges.empty() &&
++                    record->guest_ranges.back().last != std::numeric_limits<u64>::max() &&
++                    record->guest_ranges.back().last + 1 == address)
++                    record->guest_ranges.back().last = address + 3;
++                else
++                    record->guest_ranges.push_back({address, address + 3});
++            }
++            if (record->guest_ranges.empty()) {
++                pending_file.processed[block_ordinal] = true;
++                return;
+             }
+             std::vector<std::pair<u64, Persistent::Link>> links;
+             std::unordered_set<u64> cells;
+@@ -481,11 +1187,6 @@ void SharedCodeCache::Impl::RestorePersistentBlock(std::size_t file_ordinal, std
+                 }
+                 std::memcpy(payload.body.data() + relocation.offset - block.entry, &value, sizeof(value));
+             }
+-            for (const auto& [pc, word] : record->source_words) {
+-                if (!record->guest_ranges.empty() && record->guest_ranges.back().last + 1 == pc)
+-                    record->guest_ranges.back().last = pc + 3;
+-                else record->guest_ranges.push_back({pc, pc + 3});
+-            }
+             if (record->guest_ranges.size() > SharedPublishedBlock::maximum_guest_ranges)
+                 throw std::runtime_error("Persistent A64 block has too many ranges");
+             record->guest_start = record->guest_ranges.front().first;
+@@ -525,6 +1226,8 @@ void SharedCodeCache::Impl::RestorePersistentBlock(std::size_t file_ordinal, std
+                     regions.splice(regions.end(), created); charged = false; pinned = region;
+                     pending_file.resident = true;
+                     ++statistics.restored_regions;
++                    preserved_boot_files.insert(filename);
++                    UpdatePostShrinkPersistenceFlagsLocked();
+                 }
+                 try {
+                     region->emitter.RestorePersistentFaults(faults);
+diff --git a/src/dynarmic/backend/x64/a64_shared_code_cache.cpp b/src/dynarmic/backend/x64/a64_shared_code_cache.cpp
+index 8ae734f2..c79426db 100644
+--- a/src/dynarmic/backend/x64/a64_shared_code_cache.cpp
++++ b/src/dynarmic/backend/x64/a64_shared_code_cache.cpp
+@@ -12,6 +12,7 @@
+ #include <list>
+ #include <limits>
+ #include <mutex>
++#include <shared_mutex>
+ #include <new>
+ #include <stdexcept>
+ #include <string_view>
+@@ -37,11 +38,47 @@
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/opt/passes.h"
+ #include "dynarmic/interface/exclusive_monitor.h"
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#endif
+ 
+ namespace Dynarmic::A64 {
+ using namespace Backend::X64;
+ namespace {
+ 
++// NEMC_OVERLAY_HUNK9_V4: boot-only NORMAL (non-EcoQoS) workers during loading_phase,
++// stepping down to BELOW_NORMAL + EcoQoS on SetLoadingPhase(false) + global loading phase atomic.
++std::atomic<bool> g_nemc_loading_phase{false};
++
++void ApplySharedWorkerPriority(void* native_handle, bool background) noexcept {
++#ifdef _WIN32
++    HANDLE h = native_handle ? static_cast<HANDLE>(native_handle) : ::GetCurrentThread();
++    THREAD_POWER_THROTTLING_STATE throttle{};
++    throttle.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
++    throttle.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
++    if (background) {
++        (void)::SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
++        throttle.StateMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
++    } else {
++        (void)::SetThreadPriority(h, THREAD_PRIORITY_NORMAL);
++        throttle.StateMask = 0;
++    }
++    (void)::SetThreadInformation(h, ThreadPowerThrottling, &throttle, sizeof(throttle));
++#else
++    (void)native_handle; (void)background;
++#endif
++}
++
++void ApplySharedWorkerBackgroundPriority() noexcept {
++    ApplySharedWorkerPriority(nullptr, true);
++}
++
+ auto TranslationContract(const UserConfig& c) {
+     // Deliberately exclude callbacks, processor_id, TLS addresses and local
+     // cache sizes. Every value embedded by an optimized emitter is included.
+@@ -101,12 +138,19 @@ struct IncomingLink {
+     std::uint64_t target;
+ };
+ 
++const JitStateInfo& SharedA64JitStateInfo() {
++    static const JitStateInfo info = [] {
++        auto layout = std::make_unique<A64JitState>();
++        return JitStateInfo{*layout};
++    }();
++    return info;
++}
++
+ struct SharedRegion {
+     explicit SharedRegion(const UserConfig& conf, std::size_t bytes)
+-        : code(SharedRunCallbacks(conf), JitStateInfo{layout}, bytes, [](BlockOfCode&) {}, true),
++        : code(SharedRunCallbacks(conf), SharedA64JitStateInfo(), bytes, [](BlockOfCode&) {}, true),
+           emitter(code, conf, nullptr, true) {}
+ 
+-    A64JitState layout;
+     BlockOfCode code;
+     A64EmitX64 emitter;
+     std::vector<std::unique_ptr<SharedPublishedBlock>> records;
+@@ -114,7 +158,14 @@ struct SharedRegion {
+     // addresses remain stable while appending. Intrusive per-target chains
+     // let retirement unlink exactly this source's edges without scanning or
+     // copying every other region that calls the same popular helper.
++    // NEMC_OVERLAY_HUNK24_BATCH_INCOMING_V2: stage outgoing links during lock-free Compile() and commit under publication lock.
++    struct PendingIncomingLink {
++        std::uint64_t location = 0;
++        std::atomic<const void*>* cell = nullptr;
++        const void* fallback = nullptr;
++    };
+     std::deque<IncomingLink> links;
++    std::vector<PendingIncomingLink> pending_links;
+     bool sealed = false;
+     bool building = false;
+     bool retired = false;
+@@ -161,11 +212,12 @@ struct SharedCodeCache::Impl {
+         std::unique_ptr<SharedRegion> region;
+         std::chrono::steady_clock::time_point started;
+     };
++    static constexpr std::size_t kMaxWorkerCount = 8;
+     explicit Impl(SharedCodeCacheConfig config_) : config(config_) {
+         constexpr std::size_t mib = 1024 * 1024;
+         if (config.region_size < 8 * mib || config.region_size > 512 * mib ||
+             (config.region_size % (64 * 1024)) != 0 ||
+-            config.worker_count == 0 || config.worker_count > 4 ||
++            config.worker_count == 0 || config.worker_count > kMaxWorkerCount ||
+             config.capacity_bytes / config.region_size < config.worker_count + 1 ||
+             config.max_pending_jobs == 0 || config.max_pending_jobs > 1048576 ||
+             config.max_blocks < 256 || config.max_blocks > 4194304 ||
+@@ -175,6 +227,7 @@ struct SharedCodeCache::Impl {
+         index = std::make_unique<std::atomic<const SharedPublishedBlock*>[]>(config.max_blocks);
+         for (std::size_t i = 0; i < config.max_blocks; ++i)
+             index[i].store(nullptr, std::memory_order_relaxed);
++        soft_capacity_bytes = config.capacity_bytes;
+         statistics.capacity_bytes = config.capacity_bytes;
+         active.resize(config.worker_count, nullptr);
+         replacement.resize(config.max_blocks / 4, 0);
+@@ -193,16 +246,33 @@ struct SharedCodeCache::Impl {
+     }
+ 
+     ~Impl() {
++        stopping_flag.store(true, std::memory_order_release);
+         {
+             std::lock_guard lock(mutex);
+             stopping = true;
+             queue.clear();
+         }
+         changed.notify_all();
++        {
++            std::lock_guard io(persistence_io);
++            stopping_io = true;
++        }
++        restore_cv.notify_all();
++        std::vector<std::thread> to_join_restore;
++        { std::lock_guard lock(mutex); to_join_restore.swap(restore_workers); }
++        for (auto& rw : to_join_restore)
++            if (rw.joinable()) rw.join();
+         for (auto& worker : workers)
+             worker.join();
+-        if (persistence_worker.joinable()) persistence_worker.join();
+-        SavePersistent();
++        if (persistence_worker.joinable()) {
++            // Boost persistence_worker out of EcoQoS during shutdown join so
++            // any in-flight region write finishes at NORMAL priority.
++            ApplySharedWorkerPriority(persistence_worker.native_handle(), false);
++            persistence_worker.join();
++        }
++        // NEMC_OVERLAY_HUNK16_PERSIST_GATE: skip shutdown persistence after unclean exit/fault.
++        if (save_on_destroy.load(std::memory_order_acquire))
++            SavePersistent();
+         // Every attached Jit owns its shared_ptr<SharedCodeCache>; therefore
+         // there cannot be a native reader when this final owner is destroyed.
+         ASSERT(readers.empty());
+@@ -352,7 +422,9 @@ struct SharedCodeCache::Impl {
+     }
+ 
+     Reclamation TakeRetiredRegion() {
+-        if (retired_regions == 0)
++        // Serialize physical region reclamation (VirtualFree + RtlDeleteFunctionTable + heap frees)
++        // so at most one worker runs teardown at a time instead of an 8-worker concurrent storm.
++        if (retired_regions == 0 || reclaiming_region)
+             return {};
+         for (auto it = regions.begin(); it != regions.end();) {
+             auto& region = **it;
+@@ -366,6 +438,7 @@ struct SharedCodeCache::Impl {
+             RemoveIncomingSource(region);
+             auto result = std::move(*it);
+             regions.erase(it);
++            reclaiming_region = true;
+             // Still charge this physical allocation until the worker has
+             // destroyed it. Another worker must not overcommit the budget.
+             return {std::move(result), started};
+@@ -377,12 +450,16 @@ struct SharedCodeCache::Impl {
+         // Destruction includes metadata deletion, fault-registry removal and
+         // unmapping executable pages. Only an optimizer worker does this, and
+         // never while holding the scheduler mutex or an execution-thread Jit.
++        const bool was_restored = reclamation.region && reclamation.region->restored;
+         reclamation.region.reset();
+         const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now() - reclamation.started).count());
+         {
+             std::lock_guard lock(mutex);
++            reclaiming_region = false;
+             statistics.allocated_bytes -= config.region_size;
++            if (was_restored && restored_allocated_bytes >= config.region_size)
++                restored_allocated_bytes -= config.region_size;
+             statistics.retired_bytes -= config.region_size;
+             statistics.reclaimed_bytes += config.region_size;
+             ++statistics.reclaimed_regions;
+@@ -396,40 +473,74 @@ struct SharedCodeCache::Impl {
+     SharedRegion* RegionFor(std::size_t worker, std::unique_lock<std::mutex>& lock) {
+         constexpr std::size_t emission_reserve = 1024 * 1024;
+         auto*& current = active[worker];
++        std::vector<BlockOfCode::Relocation> released_relocs;
++        std::vector<std::vector<std::pair<std::uint64_t, std::uint32_t>>> released_source_words;
+         if (current && (current->sealed || current->code.SpaceRemaining() < emission_reserve)) {
+             current->sealed = true;
++            const bool drop_meta = config.persistent_directory.empty() || PostShrinkPersistenceSaturatedLocked();
++            if (drop_meta) {
++                released_relocs = current->code.TakeRelocations();
++                if (PostShrinkPersistenceSaturatedLocked()) {
++                    current->saved_records = current->records.size();
++                    released_source_words.reserve(current->records.size());
++                    for (auto& rec : current->records) {
++                        if (!rec->source_words.empty()) {
++                            released_source_words.emplace_back();
++                            released_source_words.back().swap(rec->source_words);
++                        }
++                    }
++                }
++            }
+             current = nullptr;
+-            if (!config.persistent_directory.empty()) {
++            if (!drop_meta) {
+                 persistence_requested = true;
+                 changed.notify_all();
+             }
+         }
++        if (!released_relocs.empty() || !released_source_words.empty()) {
++            lock.unlock();
++            released_relocs.clear();
++            released_source_words.clear();
++            lock.lock();
++            if (stopping)
++                return nullptr;
++        }
+         if (current)
+             return current;
+-        if (statistics.allocated_bytes + config.region_size > config.capacity_bytes) {
++        if (statistics.allocated_bytes + config.region_size > soft_capacity_bytes) {
+             // Retiring more regions cannot make progress while an earlier
+             // victim awaits a reader or a worker's physical destruction. Keep
+             // the remaining useful publications alive instead of cascading
+             // through the whole cache during that grace period.
+             if (retired_regions != 0)
+                 return nullptr;
+-            // FIFO region retirement clears incoming mutable link cells and
+-            // removes publication before advancing the reader epoch. Existing
+-            // readers retain the victim until their next dispatch safepoint.
+-            const auto victim = std::find_if(regions.begin(), regions.end(), [&](const auto& region) {
++            // FIFO region retirement: prefer oldest already-persisted (or restored)
++            // sealed region first; if none are persisted yet, retire the oldest
++            // sealed non-building region anyway so compilation never deadlocks
++            // waiting on background EcoQoS disk writes or persistent_capacity_bytes.
++            bool saw_unpersisted = false;
++            auto victim = std::find_if(regions.begin(), regions.end(), [&](const auto& region) {
+                 if (!region->sealed || region->building || region->retired) return false;
+                 if (!config.persistent_directory.empty() && !region->restored &&
+                     region->saved_records != region->records.size()) {
+-                    persistence_requested = true;
+-                    changed.notify_all();
++                    saw_unpersisted = true;
+                     return false;
+                 }
+                 return true;
+             });
++            if (victim == regions.end()) {
++                victim = std::find_if(regions.begin(), regions.end(), [&](const auto& region) {
++                    return region->sealed && !region->building && !region->retired;
++                });
++            }
++            if (saw_unpersisted)
++                persistence_requested = true;
+             if (victim != regions.end())
+                 Retire(**victim);
++            else if (saw_unpersisted)
++                changed.notify_all();
+         }
+-        if (statistics.allocated_bytes + config.region_size > config.capacity_bytes)
++        if (statistics.allocated_bytes + config.region_size > soft_capacity_bytes)
+             return nullptr;
+         // Charge the reservation before releasing the mutex. Other workers
+         // must count an in-flight construction against the physical limit.
+@@ -444,8 +555,8 @@ struct SharedCodeCache::Impl {
+             // Workers retain only WorkerConfig, never execution callbacks.
+             created.push_back(std::make_unique<SharedRegion>(*compile_config, config.region_size));
+             auto* source = created.front().get();
+-            source->emitter.SetSharedLinkResolver([this, source](u64 location, std::atomic<const void*>* cell, const void* fallback) {
+-                RegisterIncoming(*source, location, cell, fallback);
++            source->emitter.SetSharedLinkResolver([source](u64 location, std::atomic<const void*>* cell, const void* fallback) {
++                source->pending_links.push_back({location, cell, fallback});
+             });
+         } catch (...) {
+             // Even partial/prelude destruction may unmap native memory. Keep
+@@ -537,7 +648,10 @@ struct SharedCodeCache::Impl {
+                         [](const auto& item, std::uint64_t address) { return item.first < address; });
+                     if (found != job.successors.end() && found->first == pc) word = found->second;
+                 }
+-                if (word) result->source_words.emplace_back(pc, *word);
++                if (word && !config.persistent_directory.empty() &&
++                    !skip_post_shrink_metadata.load(std::memory_order_relaxed)) {
++                    result->source_words.emplace_back(pc, *word);
++                }
+                 if (!result->guest_ranges.empty() && result->guest_ranges.back().last != std::numeric_limits<u64>::max() &&
+                     result->guest_ranges.back().last + 1 == pc) {
+                     result->guest_ranges.back().last = pc + 3;
+@@ -553,14 +667,26 @@ struct SharedCodeCache::Impl {
+     }
+ 
+     void Worker(std::size_t worker) {
++        {
++            std::lock_guard lock(mutex);
++            const std::size_t relief_count = std::min<std::size_t>(config.worker_count, std::size_t{4});
++            const bool want_bg = !loading_phase.load(std::memory_order_acquire) &&
++                !(burst_relief_active && worker < relief_count);
++            ApplySharedWorkerPriority(nullptr, want_bg);
++            if (worker < worker_is_background.size())
++                worker_is_background[worker] = want_bg;
++        }
+         struct Publication {
+             std::uint64_t location = 0;
+             std::uint64_t revision = 0;
+             std::unique_ptr<SharedPublishedBlock> block;
++            std::size_t link_begin = 0;
++            std::size_t link_end = 0;
+             bool retry = false;
+         };
+         for (;;) {
+             SharedCodeSnapshot job;
++            std::chrono::steady_clock::time_point enqueued_at{};
+             SharedRegion* region = nullptr;
+             Reclamation reclamation;
+             bool have_job = false;
+@@ -569,22 +695,71 @@ struct SharedCodeCache::Impl {
+                 for (;;) {
+                     if (stopping)
+                         return;
++                    if (burst_relief_active && pending.size() <= kBurstReliefLowWater)
++                        UpdateWorkerBurstReliefLocked();
+                     reclamation = TakeRetiredRegion();
+-                    if (reclamation.region || !queue.empty())
++                    if (reclamation.region)
++                        break;
++                    const bool worker_allowed = (worker < ActiveWorkerCapLocked());
++                    if (!worker_allowed && active[worker] && !active[worker]->building) {
++                        auto* parked_region = active[worker];
++                        parked_region->sealed = true;
++                        active[worker] = nullptr;
++                        if (PostShrinkPersistenceSaturatedLocked()) {
++                            parked_region->saved_records = parked_region->records.size();
++                            auto relocs = parked_region->code.TakeRelocations();
++                            std::vector<std::vector<std::pair<std::uint64_t, std::uint32_t>>> dropped_words;
++                            dropped_words.reserve(parked_region->records.size());
++                            for (auto& rec : parked_region->records) {
++                                if (!rec->source_words.empty()) {
++                                    dropped_words.emplace_back();
++                                    dropped_words.back().swap(rec->source_words);
++                                }
++                            }
++                            if (!relocs.empty() || !dropped_words.empty()) {
++                                lock.unlock();
++                                relocs.clear();
++                                dropped_words.clear();
++                                lock.lock();
++                                continue;
++                            }
++                        } else if (!config.persistent_directory.empty()) {
++                            persistence_requested = true;
++                            changed.notify_all();
++                        }
++                    }
++                    // Avoid 2 ms pop/push spin-ping-pong at capacity: wait asleep until
++                    // capacity opens or a retired region finishes reclaiming.
++                    const bool blocked_at_cap =
++                        !active[worker] &&
++                        statistics.allocated_bytes + config.region_size > soft_capacity_bytes &&
++                        retired_regions != 0;
++                    if (worker_allowed && !queue.empty() && !blocked_at_cap)
+                         break;
+-                    if (retired_regions != 0) {
++                    if (retired_regions != 0 && !reclaiming_region) {
+                         // Unpin stays a read-mostly-path store, with no mutex,
+                         // notification or shared RMW. Poll epochs only while
+-                        // there is actual retirement debt to collect.
++                        // there is actual retirement debt awaiting a reader.
+                         changed.wait_for(lock, std::chrono::milliseconds(1));
+                     } else {
+-                        changed.wait(lock, [&] { return stopping || !queue.empty() || retired_regions != 0; });
++                        changed.wait(lock, [&] {
++                            if (stopping) return true;
++                            if (retired_regions != 0 && !reclaiming_region) return true;
++                            const bool allowed = (worker < ActiveWorkerCapLocked());
++                            if (!allowed && active[worker] && !active[worker]->building) return true;
++                            const bool cap_blocked =
++                                !active[worker] &&
++                                statistics.allocated_bytes + config.region_size > soft_capacity_bytes &&
++                                retired_regions != 0;
++                            return allowed && !queue.empty() && !cap_blocked;
++                        });
+                     }
+                 }
+                 if (!reclamation.region) {
+                     have_job = true;
++                    enqueued_at = queue.front().enqueued;
+                     const auto queued_for = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+-                        std::chrono::steady_clock::now() - queue.front().enqueued).count());
++                        std::chrono::steady_clock::now() - enqueued_at).count());
+                     statistics.queue_wait_nanoseconds += queued_for;
+                     statistics.queue_wait_max_nanoseconds = std::max(statistics.queue_wait_max_nanoseconds, queued_for);
+                     job = std::move(queue.front().snapshot);
+@@ -594,6 +769,31 @@ struct SharedCodeCache::Impl {
+                         ++statistics.discarded_jobs;
+                         continue;
+                     }
++                    if (const auto existing = completed.find(job.location); existing != completed.end()) {
++                        PublishIndex(existing->second);
++                        pending.erase(job.location);
++                        ++statistics.deduplicated_jobs;
++                        continue;
++                    }
++                    if (persistent_index_nonempty.load(std::memory_order_acquire)) {
++                        lock.unlock();
++                        const bool restored_now = TryRestoreForWorker(job.location);
++                        lock.lock();
++                        if (stopping)
++                            return;
++                        if (job.revision != revision.load(std::memory_order_relaxed)) {
++                            pending.erase(job.location);
++                            ++statistics.discarded_jobs;
++                            continue;
++                        }
++                        if (restored_now || completed.contains(job.location)) {
++                            if (const auto existing = completed.find(job.location); existing != completed.end())
++                                PublishIndex(existing->second);
++                            pending.erase(job.location);
++                            ++statistics.deduplicated_jobs;
++                            continue;
++                        }
++                    }
+                     try {
+                         region = RegionFor(worker, lock);
+                     } catch (...) {
+@@ -616,8 +816,20 @@ struct SharedCodeCache::Impl {
+                         // lock, then retry once without resnapshotting code.
+                         reclamation = TakeRetiredRegion();
+                         if (!reclamation.region) {
+-                            pending.erase(job.location);
+-                            ++statistics.dropped_jobs;
++                            // Cache is at capacity awaiting a pinned reader or
++                            // active reclamation. Re-queue and sleep briefly
++                            // instead of tight-spinning drops across workers.
++                            try {
++                                queue.push_front({std::move(job), enqueued_at});
++                            } catch (...) {
++                                pending.erase(job.location);
++                                ++statistics.dropped_jobs;
++                                continue;
++                            }
++                            changed.wait_for(lock, std::chrono::milliseconds(2), [&] {
++                                return stopping ||
++                                       statistics.allocated_bytes + config.region_size <= soft_capacity_bytes;
++                            });
+                             continue;
+                         }
+                     } else {
+@@ -652,8 +864,17 @@ struct SharedCodeCache::Impl {
+                     continue;
+                 }
+                 if (!region) {
+-                    pending.erase(job.location);
+-                    ++statistics.dropped_jobs;
++                    try {
++                        queue.push_front({std::move(job), enqueued_at});
++                    } catch (...) {
++                        pending.erase(job.location);
++                        ++statistics.dropped_jobs;
++                        continue;
++                    }
++                    changed.wait_for(lock, std::chrono::milliseconds(2), [&] {
++                        return stopping ||
++                               statistics.allocated_bytes + config.region_size <= soft_capacity_bytes;
++                    });
+                     continue;
+                 }
+                 region->building = true;
+@@ -668,6 +889,7 @@ struct SharedCodeCache::Impl {
+                 auto& publication = publications[count++];
+                 publication.location = job.location;
+                 publication.revision = job.revision;
++                publication.link_begin = region->pending_links.size();
+                 const auto compile_started = std::chrono::steady_clock::now();
+                 try {
+                     publication.block = Compile(*region, job);
+@@ -675,6 +897,7 @@ struct SharedCodeCache::Impl {
+                     publication.retry = true;
+                     emission_failed = true;
+                 }
++                publication.link_end = region->pending_links.size();
+                 compilation_nanoseconds += static_cast<std::uint64_t>(
+                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - compile_started).count());
+                 // Coalesce a partial instruction page within the batch deadline.
+@@ -693,12 +916,41 @@ struct SharedCodeCache::Impl {
+                 if (stopping || queue.empty() || region->retire_requested ||
+                     job.revision != revision.load(std::memory_order_relaxed))
+                     break;
+-                const auto queued_for = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+-                    std::chrono::steady_clock::now() - queue.front().enqueued).count());
+-                statistics.queue_wait_nanoseconds += queued_for;
+-                statistics.queue_wait_max_nanoseconds = std::max(statistics.queue_wait_max_nanoseconds, queued_for);
+-                job = std::move(queue.front().snapshot);
+-                queue.pop_front();
++                bool picked_next = false;
++                while (!queue.empty()) {
++                    const auto& front_snap = queue.front().snapshot;
++                    if (front_snap.revision != job.revision)
++                        break;
++                    if (const auto existing = completed.find(front_snap.location); existing != completed.end()) {
++                        PublishIndex(existing->second);
++                        pending.erase(front_snap.location);
++                        queue.pop_front();
++                        ++statistics.deduplicated_jobs;
++                        continue;
++                    }
++                    // While eager/on-demand disk restore is still active, leave
++                    // any potentially-indexed job for the outer loop so it can
++                    // be restored directly instead of recompiled in a batch.
++                    if (persistent_index_nonempty.load(std::memory_order_acquire)) {
++                        const auto miss_it = persistent_misses.find(front_snap.location);
++                        const auto cur_key = std::tuple{
++                            persistent_images.size(),
++                            generation.load(std::memory_order_relaxed),
++                            statistics.allocated_bytes};
++                        if (miss_it == persistent_misses.end() || miss_it->second != cur_key)
++                            break;
++                    }
++                    const auto queued_for = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                        std::chrono::steady_clock::now() - queue.front().enqueued).count());
++                    statistics.queue_wait_nanoseconds += queued_for;
++                    statistics.queue_wait_max_nanoseconds = std::max(statistics.queue_wait_max_nanoseconds, queued_for);
++                    job = std::move(queue.front().snapshot);
++                    queue.pop_front();
++                    picked_next = true;
++                    break;
++                }
++                if (!picked_next)
++                    break;
+             }
+             const auto seal_started = std::chrono::steady_clock::now();
+             try {
+@@ -716,11 +968,15 @@ struct SharedCodeCache::Impl {
+             {
+                 std::lock_guard lock(mutex);
+                 region->building = false;
++                if (persistence_flush_waiters != 0)
++                    changed.notify_all();
+                 if (emission_failed)
+                     region->sealed = true;
+                 statistics.compilation_nanoseconds += compilation_nanoseconds;
+-                if (stopping)
++                if (stopping) {
++                    region->pending_links.clear();
+                     return;
++                }
+                 for (std::size_t i = 0; i < count; ++i) {
+                     auto& publication = publications[i];
+                     auto& result = publication.block;
+@@ -738,6 +994,13 @@ struct SharedCodeCache::Impl {
+                         }
+                     } else {
+                         const auto* published = result.get();
++                        if (const auto existing = completed.find(publication.location); existing != completed.end()) {
++                            // Concurrently published by eager/on-demand disk restore;
++                            // keep the restored entry without throwing or sealing region.
++                            PublishIndex(existing->second);
++                            ++statistics.deduplicated_jobs;
++                            continue;
++                        }
+                         try {
+                             if (result->guest_ranges.empty())
+                                 result->guest_ranges.push_back({result->guest_start, result->guest_end});
+@@ -748,6 +1011,11 @@ struct SharedCodeCache::Impl {
+                                     throw std::invalid_argument("shared translation has an invalid guest range");
+                                 range.owner = published;
+                             }
++                            // Merge staged outgoing link cells before publishing so OOM cannot orphan completed/published_ranges.
++                            for (std::size_t li = publication.link_begin; li < publication.link_end; ++li) {
++                                const auto& staged = region->pending_links[li];
++                                RegisterIncomingLocked(*region, staged.location, staged.cell, staged.fallback);
++                            }
+                             region->records.push_back(std::move(result));
+                             try {
+                                 for (const auto& range : published->guest_ranges)
+@@ -775,6 +1043,9 @@ struct SharedCodeCache::Impl {
+                         }
+                     }
+                 }
++                region->pending_links.clear();
++                if (burst_relief_active && pending.size() <= kBurstReliefLowWater)
++                    UpdateWorkerBurstReliefLocked();
+                 if (region->retire_requested && !region->retired) {
+                     region->sealed = true;
+                     for (auto*& ptr : active)
+@@ -795,6 +1066,8 @@ struct SharedCodeCache::Impl {
+         statistics.discarded_jobs += queue.size();
+         queue.clear();
+         rejected.clear();
++        if (burst_relief_active && pending.size() <= kBurstReliefLowWater)
++            UpdateWorkerBurstReliefLocked();
+         const auto remove_record = [&](const SharedPublishedBlock* record) {
+             const auto first = Slot(record->location);
+             for (std::size_t way = 0; way < 4; ++way) {
+@@ -869,10 +1142,229 @@ struct SharedCodeCache::Impl {
+     std::optional<Persistent::Region> SnapshotPersistent(SharedRegion&);
+     void SavePersistent(bool force = true);
+     void LoadPersistent();
++    std::size_t MaxRestoreBytesLocked() const noexcept;
++    std::size_t MaxPersistentFileCount() const noexcept;
++    bool RestorePersistentFile(const std::shared_ptr<const PersistentIndexFile>& file_ptr);
++    bool LookupPersistentFiles(std::uint64_t location, bool nonblocking,
++                               std::vector<std::shared_ptr<const PersistentIndexFile>>& out_files,
++                               bool& already_completed,
++                               std::size_t& out_image_count, u64& out_epoch, u64& out_allocated);
++    void RecordPersistentMiss(std::uint64_t location, bool nonblocking,
++                              std::size_t image_count, u64 epoch, u64 allocated);
++    bool TryRestoreForWorker(std::uint64_t location);
++    void ReleasePersistentIndex();
++    void StartEagerRestore();
++    static constexpr std::size_t kBurstReliefHighWater = 32u;
++    static constexpr std::size_t kBurstReliefLowWater = 16u;
++    // NEMC_OVERLAY_HUNK21_SHARED_STARVE: Dynamic NORMAL-ceiling EcoQoS relief on UI/resource bursts.
++    void UpdateWorkerBurstReliefLocked() noexcept {
++        if (loading_phase.load(std::memory_order_acquire))
++            return;
++        const std::size_t qsize = pending.size();
++        if (!burst_relief_active) {
++            if (qsize <= kBurstReliefHighWater)
++                return;
++            burst_relief_active = true;
++            const std::size_t relief_count = std::min<std::size_t>(workers.size(), std::size_t{4});
++            for (std::size_t i = 0; i < relief_count && i < worker_is_background.size(); ++i) {
++                if (workers[i].joinable() && worker_is_background[i]) {
++#ifdef _WIN32
++                    ApplySharedWorkerPriority(workers[i].native_handle(), false);
++#endif
++                    worker_is_background[i] = false;
++                }
++            }
++            changed.notify_all();
++        } else {
++            if (qsize > kBurstReliefLowWater)
++                return;
++            burst_relief_active = false;
++            for (std::size_t i = 0; i < workers.size() && i < worker_is_background.size(); ++i) {
++                if (workers[i].joinable() && !worker_is_background[i]) {
++#ifdef _WIN32
++                    ApplySharedWorkerPriority(workers[i].native_handle(), true);
++#endif
++                    worker_is_background[i] = true;
++                }
++            }
++        }
++    }
++    void SetLoadingPhase(bool loading) noexcept {
++        loading_phase.store(loading, std::memory_order_release);
++        g_nemc_loading_phase.store(loading, std::memory_order_release);
++        std::lock_guard lock(mutex);
++        post_hud_throttled = !loading;
++        burst_relief_active = false;
++        const bool bg = !loading;
++        for (std::size_t i = 0; i < workers.size(); ++i) {
++            if (workers[i].joinable()) {
++                ApplySharedWorkerPriority(workers[i].native_handle(), bg);
++                if (i < worker_is_background.size())
++                    worker_is_background[i] = bg;
++            }
++        }
++        for (auto& rw : restore_workers) {
++            if (rw.joinable())
++                ApplySharedWorkerPriority(rw.native_handle(), bg);
++        }
++    }
++    int WorkerThreadPriority() noexcept {
++#ifdef _WIN32
++        std::lock_guard lock(mutex);
++        if (!workers.empty() && workers.front().joinable()) {
++            const int prio = ::GetThreadPriority(static_cast<HANDLE>(workers.front().native_handle()));
++            if (prio != THREAD_PRIORITY_ERROR_RETURN) return prio;
++        }
++#endif
++        return 0;
++    }
++    void RecordPreservedBootFilesLocked() {
++        for (const auto& region : regions) {
++            if (region->restored && !region->persistent_file.empty())
++                preserved_boot_files.insert(region->persistent_file);
++            else if (!region->save_file.empty())
++                preserved_boot_files.insert(region->save_file);
++        }
++        UpdatePostShrinkPersistenceFlagsLocked();
++    }
++    bool PostShrinkPersistenceSaturatedLocked() const noexcept {
++        return !config.persistent_directory.empty() &&
++               soft_capacity_bytes < config.capacity_bytes &&
++               preserved_boot_files.size() >= MaxPersistentFileCount();
++    }
++    void UpdatePostShrinkPersistenceFlagsLocked() noexcept {
++        skip_post_shrink_metadata.store(PostShrinkPersistenceSaturatedLocked(), std::memory_order_release);
++    }
++    std::size_t ActiveWorkerCapForBudget(std::size_t target_bytes) const noexcept {
++        if (target_bytes < config.capacity_bytes) {
++            // Post-HUD shrink allows up to 4 active worker regions (32 MiB) so UI miss bursts
++            // compile 2-4x faster while still keeping >= 256 MiB sealed in a 288 MiB budget.
++            const std::size_t slots = target_bytes / config.region_size;
++            const std::size_t cap_by_budget = (slots > 1U) ? (slots - 1U) : std::size_t{1};
++            return std::min<std::size_t>(config.worker_count, std::min<std::size_t>(std::size_t{4}, cap_by_budget));
++        }
++        return config.worker_count;
++    }
++    std::size_t ActiveWorkerCapLocked() const noexcept {
++        return ActiveWorkerCapForBudget(soft_capacity_bytes);
++    }
++    std::size_t NonRetiredBytesLocked() const noexcept {
++        return (statistics.allocated_bytes >= statistics.retired_bytes)
++            ? (statistics.allocated_bytes - statistics.retired_bytes) : std::size_t{0};
++    }
++    void SealActiveRegionsForShrinkLocked(std::size_t target_bytes) {
++        // First seal active regions belonging to workers above the post-HUD worker cap
++        // so excess active regions return to the sealed budget.
++        const std::size_t cap_workers = ActiveWorkerCapForBudget(target_bytes);
++        for (std::size_t w = cap_workers; w < active.size(); ++w) {
++            if (active[w] && !active[w]->building && !active[w]->retired) {
++                active[w]->sealed = true;
++                active[w] = nullptr;
++            }
++        }
++        const std::size_t non_retired = NonRetiredBytesLocked();
++        if (non_retired <= target_bytes)
++            return;
++        std::size_t retireable_sealed = 0;
++        for (const auto& region : regions) {
++            if (region->sealed && !region->building && !region->retired)
++                retireable_sealed += config.region_size;
++        }
++        if (non_retired - retireable_sealed <= target_bytes)
++            return;
++        std::size_t need = (non_retired - retireable_sealed) - target_bytes;
++        for (auto it = regions.rbegin(); it != regions.rend() && need != 0; ++it) {
++            auto& region = *it;
++            if (region->sealed || region->building || region->retired) continue;
++            region->sealed = true;
++            for (auto*& ptr : active)
++                if (ptr == region.get()) ptr = nullptr;
++            need = (need > config.region_size) ? (need - config.region_size) : std::size_t{0};
++        }
++    }
++    std::size_t ApplyShrinkStepLocked(std::size_t target_bytes, std::size_t max_retire) {
++        soft_capacity_bytes = target_bytes;
++        statistics.capacity_bytes = target_bytes;
++        RecordPreservedBootFilesLocked();
++        std::size_t retired_now = 0;
++        // Scan front-to-back (FIFO) so dead early-boot P0-P2 init regions are retired first
++        // while recent HUD/UI/Cocos/Python/mod regions at the back of `regions` stay alive.
++        // Pass 0 prefers already-persisted or restored regions; pass 1 retires any remaining sealed regions.
++        for (int pass = 0; pass < 2 && NonRetiredBytesLocked() > soft_capacity_bytes && retired_now < max_retire; ++pass) {
++            for (auto it = regions.begin();
++                 it != regions.end() && NonRetiredBytesLocked() > soft_capacity_bytes && retired_now < max_retire;
++                 ++it) {
++                auto& region = *it;
++                if (!region->sealed || region->building || region->retired) continue;
++                if (pass == 0 && !config.persistent_directory.empty() && !region->restored &&
++                    region->saved_records != region->records.size()) {
++                    continue;
++                }
++                Retire(*region);
++                ++retired_now;
++            }
++        }
++        return retired_now;
++    }
++    void ApplyShrinkLocked(std::size_t target_bytes) {
++        (void)ApplyShrinkStepLocked(target_bytes, regions.size());
++    }
++    void FlushPersistence() {
++        {
++            std::lock_guard lock(mutex);
++            if (persistence_worker.joinable()) {
++                // Boost EcoQoS PersistenceWorker to NORMAL so shutdown FlushPersistence()
++                // does not priority-invert behind throttled background disk I/O.
++                ApplySharedWorkerPriority(persistence_worker.native_handle(), false);
++            }
++        }
++        SavePersistent(true);
++    }
++    void ShrinkCapacity(std::size_t target_bytes) {
++        const std::size_t min_regions = std::max<std::size_t>(std::size_t{2}, config.worker_count + 1);
++        const std::size_t min_bytes = std::min(config.capacity_bytes, min_regions * config.region_size);
++        std::size_t clamped = std::clamp<std::size_t>(target_bytes, min_bytes, config.capacity_bytes);
++        clamped = (clamped / config.region_size) * config.region_size;
++        if (clamped < min_bytes) clamped = min_bytes;
++        {
++            std::lock_guard lock(mutex);
++            if (stopping) return;
++            RecordPreservedBootFilesLocked();
++            if (!config.persistent_directory.empty() && persistence_worker.joinable()) {
++                pending_shrink_target_bytes = clamped;
++                persistence_requested = true;
++            } else {
++                SealActiveRegionsForShrinkLocked(clamped);
++                ApplyShrinkLocked(clamped);
++            }
++        }
++        changed.notify_all();
++    }
+     void RestorePersistentBlock(std::size_t file, std::size_t block);
+     void PersistenceWorker();
++    std::size_t soft_capacity_bytes = 0;
++    std::size_t pending_shrink_target_bytes = 0;
++    std::unordered_set<std::string> preserved_boot_files;
++    std::atomic<bool> skip_post_shrink_metadata{false};
++    std::atomic<bool> loading_phase{false};
++    std::atomic<bool> save_on_destroy{true};
++    std::atomic<bool> stopping_flag{false};
++    bool post_hud_throttled = false;
++    bool burst_relief_active = false;
++    std::array<bool, kMaxWorkerCount> worker_is_background{
++        true, true, true, true, true, true, true, true};
++    std::size_t restored_allocated_bytes = 0;
++    std::atomic<std::size_t> next_eager_file{0};
++    std::atomic<std::size_t> eager_restore_active{0};
++    std::atomic<bool> eager_had_missing_image{false};
++    bool stopping_io = false;
++    std::condition_variable restore_cv;
++    std::unordered_set<std::string> restoring_files;
++    std::vector<std::thread> restore_workers;
++    mutable std::shared_mutex persistent_locations_mu;
+     std::mutex persistence_io;
+     std::mutex persistence_save;
++    std::size_t persistence_flush_waiters = 0;
+     bool persistence_requested = false;
+     std::thread persistence_worker;
+     std::vector<PersistentImage> persistent_images;
+@@ -880,7 +1372,7 @@ struct SharedCodeCache::Impl {
+     std::unordered_set<std::string> restored_files;
+     std::unordered_map<std::string, PersistentPendingFile> persistent_pending;
+     std::atomic<bool> persistent_index_ready{false}, persistent_index_nonempty{false};
+-    std::vector<PersistentIndexFile> persistent_index_files;
++    std::vector<std::shared_ptr<const PersistentIndexFile>> persistent_index_files;
+     std::unordered_map<std::string, std::vector<PersistentIndexLocation>> persistent_locations;
+     std::vector<std::size_t> persistent_image_order;
+     std::unordered_map<std::uint64_t, std::tuple<std::size_t, std::uint64_t, std::uint64_t>> persistent_misses;
+@@ -904,6 +1396,7 @@ struct SharedCodeCache::Impl {
+     // Includes regions detached for worker destruction. It reaches zero only
+     // after their physical memory has been released and the budget debited.
+     std::size_t retired_regions = 0;
++    bool reclaiming_region = false;
+     // Bounded by resident regions, not by guest address-space history. A native
+     // index collision does not cause duplicate compilation of resident code.
+     std::unordered_map<std::uint64_t, const SharedPublishedBlock*> completed;
+@@ -949,68 +1442,91 @@ void SharedCodeCache::RegisterImage(std::string identity, std::uint64_t address,
+ }
+ 
+ void SharedCodeCache::RestorePersistence() { impl->LoadPersistent(); }
+-void SharedCodeCache::FlushPersistence() { impl->SavePersistent(); }
++void SharedCodeCache::FlushPersistence() { impl->FlushPersistence(); }
++void SharedCodeCache::DisableShutdownPersistence() noexcept {
++    impl->save_on_destroy.store(false, std::memory_order_release);
++}
++void SharedCodeCache::SetLoadingPhase(bool loading) noexcept { impl->SetLoadingPhase(loading); }
++void SharedCodeCache::ShrinkCapacity(std::size_t target_bytes) { impl->ShrinkCapacity(target_bytes); }
++void SharedCodeCache::SetGlobalLoadingPhase(bool loading) noexcept {
++    g_nemc_loading_phase.store(loading, std::memory_order_release);
++}
++bool SharedCodeCache::IsLoadingPhase() const noexcept {
++    return impl->loading_phase.load(std::memory_order_acquire);
++}
++std::size_t SharedCodeCache::WorkerCount() const noexcept {
++    return impl->config.worker_count;
++}
++int SharedCodeCache::WorkerThreadPriority() const noexcept {
++    return impl->WorkerThreadPriority();
++}
++bool SharedCodeCacheAccess::IsGlobalLoadingPhase() noexcept {
++    return g_nemc_loading_phase.load(std::memory_order_acquire);
++}
++
++void SharedCodeCacheAccess::CallSVC(Backend::X64::A64JitState* state, std::uint32_t swi) {
++    auto* reader = static_cast<SharedCacheReader*>(state->shared_cache_reader);
++    auto* cache = static_cast<SharedCodeCache*>(state->shared_cache_ptr);
++    if (reader)
++        Unpin(*reader);
++    SCOPE_EXIT {
++        if (reader && cache) {
++            const auto epoch = Pin(*cache, *reader);
++            if (epoch != state->shared_observed_generation) {
++                state->ResetSharedDispatchHints();
++                state->ResetRSB();
++                state->shared_observed_generation = epoch;
++            }
++        }
++    };
++    state->runtime_callbacks->CallSVC(swi);
++    state->exclusive_state = 0;
++}
+ 
+ bool SharedCodeCacheAccess::RestoreForLocation(SharedCodeCache& cache, std::uint64_t location) {
+     auto& self = *cache.impl;
+     try {
+-        self.LoadPersistent();
++        if (!self.persistent_index_ready.load(std::memory_order_acquire))
++            self.LoadPersistent();
+         if (!self.persistent_index_nonempty.load(std::memory_order_acquire)) return false;
+-        const auto pc = LocationDescriptor{IR::LocationDescriptor{location}}.PC();
+-        const auto flags = location & ~LocationDescriptor::pc_mask;
+-        std::string identity;
+-        u64 offset, epoch, allocated;
+-        std::size_t image_count;
+-        {
+-            std::lock_guard lock(self.mutex);
+-            if (self.stopping) return false;
+-            if (self.completed.contains(location)) return true;
+-            image_count = self.persistent_images.size();
+-            epoch = self.generation.load(std::memory_order_relaxed);
+-            allocated = self.statistics.allocated_bytes;
+-            const auto missed = self.persistent_misses.find(location);
+-            if (missed != self.persistent_misses.end() && missed->second == std::tuple{image_count, epoch, allocated}) return false;
+-            if (self.persistent_image_order.size() != image_count) {
+-                self.persistent_image_order.clear();
+-                self.persistent_image_order.reserve(image_count);
+-                for (std::size_t i = 0; i < image_count; ++i) self.persistent_image_order.push_back(i);
+-                std::sort(self.persistent_image_order.begin(), self.persistent_image_order.end(), [&](auto left, auto right) {
+-                    return self.persistent_images[left].address < self.persistent_images[right].address;
+-                });
+-            }
+-            auto image = std::upper_bound(self.persistent_image_order.begin(), self.persistent_image_order.end(), pc,
+-                [&](u64 address, auto candidate) { return address < self.persistent_images[candidate].address; });
+-            if (image == self.persistent_image_order.begin()) return false;
+-            const auto& registered = self.persistent_images[*std::prev(image)];
+-            if (pc - registered.address >= registered.size) return false;
+-            identity = registered.identity; offset = pc - registered.address;
++        std::vector<std::shared_ptr<const SharedCodeCache::Impl::PersistentIndexFile>> targets;
++        bool already_completed = false;
++        std::size_t image_count = 0;
++        u64 epoch = 0, allocated = 0;
++        if (!self.LookupPersistentFiles(location, /*nonblocking=*/true, targets,
++                                        already_completed, image_count, epoch, allocated)) {
++            return already_completed;
+         }
+-        // The index is immutable after its release publication. Binding a
+-        // guest address needs no payload read and no per-block rebased map.
+-        const auto found = self.persistent_locations.find(identity);
+-        if (found == self.persistent_locations.end()) return false;
+-        const auto& entries = found->second;
+-        auto candidate = std::lower_bound(entries.begin(), entries.end(), std::pair{offset, flags},
+-            [](const auto& entry, const auto& key) { return std::pair{entry.offset, entry.flags} < key; });
+-        if (candidate == entries.end() || candidate->offset != offset || candidate->flags != flags) return false;
+-        auto previous_file = std::numeric_limits<std::size_t>::max();
+-        for (; candidate != entries.end() && candidate->offset == offset && candidate->flags == flags; ++candidate) {
+-            if (candidate->file == previous_file) continue;
+-            previous_file = candidate->file;
+-            self.RestorePersistentBlock(candidate->file, candidate->block);
+-            std::lock_guard lock(self.mutex);
+-            if (self.completed.contains(location)) return true;
+-        }
+-        {
+-            std::lock_guard lock(self.mutex);
+-            // Missing images, invalidation and retirement can make an earlier
+-            // miss retryable. Do not repeat a full file validation each time a
+-            // baseline block executes while the relevant state is unchanged.
+-            if (image_count == self.persistent_images.size() && epoch == self.generation.load(std::memory_order_relaxed) &&
+-                allocated == self.statistics.allocated_bytes) {
+-                if (self.persistent_misses.size() >= self.config.max_pending_jobs) self.persistent_misses.clear();
+-                self.persistent_misses[location] = {image_count, epoch, allocated};
++        bool any_in_flight = false;
++        for (const auto& file_ptr : targets) {
++            if (!file_ptr) continue;
++            bool already_restored = false;
++            bool in_flight = false;
++            {
++                std::lock_guard io(self.persistence_io);
++                already_restored = self.restored_files.contains(file_ptr->filename);
++                in_flight = self.restoring_files.contains(file_ptr->filename);
++            }
++            if (in_flight) {
++                any_in_flight = true;
++                continue;
++            }
++            if (!already_restored) {
++                (void)self.RestorePersistentFile(file_ptr);
++                std::lock_guard io(self.persistence_io);
++                if (self.restoring_files.contains(file_ptr->filename)) {
++                    any_in_flight = true;
++                    continue;
++                }
+             }
++            {
++                std::lock_guard lock(self.mutex);
++                if (self.completed.contains(location)) return true;
++            }
++        }
++        // Do not cache a negative miss while a candidate file is still mid-restore.
++        if (!any_in_flight) {
++            self.RecordPersistentMiss(location, /*nonblocking=*/true, image_count, epoch, allocated);
+         }
+     } catch (...) {
+         std::lock_guard lock(self.mutex); ++self.statistics.persistence_failures;
+@@ -1155,7 +1671,8 @@ bool SharedCodeCacheAccess::Request(SharedCodeCache& cache, SharedCodeSnapshot j
+     // Keep the speculative backlog to at most one full batch per worker.
+     // A large configured maximum is a memory ceiling, not a request to spend
+     // milliseconds compiling an obsolete FIFO before current hot work.
+-    const auto admission_limit = std::min(self.config.max_pending_jobs, self.config.worker_count * std::size_t{32});
++    // NEMC_OVERLAY_HUNK21_ADMISSION: Deepen queue ceiling to worker_count*1024 (capped by max_pending_jobs).
++    const auto admission_limit = std::min(self.config.max_pending_jobs, self.config.worker_count * std::size_t{1024});
+     if (self.pending.size() >= admission_limit) {
+         ++self.statistics.dropped_jobs;
+         return false;
+@@ -1171,6 +1688,8 @@ bool SharedCodeCacheAccess::Request(SharedCodeCache& cache, SharedCodeSnapshot j
+     ++self.statistics.queued_jobs;
+     self.statistics.pending_high_water = std::max(self.statistics.pending_high_water,
+         static_cast<std::uint64_t>(self.pending.size()));
++    if (!self.burst_relief_active && self.pending.size() > SharedCodeCache::Impl::kBurstReliefHighWater)
++        self.UpdateWorkerBurstReliefLocked();
+     lock.unlock();
+     self.changed.notify_one();
+     return true;
+diff --git a/src/dynarmic/backend/x64/a64_shared_code_cache.h b/src/dynarmic/backend/x64/a64_shared_code_cache.h
+index 75f2212c..01f971e2 100644
+--- a/src/dynarmic/backend/x64/a64_shared_code_cache.h
++++ b/src/dynarmic/backend/x64/a64_shared_code_cache.h
+@@ -12,6 +12,10 @@
+ #include "dynarmic/interface/A64/config.h"
+ #include "dynarmic/interface/A64/shared_code_cache.h"
+ 
++namespace Dynarmic::Backend::X64 {
++struct A64JitState;
++}
++
+ namespace Dynarmic::A64 {
+ 
+ struct alignas(64) SharedCacheReader {
+@@ -77,6 +81,11 @@ struct SharedCodeCacheAccess {
+     static void Capture(SharedCodeSnapshot&, UserCallbacks&);
+     // Nonblocking admission: if the scheduler is busy/full, simply try later.
+     static bool Request(SharedCodeCache&, SharedCodeSnapshot);
++    // Invoked from immortal prelude / baseline system path with zero shared
++    // return frames on the host stack: unpins reader epoch across CallSVC and
++    // re-pins + invalidates stale dispatch hints before returning to native code.
++    static void CallSVC(Backend::X64::A64JitState* state, std::uint32_t swi);
++    static bool IsGlobalLoadingPhase() noexcept;
+ };
+ 
+ } // namespace Dynarmic::A64
+diff --git a/src/dynarmic/backend/x64/a64_shared_state.inc b/src/dynarmic/backend/x64/a64_shared_state.inc
+index 40b1103a..945b3938 100644
+--- a/src/dynarmic/backend/x64/a64_shared_state.inc
++++ b/src/dynarmic/backend/x64/a64_shared_state.inc
+@@ -2,6 +2,10 @@
+     // code reads them through r15, never through the compiling thread's state.
+     const void* shared_dispatch = nullptr;
+     const void* shared_indirect_lookup = nullptr;
++    const void* shared_call_svc = nullptr;
++    void (*shared_call_svc_helper)(A64JitState*, u32) = nullptr;
++    void* shared_cache_ptr = nullptr;
++    void* shared_cache_reader = nullptr;
+     u64 shared_observed_generation = 0;
+     const void* shared_dispatch_table = nullptr;
+     u64 shared_dispatch_mask = 0;
+diff --git a/src/dynarmic/backend/x64/block_of_code.cpp b/src/dynarmic/backend/x64/block_of_code.cpp
+index 8dd04607..8a3d20ef 100644
+--- a/src/dynarmic/backend/x64/block_of_code.cpp
++++ b/src/dynarmic/backend/x64/block_of_code.cpp
+@@ -232,15 +232,15 @@ bool IsUnderRosetta() {
+ 
+ }  // anonymous namespace
+ 
+-BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, bool concurrent_append_)
++BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, bool concurrent_append_, size_t constant_pool_size, size_t prelude_commit_size)
+         : Xbyak::CodeGenerator(total_code_size, nullptr, &s_allocator)
+         , cb(std::move(cb))
+         , jsi(jsi)
+         , concurrent_append(concurrent_append_)
+-        , constant_pool(*this, (concurrent_append_ || total_code_size <= 16 * 1024 * 1024) ? 256 * 1024 : CONSTANT_POOL_SIZE)
++        , constant_pool(*this, constant_pool_size != 0 ? constant_pool_size : ((concurrent_append_ || total_code_size <= 16 * 1024 * 1024) ? 256 * 1024 : CONSTANT_POOL_SIZE))
+         , host_features(GetHostFeatures()) {
+     EnableWriting();
+-    EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE);
++    EnsureMemoryCommitted(prelude_commit_size != 0 ? prelude_commit_size : PRELUDE_COMMIT_SIZE);
+     if (concurrent_append) {
+         // Separate mutable constants from the first executable page even when
+         // the traditional backend was built without strict W^X support.
+@@ -389,6 +389,39 @@ void BlockOfCode::ImportPersistentBlock(std::size_t offset, std::span<const u8>
+ #endif
+ }
+ 
++void BlockOfCode::ImportPersistentBlockStaged(std::size_t offset, std::span<const u8> body) {
++    if (!concurrent_append || !persistent_body_end || body.empty() || offset < PreludeSize() ||
++        offset > persistent_body_end || body.size() > persistent_body_end - offset)
++        throw std::invalid_argument("Persistent A64 staged block is outside the reserved body");
++    auto* base = const_cast<u8*>(getCode());
++    std::memcpy(base + offset, body.data(), body.size());
++}
++
++void BlockOfCode::SealPersistentBody() {
++    if (!concurrent_append || !persistent_body_end || persistent_body_end <= PreludeSize())
++        return;
++    const auto page_size = CodePageSize();
++    const auto first_page = PreludeSize() / page_size;
++    const auto last_page = (persistent_body_end - 1) / page_size;
++    auto* base = const_cast<u8*>(getCode());
++    const std::size_t range_begin = first_page * page_size;
++    const std::size_t range_size = (last_page - first_page + 1) * page_size;
++#ifdef _WIN32
++    DWORD ignored = 0;
++    if (!VirtualProtect(base + range_begin, range_size, PAGE_EXECUTE_READ, &ignored))
++        throw std::runtime_error("Persistent A64 bulk region sealing failed");
++    if (!FlushInstructionCache(GetCurrentProcess(), base + PreludeSize(), persistent_body_end - PreludeSize()))
++        throw std::runtime_error("Persistent A64 bulk instruction cache flush failed");
++#else
++    if (mprotect(base + range_begin, range_size, PROT_READ | PROT_EXEC) != 0)
++        throw std::runtime_error("Persistent A64 bulk region sealing failed");
++    __builtin___clear_cache(reinterpret_cast<char*>(base + PreludeSize()),
++                            reinterpret_cast<char*>(base + persistent_body_end));
++#endif
++    for (auto page = first_page; page <= last_page && page < persistent_executable_pages.size(); ++page)
++        persistent_executable_pages[page] = true;
++}
++
+ void BlockOfCode::EnableWriting() {
+     if (concurrent_append) {
+         if (persistent_body_end)
+diff --git a/src/dynarmic/backend/x64/block_of_code.h b/src/dynarmic/backend/x64/block_of_code.h
+index 0af2b19e..7234d86c 100644
+--- a/src/dynarmic/backend/x64/block_of_code.h
++++ b/src/dynarmic/backend/x64/block_of_code.h
+@@ -46,7 +46,7 @@ public:
+         u64 origin;
+         RelocationKind kind;
+     };
+-    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, bool concurrent_append = false);
++    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, bool concurrent_append = false, size_t constant_pool_size = 0, size_t prelude_commit_size = 0);
+     BlockOfCode(const BlockOfCode&) = delete;
+ 
+     /// Call when external emitters have finished emitting their preludes.
+@@ -66,6 +66,11 @@ public:
+     void MovGuestAddress(Xbyak::Reg64 target, u64 address, u64 origin, bool location = false);
+     void MovGuestPC(Xbyak::Reg64 target, u64 address, u64 origin);
+     const std::vector<Relocation>& Relocations() const { return relocations; }
++    std::vector<Relocation> TakeRelocations() noexcept {
++        std::vector<Relocation> out;
++        out.swap(relocations);
++        return out;
++    }
+     std::span<const u8> PersistentData() const;
+     std::size_t PersistentDataOffset() const;
+     std::size_t PreludeSize() const { return static_cast<const u8*>(code_begin) - getCode(); }
+@@ -74,6 +79,8 @@ public:
+     // The caller pins the region and supplies only unpublished instructions.
+     // Neighboring published bytes stay executable while their page is written.
+     void ImportPersistentBlock(std::size_t offset, std::span<const u8> body);
++    void ImportPersistentBlockStaged(std::size_t offset, std::span<const u8> body);
++    void SealPersistentBody();
+ 
+     /// Clears this block of code and resets code pointer to beginning.
+     void ClearCache();
+diff --git a/src/dynarmic/interface/A64/shared_code_cache.h b/src/dynarmic/interface/A64/shared_code_cache.h
+index cdf1976c..32c8c06e 100644
+--- a/src/dynarmic/interface/A64/shared_code_cache.h
++++ b/src/dynarmic/interface/A64/shared_code_cache.h
+@@ -80,6 +80,13 @@ public:
+                        std::function<std::optional<std::uint32_t>(std::uint64_t)> read_code, bool restore = true);
+     void RestorePersistence();
+     void FlushPersistence();
++    void DisableShutdownPersistence() noexcept;
++    void SetLoadingPhase(bool loading) noexcept;
++    void ShrinkCapacity(std::size_t target_bytes);
++    static void SetGlobalLoadingPhase(bool loading) noexcept;
++    [[nodiscard]] bool IsLoadingPhase() const noexcept;
++    [[nodiscard]] std::size_t WorkerCount() const noexcept;
++    [[nodiscard]] int WorkerThreadPriority() const noexcept;
+ 
+ private:
+     friend struct SharedCodeCacheAccess;

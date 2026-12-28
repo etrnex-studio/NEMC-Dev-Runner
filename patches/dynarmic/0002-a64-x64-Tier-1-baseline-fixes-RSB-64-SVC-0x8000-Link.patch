@@ -1,0 +1,110 @@
+From d4f456e442188c5437d430fb0a73060e3b69865c Mon Sep 17 00:00:00 2001
+From: NEMC-Dev-Runner Maintainers <maintainers@etrnex-studio.org>
+Date: Sun, 27 Dec 2026 23:48:50 +0800
+Subject: [PATCH] a64/x64: Tier-1 baseline fixes (RSB=64, SVC 0x8000 LinkBlock,
+ B/BL trace, T_NEAR, 1 MiB prelude, RegisterBlock overwrite)
+
+---
+ src/dynarmic/backend/x64/a64_jitstate.h                   | 2 +-
+ src/dynarmic/backend/x64/block_of_code.cpp                | 8 ++++----
+ src/dynarmic/backend/x64/emit_x64.cpp                     | 3 ++-
+ src/dynarmic/frontend/A64/translate/a64_translate.cpp     | 2 +-
+ .../A64/translate/impl/a64_exception_generating.cpp       | 8 +++++---
+ 5 files changed, 13 insertions(+), 10 deletions(-)
+
+diff --git a/src/dynarmic/backend/x64/a64_jitstate.h b/src/dynarmic/backend/x64/a64_jitstate.h
+index 8a177acf..e68ed006 100644
+--- a/src/dynarmic/backend/x64/a64_jitstate.h
++++ b/src/dynarmic/backend/x64/a64_jitstate.h
+@@ -54,7 +54,7 @@ struct A64JitState {
+     static constexpr u64 RESERVATION_GRANULE_MASK = 0xFFFF'FFFF'FFFF'FFF0ull;
+     u8 exclusive_state = 0;
+ 
+-    static constexpr size_t RSBSize = 8;  // MUST be a power of 2.
++    static constexpr size_t RSBSize = 64;  // MUST be a power of 2.
+     static constexpr size_t RSBPtrMask = RSBSize - 1;
+     u32 rsb_ptr = 0;
+     std::array<u64, RSBSize> rsb_location_descriptors;
+diff --git a/src/dynarmic/backend/x64/block_of_code.cpp b/src/dynarmic/backend/x64/block_of_code.cpp
+index 2ee0720d..8dd04607 100644
+--- a/src/dynarmic/backend/x64/block_of_code.cpp
++++ b/src/dynarmic/backend/x64/block_of_code.cpp
+@@ -57,7 +57,7 @@ const std::array<Xbyak::Reg64, ABI_PARAM_COUNT> BlockOfCode::ABI_PARAMS = {Block
+ namespace {
+ 
+ constexpr size_t CONSTANT_POOL_SIZE = 2 * 1024 * 1024;
+-constexpr size_t PRELUDE_COMMIT_SIZE = 16 * 1024 * 1024;
++constexpr size_t PRELUDE_COMMIT_SIZE = 1 * 1024 * 1024;
+ 
+ class CustomXbyakAllocator : public Xbyak::Allocator {
+ public:
+@@ -237,7 +237,7 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
+         , cb(std::move(cb))
+         , jsi(jsi)
+         , concurrent_append(concurrent_append_)
+-        , constant_pool(*this, concurrent_append_ ? 256 * 1024 : CONSTANT_POOL_SIZE)
++        , constant_pool(*this, (concurrent_append_ || total_code_size <= 16 * 1024 * 1024) ? 256 * 1024 : CONSTANT_POOL_SIZE)
+         , host_features(GetHostFeatures()) {
+     EnableWriting();
+     EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE);
+@@ -547,10 +547,10 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
+     return_from_run_code[0] = getCurr<const void*>();
+ 
+     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
+-    jne(return_to_caller);
++    jne(return_to_caller, T_NEAR);
+     if (cb.enable_cycle_counting) {
+         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
+-        jng(return_to_caller);
++        jng(return_to_caller, T_NEAR);
+     }
+     cb.LookupBlock->EmitCall(*this);
+     jmp(ABI_RETURN);
+diff --git a/src/dynarmic/backend/x64/emit_x64.cpp b/src/dynarmic/backend/x64/emit_x64.cpp
+index 7970d860..e77c03f3 100644
+--- a/src/dynarmic/backend/x64/emit_x64.cpp
++++ b/src/dynarmic/backend/x64/emit_x64.cpp
+@@ -343,8 +343,9 @@ EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& de
+     PerfMapRegister(entrypoint, code.getCurr(), LocationDescriptorToFriendlyName(descriptor));
+     Patch(descriptor, entrypoint);
+ 
++    // NEMC_OVERLAY_HUNK12_OVERWRITE: overwrite existing descriptor on re-emission.
+     BlockDescriptor block_desc{entrypoint, size};
+-    block_descriptors.insert({IR::LocationDescriptor{descriptor.Value()}, block_desc});
++    block_descriptors[IR::LocationDescriptor{descriptor.Value()}] = block_desc;
+     return block_desc;
+ }
+ 
+diff --git a/src/dynarmic/frontend/A64/translate/a64_translate.cpp b/src/dynarmic/frontend/A64/translate/a64_translate.cpp
+index a8cfc25b..ce25197d 100644
+--- a/src/dynarmic/frontend/A64/translate/a64_translate.cpp
++++ b/src/dynarmic/frontend/A64/translate/a64_translate.cpp
+@@ -146,7 +146,7 @@ IR::Block TranslateTrace(LocationDescriptor descriptor, MemoryReadCodeFuncType m
+             condition = nullptr;
+         // A guarded continuation can join additional conditional fallthroughs. Other
+         // branches and returns end the trace without following another tail.
+-        if (guard_count && ((!branch && !condition) || guard_count == 4))
++        if (guard_count && ((!branch && !condition && !direct) || guard_count == 4))
+             break;
+         bool added_guard = false;
+         if (conditional_fallthrough && (branch || condition)) {
+diff --git a/src/dynarmic/frontend/A64/translate/impl/a64_exception_generating.cpp b/src/dynarmic/frontend/A64/translate/impl/a64_exception_generating.cpp
+index 29439735..63527db4 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/a64_exception_generating.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/a64_exception_generating.cpp
+@@ -12,10 +12,12 @@ bool TranslatorVisitor::BRK(Imm<16> /*imm16*/) {
+ }
+ 
+ bool TranslatorVisitor::SVC(Imm<16> imm16) {
+-    ir.PushRSB(ir.current_location->AdvancePC(4));
++    const u32 swi = imm16.ZeroExtend();
++    // Emit LinkBlock{pc + 4} without PushRSB/PopRSBHint for both thunk and Linux syscalls so
++    // SharedCodeCache's shared_svc_tail_jumped never leaks an RSB slot per non-thunk SVC.
+     ir.SetPC(ir.GuestAddress(ir.current_location->PC() + 4));
+-    ir.CallSupervisor(imm16.ZeroExtend());
+-    ir.SetTerm(IR::Term::CheckHalt{IR::Term::PopRSBHint{}});
++    ir.CallSupervisor(swi);
++    ir.SetTerm(IR::Term::CheckHalt{IR::Term::LinkBlock{ir.current_location->AdvancePC(4)}});
+     return false;
+ }
+ 

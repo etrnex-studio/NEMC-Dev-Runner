@@ -1,0 +1,95 @@
+From 14cb38103292ce66d2b41351161a90290878c987 Mon Sep 17 00:00:00 2001
+From: NEMC-Dev-Runner Maintainers <maintainers@etrnex-studio.org>
+Date: Sun, 27 Dec 2026 23:48:49 +0800
+Subject: [PATCH] x64/seh: guard Windows SEH against non-AV/RIP=0 faults and
+ fastmem end() deref
+
+---
+ src/dynarmic/backend/x64/a64_emit_x64.cpp     |  4 ++--
+ .../backend/x64/emit_x64_memory.cpp.inc       |  5 ++--
+ .../backend/x64/exception_handler_windows.cpp | 23 +++++++++++++------
+ 3 files changed, 20 insertions(+), 12 deletions(-)
+
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.cpp b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+index be114a80..613c57dd 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a64_emit_x64.cpp
+@@ -350,8 +350,8 @@ FakeCall A64EmitX64::SharedFastmemCallback(u64 rip) const {
+             return FakeCall{.call_rip = node->info.callback, .ret_rip = node->info.resume_rip};
+         }
+     }
+-    ASSERT_FALSE("Fault in shared JIT code is not a registered fastmem access: {:016x}", rip);
+-    return {};
++    fmt::print("dynarmic: Segfault in shared JIT code is not a registered fastmem access: {:016x}\n", rip);
++    return FakeCall{0, 0};
+ }
+ 
+ std::vector<A64EmitX64::PersistentFault> A64EmitX64::PersistentFaults() const {
+diff --git a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+index ff7c8b73..b399295a 100644
+--- a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -51,11 +51,10 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
+     const auto iter = fastmem_patch_info.find(rip_);
+ 
+     if (iter == fastmem_patch_info.end()) {
++        // NEMC_OVERLAY_HUNK16_END_SAFE: return FakeCall{0,0} so SEH propagates ExceptionContinueSearch.
+         fmt::print("dynarmic: Segfault happened within JITted code at rip = {:016x}\n", rip_);
+         fmt::print("Segfault wasn't at a fastmem patch location!\n");
+-        fmt::print("Now dumping code.......\n\n");
+-        Common::DumpDisassembledX64((void*)(rip_ & ~u64(0xFFF)), 0x1000);
+-        ASSERT_FALSE("iter != fastmem_patch_info.end()");
++        return FakeCall{0, 0};
+     }
+ 
+     FakeCall result{
+diff --git a/src/dynarmic/backend/x64/exception_handler_windows.cpp b/src/dynarmic/backend/x64/exception_handler_windows.cpp
+index 5daf98bf..ca1a905a 100644
+--- a/src/dynarmic/backend/x64/exception_handler_windows.cpp
++++ b/src/dynarmic/backend/x64/exception_handler_windows.cpp
+@@ -178,29 +178,38 @@ struct ExceptionHandler::Impl final {
+ 
+         code.align(16);
+         const u8* exception_handler_with_cb = code.getCurr<u8*>();
+-        // Our 3rd argument is a PCONTEXT.
++        // NEMC_OVERLAY_HUNK16_SEH_SAFE: ABI_PARAM1=PEXCEPTION_RECORD, ABI_PARAM3=PCONTEXT.
++        // Only intercept live ACCESS_VIOLATION faults; never unwind-intercept or jump to RIP=0.
++        code.cmp(code.dword[code.ABI_PARAM1 + Xbyak::RegExp(offsetof(EXCEPTION_RECORD, ExceptionCode))],
++                 static_cast<u32>(EXCEPTION_ACCESS_VIOLATION));
++        code.jne(exception_handler_without_cb);
++        code.test(code.dword[code.ABI_PARAM1 + Xbyak::RegExp(offsetof(EXCEPTION_RECORD, ExceptionFlags))],
++                  static_cast<u32>(0x66u));
++        code.jnz(exception_handler_without_cb);
+ 
+         // If not within our codeblock, ignore this exception.
+         code.mov(code.rax, Safe::Negate(mcl::bit_cast<u64>(code.getCode())));
+         code.add(code.rax, code.qword[code.ABI_PARAM3 + Xbyak::RegExp(offsetof(CONTEXT, Rip))]);
+         code.cmp(code.rax, static_cast<u32>(code.GetTotalCodeSize()));
+-        code.ja(exception_handler_without_cb);
++        code.jae(exception_handler_without_cb);
+ 
+-        code.sub(code.rsp, 8);
++        code.sub(code.rsp, 40);
+         code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(&cb));
+         code.mov(code.ABI_PARAM2, code.ABI_PARAM3);
+         code.CallLambda(
+-            [](const std::function<FakeCall(u64)>& cb_, PCONTEXT ctx) {
++            [](const std::function<FakeCall(u64)>& cb_, PCONTEXT ctx) -> u32 {
+                 FakeCall fc = cb_(ctx->Rip);
+-
++                if (fc.call_rip == 0) {
++                    return static_cast<u32>(ExceptionContinueSearch);
++                }
+                 if (fc.ret_rip) {
+                     ctx->Rsp -= sizeof(u64);
+                     *mcl::bit_cast<u64*>(ctx->Rsp) = fc.ret_rip;
+                 }
+                 ctx->Rip = fc.call_rip;
++                return static_cast<u32>(ExceptionContinueExecution);
+             });
+-        code.add(code.rsp, 8);
+-        code.mov(code.eax, static_cast<u32>(ExceptionContinueExecution));
++        code.add(code.rsp, 40);
+         code.ret();
+ 
+         exception_handler_without_cb_offset = static_cast<ULONG>(exception_handler_without_cb - code.getCode<u8*>());

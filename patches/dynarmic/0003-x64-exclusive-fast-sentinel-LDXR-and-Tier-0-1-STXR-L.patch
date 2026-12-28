@@ -1,0 +1,204 @@
+From a6cba9ad328317466d4b8b204fcc4804c04cfa68 Mon Sep 17 00:00:00 2001
+From: NEMC-Dev-Runner Maintainers <maintainers@etrnex-studio.org>
+Date: Sun, 27 Dec 2026 23:48:51 +0800
+Subject: [PATCH] x64/exclusive: fast sentinel LDXR and Tier-0/1 STXR/LSE
+ parity under Unsafe_IgnoreGlobalMonitor
+
+---
+ .../backend/x64/a64_baseline_memory.cpp       | 61 +++++++++++++++++--
+ .../x64/emit_exclusive_memory_sharded.inc     | 38 +++++++-----
+ 2 files changed, 79 insertions(+), 20 deletions(-)
+
+diff --git a/src/dynarmic/backend/x64/a64_baseline_memory.cpp b/src/dynarmic/backend/x64/a64_baseline_memory.cpp
+index 95c612c4..70c4f20e 100644
+--- a/src/dynarmic/backend/x64/a64_baseline_memory.cpp
++++ b/src/dynarmic/backend/x64/a64_baseline_memory.cpp
+@@ -23,6 +23,9 @@
+ #include "dynarmic/common/atomic.h"
+ #include "dynarmic/interface/A64/config.h"
+ #include "dynarmic/interface/exclusive_monitor.h"
++#if A2E_DYNARMIC_SHARDED_MONITOR && (defined(__x86_64__) || defined(_M_X64))
++#include "dynarmic/backend/x64/exclusive_monitor_sharded_friend.inc"
++#endif
+ #include "dynarmic/interface/halt_reason.h"
+ 
+ namespace Dynarmic::Backend::X64 {
+@@ -65,8 +68,16 @@ void ClearReservation(A64JitState* state) {
+     state->exclusive_state = 0;
+     state->baseline_exclusive_size = 0;
+     const auto& config = *state->runtime_config;
+-    if (config.global_monitor)
++    if (config.global_monitor) {
++#if A2E_DYNARMIC_SHARDED_MONITOR && (defined(__x86_64__) || defined(_M_X64))
++        if (config.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
++            auto* res = GetExclusiveMonitorReservation(config.global_monitor, config.processor_id);
++            res->epoch.store(0, std::memory_order_relaxed);
++            return;
++        }
++#endif
+         config.global_monitor->ClearProcessor(config.processor_id);
++    }
+ }
+ 
+ bool Alignment(A64JitState* state, u64 address, unsigned bytes) {
+@@ -326,13 +337,31 @@ bool Exclusive(A64JitState* state, const BaselineMemoryOp& op, u64 address) {
+     const auto& config = *state->runtime_config;
+     if (op.load) {
+         state->exclusive_state = 0;
+-        const T value = config.global_monitor
++#if A2E_DYNARMIC_SHARDED_MONITOR && (defined(__x86_64__) || defined(_M_X64))
++        const bool fast_ignore_monitor = config.global_monitor &&
++            config.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
++#else
++        constexpr bool fast_ignore_monitor = false;
++#endif
++        const T value = (config.global_monitor && !fast_ignore_monitor)
+             ? config.global_monitor->ReadAndMark<T>(config.processor_id, address, [&] { return ReadValue<T>(state, address); })
+             : ReadValue<T>(state, address);
+         if (Aborted(state)) {
+             ClearReservation(state);
+             return false;
+         }
++#if A2E_DYNARMIC_SHARDED_MONITOR && (defined(__x86_64__) || defined(_M_X64))
++        // Populate sharded Reservation directly with sentinel epoch=1 under Unsafe_IgnoreGlobalMonitor
++        // (matching Tier-1 EmitExclusiveReadMemoryInline) so Tier-0 LDXR/LDAXR skips bucket spinlocks.
++        if (fast_ignore_monitor) {
++            auto* res = GetExclusiveMonitorReservation(config.global_monitor, config.processor_id);
++            res->address = address;
++            res->bytes = sizeof(T);
++            res->value = {};
++            std::memcpy(res->value.data(), &value, sizeof(value));
++            res->epoch.store(1, std::memory_order_relaxed);
++        }
++#endif
+         state->baseline_exclusive_address = address;
+         state->baseline_exclusive_value = {};
+         std::memcpy(state->baseline_exclusive_value.data(), &value, sizeof(value));
+@@ -380,8 +409,25 @@ bool Exclusive(A64JitState* state, const BaselineMemoryOp& op, u64 address) {
+     }
+     bool success;
+     if (config.global_monitor) {
+-        success = config.global_monitor->DoExclusiveOperation<T>(config.processor_id, address,
+-            [&](T expected) { return CompareExchange(state, address, value, expected); });
++#if A2E_DYNARMIC_SHARDED_MONITOR && (defined(__x86_64__) || defined(_M_X64))
++        // NEMC_OVERLAY_HUNK22_FAST_LDXR: match Tier-1 sentinel epoch=1 under Unsafe_IgnoreGlobalMonitor.
++        if (config.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
++            auto* res = GetExclusiveMonitorReservation(config.global_monitor, config.processor_id);
++            const auto expected_epoch = res->epoch.exchange(0, std::memory_order_relaxed);
++            if (expected_epoch != 0 && res->address == address && res->bytes == sizeof(T) &&
++                (address & (sizeof(T) - 1)) == 0) {
++                T expected;
++                std::memcpy(&expected, res->value.data(), sizeof(expected));
++                success = CompareExchange(state, address, value, expected);
++            } else {
++                success = false;
++            }
++        } else
++#endif
++        {
++            success = config.global_monitor->DoExclusiveOperation<T>(config.processor_id, address,
++                [&](T expected) { return CompareExchange(state, address, value, expected); });
++        }
+     } else {
+         T expected;
+         std::memcpy(&expected, state->baseline_exclusive_value.data(), sizeof(expected));
+@@ -412,7 +458,10 @@ bool AtomicModify(A64JitState* state, u64 address, bool acquire, bool release,
+             ClearReservation(state);
+             return false;
+         }
+-        const T expected = config.global_monitor
++        // NEMC_OVERLAY_HUNK23_BASELINE_LSE_FAST: skip sharded monitor bucket locks under Unsafe_IgnoreGlobalMonitor.
++        const bool use_monitor = config.global_monitor &&
++            !config.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
++        const T expected = use_monitor
+             ? config.global_monitor->ReadAndMark<T>(config.processor_id, address, [&] { return ReadValue<T>(state, address); })
+             : ReadValue<T>(state, address);
+         if (Aborted(state)) {
+@@ -420,7 +469,7 @@ bool AtomicModify(A64JitState* state, u64 address, bool acquire, bool release,
+             return false;
+         }
+         const T desired = modify(expected);
+-        const bool success = config.global_monitor
++        const bool success = use_monitor
+             ? config.global_monitor->DoExclusiveOperation<T>(config.processor_id, address,
+                   [&](T saved) { return CompareExchange(state, address, desired, saved); })
+             : CompareExchange(state, address, desired, expected);
+diff --git a/src/dynarmic/backend/x64/emit_exclusive_memory_sharded.inc b/src/dynarmic/backend/x64/emit_exclusive_memory_sharded.inc
+index 84325cb4..e53bfe2d 100644
+--- a/src/dynarmic/backend/x64/emit_exclusive_memory_sharded.inc
++++ b/src/dynarmic/backend/x64/emit_exclusive_memory_sharded.inc
+@@ -149,8 +149,9 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
+ 
+     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
+ 
++    const bool ignore_monitor = conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
+     EmitExclusiveAlignmentCheck(ctx, inst, vaddr, bitsize);
+-    EmitExclusiveLock(code, conf, vaddr, tmp, tmp2.cvt32());
++    if (!ignore_monitor) EmitExclusiveLock(code, conf, vaddr, tmp, tmp2.cvt32());
+ 
+     DYNARMIC_RUNTIME_RESERVATION(tmp2);
+     code.mov(qword[tmp2 + offsetof(ExclusiveMonitor::Reservation, epoch)], 0);
+@@ -196,13 +197,20 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
+     Xbyak::Label read_fault;
+     code.test(dword[r15 + offsetof(AxxJitState, halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));
+     code.jnz(read_fault);
+-    // Re-use tmp2 after saving the guest value, without clobbering that value.
+-    code.mov(tmp2, qword[tmp + offsetof(ExclusiveMonitor::Bucket, epoch)]);
+-    DYNARMIC_RUNTIME_RESERVATION(reservation);
+-    code.mov(qword[reservation + offsetof(ExclusiveMonitor::Reservation, epoch)], tmp2);
+-    code.mov(code.byte[r15 + offsetof(AxxJitState, exclusive_state)], u8(1));
+-    code.L(read_fault);
+-    EmitExclusiveUnlock(code, tmp, tmp2.cvt32());
++    if (ignore_monitor) {
++        // NEMC_OVERLAY_HUNK22_FAST_LDXR: Unsafe_IgnoreGlobalMonitor skips bucket epoch check on STXR,
++        // so store sentinel 1 directly into Reservation::epoch (tmp2 already holds Reservation*).
++        code.mov(qword[tmp2 + offsetof(ExclusiveMonitor::Reservation, epoch)], 1);
++        code.mov(code.byte[r15 + offsetof(AxxJitState, exclusive_state)], u8(1));
++        code.L(read_fault);
++    } else {
++        code.mov(tmp2, qword[tmp + offsetof(ExclusiveMonitor::Bucket, epoch)]);
++        DYNARMIC_RUNTIME_RESERVATION(reservation);
++        code.mov(qword[reservation + offsetof(ExclusiveMonitor::Reservation, epoch)], tmp2);
++        code.mov(code.byte[r15 + offsetof(AxxJitState, exclusive_state)], u8(1));
++        code.L(read_fault);
++        EmitExclusiveUnlock(code, tmp, tmp2.cvt32());
++    }
+ 
+     if constexpr (bitsize == 128) {
+         ctx.reg_alloc.DefineValue(inst, Xbyak::Xmm{value_idx});
+@@ -243,8 +251,9 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
+ 
+     const auto wrapped_fn = exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value.getIdx())];
+ 
++    const bool ignore_monitor = conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
+     EmitExclusiveAlignmentCheck(ctx, inst, vaddr, bitsize);
+-    EmitExclusiveLock(code, conf, vaddr, tmp, eax);
++    if (!ignore_monitor) EmitExclusiveLock(code, conf, vaddr, tmp, eax);
+ 
+     SharedLabel end = GenSharedLabel();
+     DYNARMIC_RUNTIME_RESERVATION(reservation);
+@@ -260,10 +269,11 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
+     code.jne(*end, code.T_NEAR);
+     code.test(rax, rax);
+     code.je(*end, code.T_NEAR);
+-    code.cmp(rax, qword[tmp + offsetof(ExclusiveMonitor::Bucket, epoch)]);
+-    code.jne(*end, code.T_NEAR);
+-
+-    EmitExclusiveBumpEpoch(code, conf, tmp);
++    if (!ignore_monitor) {
++        code.cmp(rax, qword[tmp + offsetof(ExclusiveMonitor::Bucket, epoch)]);
++        code.jne(*end, code.T_NEAR);
++        EmitExclusiveBumpEpoch(code, conf, tmp);
++    }
+ 
+     if constexpr (bitsize == 128) {
+         code.mov(rax, qword[reservation + offsetof(ExclusiveMonitor::Reservation, value)]);
+@@ -345,7 +355,7 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
+ 
+     code.L(*end);
+ 
+-    EmitExclusiveUnlock(code, tmp, eax);
++    if (!ignore_monitor) EmitExclusiveUnlock(code, tmp, eax);
+ 
+     ctx.reg_alloc.DefineValue(inst, status);
+ 
