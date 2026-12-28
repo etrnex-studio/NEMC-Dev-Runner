@@ -2,7 +2,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(NEMC-Dev-Runner
-    VERSION 0.2.2
+    VERSION 0.3.0
     DESCRIPTION "Open-source BYOB cross-platform runtime for NetEase Minecraft Dev-Edition Android ARM64 libminecraftpe.so"
     LANGUAGES C CXX
 )
