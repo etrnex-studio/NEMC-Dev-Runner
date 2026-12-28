@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tests M10 warm JIT pool & watchdog, DeviceProfile, MockProxy Fail-Closed guard, live loopback
-// LobbyMockBridge, native mouse/cursor-lock/TouchEmulation, FakeJvm fast-path, and Asset LRU.
+// LobbyMockBridge, native mouse/cursor-lock, FakeJvm/Looper cleanup, GL ID reuse & Lobby cycle.
+// nemc-size-exempt: Cohesive M10 runtime, JNI/Looper thread-exit, GL ID reuse & Lobby lifecycle tests.
 #include "test_fixtures.hpp"
 #include "test_harness.hpp"
 #include "nemc/byob/apk_asset_store.hpp"
@@ -40,6 +41,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+
+namespace nemc::runtime {
+bool ExerciseWorldLobbyLifecycleForTest(const std::filesystem::path& temp_root, std::string& out_error);
+} // namespace nemc::runtime
 
 namespace {
 
@@ -341,10 +346,185 @@ void TestAssetLruCacheAndWarmJitPool() {
 #endif
 }
 
+void TestMultiCycleJniLooperGlAndWorldLifecycle() {
+    // 1. Per-kind GL guest ID free-list reuse across multiple world cycles (Headless backend).
+    {
+        auto gfx = nemc::thunk::CreateHeadlessGraphicsBackend(640, 360);
+        std::array<std::uint32_t, 128> bufs{}, texs{};
+        for (int cycle = 0; cycle < 5; ++cycle) {
+            gfx->GlGenObjects(nemc::thunk::GlObjectKind::Buffer, 128, bufs.data());
+            gfx->GlGenObjects(nemc::thunk::GlObjectKind::Texture, 128, texs.data());
+            for (const auto id : bufs) EXPECT(id >= 1U && id <= 128U);
+            for (const auto id : texs) EXPECT(id >= 1U && id <= 128U);
+            const std::uint32_t vs = gfx->GlCreateShader(0x8B31U /* GL_VERTEX_SHADER */);
+            const std::uint32_t prg = gfx->GlCreateProgram();
+            EXPECT(vs >= 1U && vs <= 3U && prg >= 1U && prg <= 3U && vs != prg);
+            // Cross-kind delete must be a safe no-op and NEVER recycle live shader/program IDs (#1109 P0).
+            gfx->GlDeleteShader(prg);
+            gfx->GlDeleteProgram(vs);
+            EXPECT(gfx->GlIsProgram(prg) && gfx->GlIsShader(vs));
+            const std::uint32_t fs = gfx->GlCreateShader(0x8B30U /* GL_FRAGMENT_SHADER */);
+            EXPECT(fs >= 1U && fs <= 3U && fs != vs && fs != prg);
+            gfx->GlDeleteShader(fs);
+            gfx->GlDeleteProgram(prg);
+            gfx->GlDeleteShader(vs);
+            gfx->GlDeleteObjects(nemc::thunk::GlObjectKind::Texture, 128, texs.data());
+            gfx->GlDeleteObjects(nemc::thunk::GlObjectKind::Buffer, 128, bufs.data());
+        }
+    }
+
+    // 2. FakeJvm::CleanupThreadExitForTable, DetachCurrentThread & bounded js_callbacks cleanup.
+    {
+        nemc::mem::FastmemArena arena;
+        EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+        nemc::thunk::ThunkTable thunks(arena);
+        EXPECT(thunks.Initialize().ok());
+        nemc::jni::FakeJvm jvm(arena, thunks);
+        EXPECT(jvm.Initialize().ok() && thunks.Seal().ok());
+        auto scratch = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+        EXPECT(scratch.ok());
+
+        auto call_vm = [&](std::size_t slot, nemc::GuestAddr tpidr, std::uint64_t a1 = 0) {
+            nemc::GuestAddr vt = 0, fn = 0;
+            EXPECT(arena.ReadBytes(jvm.java_vm_ptr(), &vt, 8) && arena.ReadBytes(vt + slot * 8ULL, &fn, 8));
+            std::uint32_t insn = 0;
+            EXPECT(arena.ReadBytes(fn, &insn, 4));
+            nemc::thunk::GuestCpuState st{};
+            st.tpidr_el0 = tpidr;
+            st.x[0] = jvm.java_vm_ptr();
+            st.x[1] = a1;
+            EXPECT(thunks.Dispatch(DecodeStubThunkId(insn), st));
+            return st.x[0];
+        };
+
+        const std::size_t base_objs = jvm.LiveObjectCount();
+        const std::size_t base_threads = jvm.ThreadStateCount();
+
+        // Worker A: AttachCurrentThread + transient/frame local refs -> CleanupThreadExitForTable releases all!
+        std::thread worker_a([&]() {
+            constexpr nemc::GuestAddr kTpidrA = 0x55000ULL;
+            EXPECT(call_vm(4, kTpidrA, scratch.value()) == 0ULL);
+            for (int i = 0; i < 20; ++i) (void)jvm.CreateString("worker_a_str_" + std::to_string(i));
+            EXPECT(jvm.ThreadStateCount() == base_threads + 1U);
+            EXPECT(jvm.LiveObjectCount() == base_objs + 20U);
+            nemc::jni::FakeJvm::CleanupThreadExitForTable(thunks, kTpidrA);
+        });
+        worker_a.join();
+        EXPECT(jvm.ThreadStateCount() == base_threads);
+        EXPECT(jvm.LiveObjectCount() == base_objs);
+
+        // Worker B: AttachCurrentThread + local refs -> DetachCurrentThread (slot 5) cleans up cleanly!
+        std::thread worker_b([&]() {
+            constexpr nemc::GuestAddr kTpidrB = 0x66000ULL;
+            EXPECT(call_vm(4, kTpidrB, scratch.value() + 16ULL) == 0ULL);
+            for (int i = 0; i < 15; ++i) (void)jvm.CreateString("worker_b_str_" + std::to_string(i));
+            EXPECT(jvm.ThreadStateCount() == base_threads + 1U);
+            EXPECT(call_vm(5, kTpidrB) == 0ULL);
+        });
+        worker_b.join();
+        EXPECT(jvm.ThreadStateCount() == base_threads);
+        EXPECT(jvm.LiveObjectCount() == base_objs);
+
+        // Bounded js_callbacks pruning:
+        // (a) Unrelated methods on Callback do not pollute js_callbacks,
+        // (b) Pending uninvoked host callbacks survive while invoked callbacks are evicted first,
+        // (c) Guest-owned Callback objects (linked_handle == 0) are NEVER deleted from objects on prune (#1109 P1).
+        const nemc::GuestAddr env = jvm.jni_env_ptr();
+        const std::uint64_t cb_cls = jvm.FindOrCreateClass("com/facebook/react/bridge/Callback");
+        auto lookup_cb_mid = [&](const char* nm, const char* sig) {
+            EXPECT(arena.WriteBytes(scratch.value() + 0x100, nm, std::strlen(nm) + 1) &&
+                   arena.WriteBytes(scratch.value() + 0x200, sig, std::strlen(sig) + 1));
+            return CallJni(arena, thunks, env, 33, cb_cls, scratch.value() + 0x100, scratch.value() + 0x200).x[0];
+        };
+        const std::uint64_t res_mid = lookup_cb_mid("Result", "(ILjava/lang/String;)V");
+        const std::uint64_t hash_mid = lookup_cb_mid("hashCode", "()I");
+
+        const std::uint64_t pending_cb = jvm.CreateJsCallback();
+        const std::uint64_t guest_owned_cb = jvm.CreateObject("com/facebook/react/bridge/Callback");
+        const std::size_t count_before_noop = jvm.JsCallbackCount();
+        (void)CallJni(arena, thunks, env, 49, guest_owned_cb, hash_mid);
+        EXPECT(jvm.JsCallbackCount() == count_before_noop);
+        (void)CallJni(arena, thunks, env, 61, guest_owned_cb, res_mid, 0ULL, jvm.CreateString("guest_ok"));
+
+        std::uint64_t last_cb = 0;
+        for (int i = 0; i < 100; ++i) {
+            last_cb = jvm.CreateJsCallback();
+            (void)CallJni(arena, thunks, env, 61, last_cb, res_mid, static_cast<std::uint64_t>(i), jvm.CreateString("ok"));
+        }
+        EXPECT(jvm.JsCallbackCount() <= 64U && jvm.JsCallbackCount() > 0U);
+        // Pending uninvoked callback must still be alive and receive its late Result!
+        (void)CallJni(arena, thunks, env, 61, pending_cb, res_mid, 77ULL, jvm.CreateString("late_ok"));
+        const auto late_res = jvm.ReadJsCallbackResult(pending_cb);
+        EXPECT(late_res.invoked && !late_res.rejected && late_res.code == 77 && late_res.payload == "late_ok");
+        // Guest-owned Callback object must NOT have been deleted by PruneJsCallbacksLocked!
+        EXPECT(CallJni(arena, thunks, env, 32 /* IsInstanceOf */, guest_owned_cb, cb_cls).x[0] == 1ULL);
+        const std::size_t before_rel = jvm.JsCallbackCount();
+        jvm.ReleaseJsCallback(last_cb);
+        EXPECT(jvm.JsCallbackCount() + 1U == before_rel);
+    }
+
+    // 3. CleanupAndroidLooperThreadExit + ALooper_acquire / ALooper_release refcount safety.
+    {
+        nemc::mem::FastmemArena arena;
+        EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+        nemc::thunk::ThunkTable thunks(arena);
+        EXPECT(thunks.Initialize().ok());
+        nemc::thunk::RegisterBionicShims(thunks);
+        nemc::thunk::RegisterAndroidAndGraphicsShims(thunks, nemc::thunk::AndroidShimConfig{});
+        EXPECT(thunks.Seal().ok());
+
+        auto call_looper = [&](const char* sym, nemc::GuestAddr tpidr, std::uint64_t x0 = 0,
+                               std::uint64_t x1 = 0, std::uint64_t x2 = 0, std::uint64_t x3 = 0) {
+            const auto id = thunks.FindThunkId(sym);
+            EXPECT(id != 0);
+            nemc::thunk::GuestCpuState st{};
+            st.tpidr_el0 = tpidr;
+            st.x[0] = x0; st.x[1] = x1; st.x[2] = x2; st.x[3] = x3;
+            EXPECT(thunks.Dispatch(id, st));
+            return st.x[0];
+        };
+
+        // Case A: Thread exits with 0 external refs -> erased from both by_tid and by_handle.
+        constexpr nemc::GuestAddr kLooperTid1 = 0x77000ULL;
+        const std::uint64_t h1 = call_looper("ALooper_prepare", kLooperTid1, 1ULL);
+        EXPECT(h1 != 0ULL);
+        EXPECT(call_looper("ALooper_addFd", kLooperTid1, h1, 10ULL, 1ULL, 1ULL) == 1ULL);
+        // Unmatched release while thread is still attached must NOT prematurely destroy an in-use looper!
+        (void)call_looper("ALooper_acquire", kLooperTid1, h1);
+        (void)call_looper("ALooper_release", kLooperTid1, h1);
+        (void)call_looper("ALooper_release", kLooperTid1, h1);
+        EXPECT(call_looper("ALooper_addFd", kLooperTid1, h1, 11ULL, 1ULL, 1ULL) == 1ULL);
+        nemc::thunk::CleanupAndroidLooperThreadExit(thunks, kLooperTid1);
+        EXPECT(call_looper("ALooper_addFd", kLooperTid1, h1, 12ULL, 1ULL, 1ULL) == static_cast<std::uint64_t>(-1LL));
+
+        // Case B: External ALooper_acquire held across thread exit keeps handle alive until matching release.
+        constexpr nemc::GuestAddr kLooperTid2 = 0x88000ULL;
+        const std::uint64_t h2 = call_looper("ALooper_prepare", kLooperTid2, 1ULL);
+        EXPECT(h2 != 0ULL && h2 != h1);
+        (void)call_looper("ALooper_acquire", kLooperTid2, h2);
+        nemc::thunk::CleanupAndroidLooperThreadExit(thunks, kLooperTid2);
+        EXPECT(call_looper("ALooper_addFd", kLooperTid2, h2, 13ULL, 1ULL, 1ULL) == 1ULL);
+        (void)call_looper("ALooper_release", kLooperTid2, h2);
+        EXPECT(call_looper("ALooper_addFd", kLooperTid2, h2, 14ULL, 1ULL, 1ULL) == static_cast<std::uint64_t>(-1LL));
+    }
+
+    // 4. Multi-world / Lobby-return lifecycle reset (World #1 -> Lobby -> World #2 -> Lobby -> World #3).
+    {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "nemc_test_m10_world_lobby_lc";
+        struct Cleanup {
+            std::filesystem::path p;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+        } cleanup{tmp_dir};
+        std::string err;
+        EXPECT(nemc::runtime::ExerciseWorldLobbyLifecycleForTest(tmp_dir, err));
+        EXPECT(err.empty());
+    }
+}
+
 } // namespace
 
 void RunM10LiveTests() {
     TestDeviceProfileAndWorldType(); TestMockProxyFailClosedGuard();
     TestLiveLoopbackLobbyMockBridge(); TestNativeMouseCursorLockAndFastPaths();
-    TestAssetLruCacheAndWarmJitPool();
+    TestAssetLruCacheAndWarmJitPool(); TestMultiCycleJniLooperGlAndWorldLifecycle();
 }

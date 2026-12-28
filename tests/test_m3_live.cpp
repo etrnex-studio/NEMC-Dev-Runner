@@ -5,6 +5,8 @@
 #include "test_harness.hpp"
 #include "nemc/byob/apk_asset_store.hpp"
 #include "nemc/common/process_memory.hpp"
+#include "nemc/elf/elf64.hpp"
+#include "nemc/elf/linker.hpp"
 #include "nemc/jit/cpu_backend.hpp"
 #include "nemc/jni/fake_jvm.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
@@ -15,6 +17,8 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 #include <vector>
 
@@ -891,6 +895,412 @@ void TestBionicHeapSlabDecommitReuseAndPostHudTrim() {
     g_free(post_slab);
 }
 
+void TestFastmemVaReuseDiscardColdPagesAndFileBackedView() {
+    // 1. Repeated alloc/decommit cycles must keep cursor_ (used_size) and mapping_count bounded.
+    {
+        nemc::mem::FastmemArena arena;
+        EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+
+        // Pin a base region so subsequent frees exercise free_va_spans_ (not only top-cursor shrink).
+        auto anchor = arena.AllocateRegion(64ULL * 1024, nemc::kPageSize64K, nemc::mem::Prot::RW);
+        EXPECT(anchor.ok());
+        auto cap_guard = arena.AllocateRegion(64ULL * 1024, nemc::kPageSize64K, nemc::mem::Prot::RW);
+        EXPECT(cap_guard.ok());
+
+        // 256 x 1 MiB = 256 MiB total allocations inside a 64 MiB arena (impossible without VA reuse!).
+        for (int i = 0; i < 128; ++i) {
+            auto a = arena.AllocateRegion(1ULL * 1024 * 1024, nemc::kPageSize64K, nemc::mem::Prot::RW);
+            auto b = arena.AllocateRegion(512ULL * 1024, nemc::kPageSize64K, nemc::mem::Prot::RW);
+            EXPECT(a.ok() && b.ok());
+            std::memset(arena.HostPtr(a.value()), static_cast<int>(i & 0xFF), 4096);
+            std::memset(arena.HostPtr(b.value()), static_cast<int>((i + 1) & 0xFF), 4096);
+            EXPECT(arena.DecommitRegion(a.value(), 1ULL * 1024 * 1024).ok());
+            EXPECT(arena.DecommitRegion(b.value(), 512ULL * 1024).ok());
+        }
+        EXPECT(arena.mapping_count() <= 4U);
+        EXPECT(arena.used_size() <= 8ULL * 1024 * 1024);
+
+        // Verify partial-split decommit coalescing + middle-slot reuse.
+        auto big = arena.AllocateRegion(2ULL * 1024 * 1024, nemc::kPageSize64K, nemc::mem::Prot::RW);
+        auto top_pin = arena.AllocateRegion(64ULL * 1024, nemc::kPageSize64K, nemc::mem::Prot::RW);
+        EXPECT(big.ok() && top_pin.ok());
+        EXPECT(arena.DecommitRegion(big.value(), 1ULL * 1024 * 1024).ok());
+        EXPECT(arena.DecommitRegion(big.value() + 1ULL * 1024 * 1024, 1ULL * 1024 * 1024).ok());
+        auto reused = arena.AllocateRegion(2ULL * 1024 * 1024, nemc::kPageSize64K, nemc::mem::Prot::RW);
+        EXPECT(reused.ok() && reused.value() == big.value());
+        EXPECT(arena.DecommitRegion(reused.value(), 2ULL * 1024 * 1024).ok());
+        EXPECT(arena.DecommitRegion(top_pin.value(), 64ULL * 1024).ok());
+    }
+
+    // 2. OsDiscardWritableRange (MADV_DONTNEED) must guarantee zero-fill even on non-resident
+    //    Standby/Modified pages evicted by a prior MADV_FREE (DiscardPagesLazy) while keeping WS bounded.
+    {
+        nemc::mem::FastmemArena arena;
+        EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+        constexpr std::uint64_t kBufBytes = 24ULL * 1024 * 1024;
+        auto reg = arena.AllocateRegion(kBufBytes, nemc::kPageSize64K, nemc::mem::Prot::RW);
+        EXPECT(reg.ok());
+        auto* ptr = arena.HostPtr(reg.value());
+        EXPECT(ptr != nullptr);
+        std::memset(ptr, 0xAB, 64ULL * 1024);
+        std::memset(ptr + kBufBytes / 2ULL, 0xAB, 64ULL * 1024);
+        std::memset(ptr + kBufBytes - 64ULL * 1024, 0xAB, 64ULL * 1024);
+
+        // Evict dirty pages out of the process Working Set (Valid == 0 on Windows) via MADV_FREE,
+        // then run MADV_DONTNEED and verify strict zero-fill across every previously written page.
+        EXPECT(arena.DiscardPagesLazy(reg.value(), kBufBytes).ok());
+        const auto ws_before = nemc::QueryProcessMemoryUsage();
+        EXPECT(arena.DiscardPages(reg.value(), kBufBytes).ok());
+        const auto ws_after = nemc::QueryProcessMemoryUsage();
+#ifdef _WIN32
+        EXPECT(ws_after.working_set_mib - ws_before.working_set_mib < 4.0);
+#else
+        (void)ws_before;
+        (void)ws_after;
+#endif
+        EXPECT(ptr[0] == 0U && ptr[64ULL * 1024 - 1U] == 0U);
+        EXPECT(ptr[kBufBytes / 2ULL] == 0U && ptr[kBufBytes / 2ULL + 64ULL * 1024 - 1U] == 0U);
+        EXPECT(ptr[kBufBytes - 64ULL * 1024] == 0U && ptr[kBufBytes - 1U] == 0U);
+    }
+
+    // 3. Win32 file-backed COW view + cross-boundary W^X Protect(RX).
+#ifdef _WIN32
+    {
+        const auto tmp_path = std::filesystem::temp_directory_path() / "nemc_test_file_view_rx.bin";
+        constexpr std::size_t kFileBytes = 1024U * 1024U; // 1 MiB
+        {
+            std::vector<std::uint8_t> buf(kFileBytes, 0x5AU);
+            buf[0] = 0x7FU; buf[1] = 'E'; buf[2] = 'L'; buf[3] = 'F';
+            buf[kFileBytes - 1U] = 0xA5U;
+            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+            EXPECT(ofs.good());
+            ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            EXPECT(ofs.good());
+        }
+
+        nemc::mem::FastmemArena arena;
+        EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+        // Allocate a tiny anonymous region first to verify adaptive initial private VAD leaves placeholder space.
+        EXPECT(arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW).ok());
+
+        constexpr std::uint64_t kViewBytes = 512ULL * 1024;
+        constexpr std::uint64_t kTotalBytes = 640ULL * 1024; // 512 KiB file-backed + 128 KiB private tail
+        auto fb = arena.AllocateFileBackedRegion(
+            kTotalBytes, nemc::kPageSize64K, tmp_path, 0ULL, kViewBytes, nemc::mem::Prot::RW);
+        EXPECT(fb.ok() && arena.file_backed_view_count() == 1U);
+        const nemc::GuestAddr va = fb.value();
+        std::uint8_t hdr4[4]{};
+        EXPECT(arena.ReadBytes(va, hdr4, 4) && hdr4[0] == 0x7FU && hdr4[1] == 'E' && hdr4[2] == 'L' && hdr4[3] == 'F');
+
+        // View starts strictly RX (W^X); verify single-page COW flip RW -> write -> RX across view/tail boundary!
+        EXPECT(!arena.IsWritable(va + 0x1000, 4) && arena.HasEverExecOverlap(va, kViewBytes));
+        const std::uint32_t patch[2] = {0xD4000001U, 0xD65F03C0U};
+        EXPECT(arena.Protect(va + 0x1000, sizeof(patch), nemc::mem::Prot::RW).ok());
+        EXPECT(arena.IsWritable(va + 0x1000, sizeof(patch)) && arena.WriteBytes(va + 0x1000, patch, sizeof(patch)));
+        // Protect across the file-view/private-tail boundary to RX (W^X).
+        EXPECT(arena.Protect(va, kViewBytes + nemc::kPageSize16K, nemc::mem::Prot::RX).ok());
+        EXPECT(!arena.IsWritable(va, 4) && arena.HasEverExecOverlap(va, kViewBytes + nemc::kPageSize16K));
+        std::uint32_t readback[2]{};
+        EXPECT(arena.ReadBytes(va + 0x1000, readback, sizeof(readback)) &&
+               readback[0] == patch[0] && readback[1] == patch[1]);
+        arena.Shutdown();
+
+        // Confirm on-disk file remained untouched (strict COW).
+        std::ifstream ifs(tmp_path, std::ios::binary);
+        ifs.seekg(0x1000);
+        std::uint8_t disk_b = 0;
+        ifs.read(reinterpret_cast<char*>(&disk_b), 1);
+        EXPECT(disk_b == 0x5AU);
+        ifs.close();
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+    }
+#endif
+}
+
+void TestSubSlabDecommitLobbyTrimEpochAndLazyMutex() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(256ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    const auto malloc_id = thunks.FindThunkId("malloc");
+    const auto free_id = thunks.FindThunkId("free");
+    const auto usable_id = thunks.FindThunkId("malloc_usable_size");
+    const auto yield_id = thunks.FindThunkId("sched_yield");
+    const auto minit_id = thunks.FindThunkId("pthread_mutex_init");
+    const auto mlock_id = thunks.FindThunkId("pthread_mutex_lock");
+    const auto mtrylock_id = thunks.FindThunkId("pthread_mutex_trylock");
+    const auto munlock_id = thunks.FindThunkId("pthread_mutex_unlock");
+    const auto mdestroy_id = thunks.FindThunkId("pthread_mutex_destroy");
+    EXPECT(malloc_id != 0 && free_id != 0 && usable_id != 0 && yield_id != 0 &&
+           minit_id != 0 && mlock_id != 0 && mtrylock_id != 0 && munlock_id != 0 && mdestroy_id != 0);
+
+    auto g_malloc = [&](std::uint64_t sz, nemc::GuestAddr tp = 0) -> nemc::GuestAddr {
+        nemc::thunk::GuestCpuState st{};
+        st.tpidr_el0 = tp;
+        st.x[0] = sz;
+        EXPECT(thunks.Dispatch(malloc_id, st));
+        return st.x[0];
+    };
+    auto g_free = [&](nemc::GuestAddr p, nemc::GuestAddr tp = 0) {
+        nemc::thunk::GuestCpuState st{};
+        st.tpidr_el0 = tp;
+        st.x[0] = p;
+        EXPECT(thunks.Dispatch(free_id, st));
+    };
+    auto g_usable = [&](nemc::GuestAddr p) -> std::uint64_t {
+        nemc::thunk::GuestCpuState st{};
+        st.x[0] = p;
+        EXPECT(thunks.Dispatch(usable_id, st));
+        return st.x[0];
+    };
+
+    // 1. Tight-slack 4097..32768 B rounding eliminates 2x internal fragmentation.
+    const nemc::GuestAddr p4500 = g_malloc(4500);
+    const nemc::GuestAddr p7000 = g_malloc(7000);
+    const nemc::GuestAddr p9000 = g_malloc(9000);
+    const nemc::GuestAddr p14000 = g_malloc(14000);
+    const nemc::GuestAddr p18000 = g_malloc(18000);
+    const nemc::GuestAddr p28000 = g_malloc(28000);
+    EXPECT(g_usable(p4500) == 5120U && g_usable(p7000) == 8192U &&
+           g_usable(p9000) == 10240U && g_usable(p14000) == 16384U &&
+           g_usable(p18000) == 20480U && g_usable(p28000) == 32768U);
+    for (nemc::GuestAddr p : {p4500, p7000, p9000, p14000, p18000, p28000}) g_free(p);
+
+    // 2. Sub-slab interior 64 KiB decommit: Post-HUD trim MUST keep partially-occupied slab interior
+    //    committed (zero HUD+0..8s hard-fault storm), while Lobby trim decommits interior 64 KiB pages!
+    const nemc::GuestAddr anchor = g_malloc(64);
+    const nemc::GuestAddr hole = g_malloc(200ULL * 1024);
+    EXPECT(anchor != 0 && hole != 0);
+    std::memset(arena.HostPtr(anchor), 0x33, 64);
+    std::memset(arena.HostPtr(hole), 0x77, 200ULL * 1024);
+    g_free(hole);
+    const nemc::GuestAddr int_start = nemc::AlignUp(hole + 16ULL, nemc::kPageSize64K);
+    nemc::thunk::TrimBionicHeapAfterHud(thunks);
+    EXPECT(arena.IsCommitted(int_start, nemc::kPageSize4K));
+
+    nemc::thunk::TrimBionicHeapForLobby(thunks);
+
+    // Anchor must remain intact and committed while at least one interior 64 KiB page of `hole` is decommitted.
+    std::uint8_t anchor_check[64]{};
+    EXPECT(arena.ReadBytes(anchor, anchor_check, 64) && anchor_check[0] == 0x33U && anchor_check[63] == 0x33U);
+    EXPECT(!arena.IsCommitted(int_start, nemc::kPageSize4K));
+
+    // Re-allocating from the partially-decommitted slab recommits cleanly for both small split & large payload.
+    const nemc::GuestAddr small_split = g_malloc(256);
+    const nemc::GuestAddr big_reused = g_malloc(180ULL * 1024);
+    EXPECT(small_split != 0 && big_reused != 0);
+    EXPECT(arena.IsWritable(small_split, 256) && arena.IsWritable(big_reused, 180ULL * 1024));
+    std::memset(arena.HostPtr(small_split), 0x55, 256);
+    std::memset(arena.HostPtr(big_reused), 0x99, 180ULL * 1024);
+    EXPECT(arena.HostPtr(big_reused)[0] == 0x99U && arena.HostPtr(big_reused)[180ULL * 1024 - 1U] == 0x99U);
+    g_free(small_split);
+    g_free(big_reused);
+    g_free(anchor);
+
+    // 3. Cross-thread GuestTlsHeapCache flush via tls_flush_epoch:
+    //    TrimBionicHeapAfterHud MUST NOT bump tls_flush_epoch; TrimBionicHeapForLobby MUST bump it!
+    nemc::thunk::RestoreBionicHeapForWorld(thunks);
+    auto tls_worker_res = nemc::thunk::AllocateBionicTls(arena, 7777ULL);
+    EXPECT(tls_worker_res.ok());
+    const nemc::GuestAddr worker_tp = tls_worker_res.value().tpidr_el0;
+
+    std::atomic<int> worker_phase{0};
+    std::atomic<int> worker_ack{0};
+    std::thread worker([&]() {
+        std::vector<nemc::GuestAddr> cached_blocks;
+        for (int i = 0; i < 8; ++i) {
+            cached_blocks.push_back(g_malloc(8192, worker_tp));
+            cached_blocks.push_back(g_malloc(16384, worker_tp));
+        }
+        for (nemc::GuestAddr p : cached_blocks) g_free(p, worker_tp);
+        worker_ack.store(1, std::memory_order_release);
+        while (worker_phase.load(std::memory_order_acquire) < 1) std::this_thread::yield();
+        nemc::thunk::GuestCpuState yst{};
+        yst.tpidr_el0 = worker_tp;
+        EXPECT(thunks.Dispatch(yield_id, yst));
+        worker_ack.store(2, std::memory_order_release);
+        while (worker_phase.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+        EXPECT(thunks.Dispatch(yield_id, yst));
+    });
+    while (worker_ack.load(std::memory_order_acquire) < 1) std::this_thread::yield();
+
+    // Confirm blocks are sitting in worker's GuestTlsHeapCache, and survive TrimBionicHeapAfterHud() + sched_yield!
+    std::uint32_t cnt8k_before = 0, cnt16k_before = 0;
+    EXPECT(arena.ReadBytes(worker_tp + 0x1200ULL + 46ULL * 4ULL, &cnt8k_before, 4));
+    EXPECT(arena.ReadBytes(worker_tp + 0x1200ULL + 47ULL * 4ULL, &cnt16k_before, 4));
+    EXPECT(cnt8k_before > 0U && cnt16k_before > 0U);
+
+    nemc::thunk::TrimBionicHeapAfterHud(thunks);
+    worker_phase.store(1, std::memory_order_release);
+    while (worker_ack.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+    std::uint32_t cnt8k_after_hud = 0, cnt16k_after_hud = 0;
+    EXPECT(arena.ReadBytes(worker_tp + 0x1200ULL + 46ULL * 4ULL, &cnt8k_after_hud, 4));
+    EXPECT(arena.ReadBytes(worker_tp + 0x1200ULL + 47ULL * 4ULL, &cnt16k_after_hud, 4));
+    EXPECT(cnt8k_after_hud == cnt8k_before && cnt16k_after_hud == cnt16k_before);
+
+    // Large hot spans: 20 x 2 MiB = 40 MiB stay hot in World (64 MiB budget), then Lobby trim clamps to <= 16 MiB (<= 8 spans).
+    std::vector<nemc::GuestAddr> world_large;
+    for (int i = 0; i < 20; ++i) world_large.push_back(g_malloc(2ULL * 1024 * 1024 - 64ULL));
+    for (nemc::GuestAddr p : world_large) g_free(p);
+    std::size_t hot_in_world = 0;
+    for (nemc::GuestAddr p : world_large) if (arena.IsCommitted(p, nemc::kPageSize4K)) ++hot_in_world;
+    EXPECT(hot_in_world == 20U);
+
+    nemc::thunk::TrimBionicHeapForLobby(thunks);
+    std::size_t hot_in_lobby = 0;
+    for (nemc::GuestAddr p : world_large) if (arena.IsCommitted(p, nemc::kPageSize4K)) ++hot_in_lobby;
+    EXPECT(hot_in_lobby <= 8U);
+
+    worker_phase.store(2, std::memory_order_release);
+    worker.join();
+    std::uint32_t cnt8k_after = 1, cnt16k_after = 1;
+    EXPECT(arena.ReadBytes(worker_tp + 0x1200ULL + 46ULL * 4ULL, &cnt8k_after, 4));
+    EXPECT(arena.ReadBytes(worker_tp + 0x1200ULL + 47ULL * 4ULL, &cnt16k_after, 4));
+    EXPECT(cnt8k_after == 0U && cnt16k_after == 0U);
+
+    // RestoreBionicHeapForWorld restores 64 MiB hot large budget.
+    nemc::thunk::RestoreBionicHeapForWorld(thunks);
+    std::vector<nemc::GuestAddr> world2_large;
+    for (int i = 0; i < 20; ++i) world2_large.push_back(g_malloc(2ULL * 1024 * 1024 - 64ULL));
+    for (nemc::GuestAddr p : world2_large) g_free(p);
+    std::size_t hot_in_world2 = 0;
+    for (nemc::GuestAddr p : world2_large) if (arena.IsCommitted(p, nemc::kPageSize4K)) ++hot_in_world2;
+    EXPECT(hot_in_world2 == 20U);
+
+    // 4. Lazy pthread_mutex_init: 0 host GuestMutex entries until actual contention/recursion.
+    auto mu_mem = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    auto tls1 = nemc::thunk::AllocateBionicTls(arena, 8101ULL);
+    auto tls2 = nemc::thunk::AllocateBionicTls(arena, 8102ULL);
+    EXPECT(mu_mem.ok() && tls1.ok() && tls2.ok());
+    EXPECT(nemc::thunk::GetBionicActiveMutexCount(thunks) == 0U);
+
+    for (std::uint64_t i = 0; i < 64; ++i) {
+        const nemc::GuestAddr mu_va = mu_mem.value() + i * 64ULL;
+        nemc::thunk::GuestCpuState st{};
+        st.tpidr_el0 = tls1.value().tpidr_el0;
+        st.x[0] = mu_va; st.x[1] = 0;
+        EXPECT(thunks.Dispatch(minit_id, st) && st.x[0] == 0ULL);
+        st.x[0] = mu_va;
+        EXPECT(thunks.Dispatch(mlock_id, st) && st.x[0] == 0ULL);
+        st.tpidr_el0 = tls2.value().tpidr_el0;
+        st.x[0] = mu_va;
+        EXPECT(thunks.Dispatch(mtrylock_id, st) && st.x[0] == 16ULL); // EBUSY without allocating GuestMutex
+        st.tpidr_el0 = tls1.value().tpidr_el0;
+        st.x[0] = mu_va;
+        EXPECT(thunks.Dispatch(munlock_id, st) && st.x[0] == 0ULL);
+    }
+    EXPECT(nemc::thunk::GetBionicActiveMutexCount(thunks) == 0U);
+
+    // Trigger genuine contention on mutex #0 -> allocates host GuestMutex lazily, then destroy clears it.
+    const nemc::GuestAddr hot_mu = mu_mem.value();
+    {
+        nemc::thunk::GuestCpuState l1{};
+        l1.tpidr_el0 = tls1.value().tpidr_el0;
+        l1.x[0] = hot_mu;
+        EXPECT(thunks.Dispatch(mlock_id, l1) && l1.x[0] == 0ULL);
+        std::atomic<bool> t2_acquired{false};
+        std::thread contender([&]() {
+            nemc::thunk::GuestCpuState l2{};
+            l2.tpidr_el0 = tls2.value().tpidr_el0;
+            l2.x[0] = hot_mu;
+            EXPECT(thunks.Dispatch(mlock_id, l2) && l2.x[0] == 0ULL);
+            t2_acquired.store(true, std::memory_order_release);
+            l2.x[0] = hot_mu;
+            EXPECT(thunks.Dispatch(munlock_id, l2) && l2.x[0] == 0ULL);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        EXPECT(nemc::thunk::GetBionicActiveMutexCount(thunks) == 1U);
+        l1.x[0] = hot_mu;
+        EXPECT(thunks.Dispatch(munlock_id, l1) && l1.x[0] == 0ULL);
+        contender.join();
+        EXPECT(t2_acquired.load(std::memory_order_acquire));
+        nemc::thunk::GuestCpuState dst{};
+        dst.x[0] = hot_mu;
+        EXPECT(thunks.Dispatch(mdestroy_id, dst) && dst.x[0] == 0ULL);
+        EXPECT(nemc::thunk::GetBionicActiveMutexCount(thunks) == 0U);
+    }
+}
+
+void TestElfPostLinkExportTrimPreservesDlsymAndDladdr() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    nemc::elf::Linker linker(arena, thunks);
+    auto make_img = [](const std::string& name, std::vector<nemc::elf::DynSymbol> syms) {
+        nemc::elf::Elf64Image img{};
+        img.filename = name;
+        img.soname = name;
+        img.machine = nemc::elf::kEmAArch64;
+        img.min_vaddr = 0;
+        img.max_vaddr = nemc::kPageSize16K;
+        img.min_pt_load_align = nemc::kPageSize16K;
+        img.raw_bytes.assign(nemc::kPageSize16K, 0U);
+        img.phdrs.push_back(nemc::elf::ProgramHeader{
+            .type = nemc::elf::kPtLoad,
+            .flags = nemc::elf::kPfR | nemc::elf::kPfX,
+            .offset = 0,
+            .vaddr = 0,
+            .paddr = 0,
+            .filesz = nemc::kPageSize16K,
+            .memsz = nemc::kPageSize16K,
+            .align = nemc::kPageSize16K,
+        });
+        img.dynsyms = std::move(syms);
+        return img;
+    };
+
+    auto m1 = linker.LoadImage(make_img("libmod1.so", {
+        nemc::elf::DynSymbol{.name = "shared_sym", .bind = nemc::elf::kStbWeak, .type = 2, .shndx = 1, .value = 0x100, .size = 32},
+        nemc::elf::DynSymbol{.name = "only_m1", .bind = nemc::elf::kStbGlobal, .type = 2, .shndx = 1, .value = 0x200, .size = 32},
+    }));
+    auto m2 = linker.LoadImage(make_img("libmod2.so", {
+        nemc::elf::DynSymbol{.name = "shared_sym", .bind = nemc::elf::kStbGlobal, .type = 2, .shndx = 1, .value = 0x300, .size = 32},
+        nemc::elf::DynSymbol{.name = "only_m2", .bind = nemc::elf::kStbWeak, .type = 2, .shndx = 1, .value = 0x400, .size = 32},
+    }));
+    EXPECT(m1.ok() && m2.ok());
+    EXPECT(linker.LinkHashMapEntryCount() > 0U);
+
+    // Trim link-only hash maps and verify global FindExportedSymbol, handle-scoped dlsym, and dladdr!
+    linker.TrimPostLinkTables();
+    EXPECT(linker.LinkHashMapEntryCount() == 0U);
+
+    const nemc::GuestAddr exp_shared = m2.value().load_bias + 0x300ULL; // global beats weak
+    const nemc::GuestAddr exp_m1_shared = m1.value().load_bias + 0x100ULL;
+    const nemc::GuestAddr exp_only_m1 = m1.value().load_bias + 0x200ULL;
+    const nemc::GuestAddr exp_only_m2 = m2.value().load_bias + 0x400ULL;
+    EXPECT(linker.FindExportedSymbol("shared_sym") == exp_shared);
+    EXPECT(linker.FindExportedSymbol("only_m1") == exp_only_m1);
+    EXPECT(linker.FindExportedSymbol("only_m2") == exp_only_m2);
+    EXPECT(linker.FindExportedSymbol("missing_sym") == 0ULL);
+
+    // Verify dlopen + handle-scoped dlsym via Bionic thunks!
+    auto scratch = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    EXPECT(scratch.ok());
+    auto call_dl = [&](const char* fn, std::uint64_t a0, std::uint64_t a1 = 0) -> std::uint64_t {
+        nemc::thunk::GuestCpuState st{};
+        st.x[0] = a0; st.x[1] = a1;
+        EXPECT(thunks.Dispatch(thunks.FindThunkId(fn), st));
+        return st.x[0];
+    };
+    EXPECT(arena.WriteBytes(scratch.value(), "libmod1.so", 11));
+    EXPECT(arena.WriteBytes(scratch.value() + 64, "shared_sym", 11));
+    const nemc::GuestAddr h1 = call_dl("dlopen", scratch.value(), 0);
+    EXPECT(h1 != 0ULL);
+    EXPECT(call_dl("dlsym", h1, scratch.value() + 64) == exp_m1_shared);
+
+    // Verify dladdr / ResolveAddressSymbol!
+    const auto sym = linker.ResolveAddressSymbol(exp_only_m1 + 8ULL);
+    EXPECT(sym.found && sym.module_name == "libmod1.so" && sym.symbol_name == "only_m1" && sym.symbol_offset == 8ULL);
+}
+
 } // namespace
 
 void RunM3LiveTests() {
@@ -899,6 +1309,9 @@ void RunM3LiveTests() {
     TestPthreadMutexLseTypesContentionAndCondHandoff();
     TestMadviseDontneedAndFreeSemanticsAndWsRelease();
     TestBionicHeapSlabDecommitReuseAndPostHudTrim();
+    TestFastmemVaReuseDiscardColdPagesAndFileBackedView();
+    TestSubSlabDecommitLobbyTrimEpochAndLazyMutex();
+    TestElfPostLinkExportTrimPreservesDlsymAndDladdr();
 #ifdef NEMC_HAS_DYNARMIC
     TestDynarmicEightArgAbi();
     TestDynarmicRealMultiThreadPthreadJoinAndAtomics();

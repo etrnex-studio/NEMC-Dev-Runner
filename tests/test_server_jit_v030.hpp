@@ -8,16 +8,20 @@
 #include "nemc/byob/apk_asset_store.hpp"
 #include "nemc/common/atomic_file.hpp"
 #include "nemc/jit/cpu_backend.hpp"
+#include "nemc/jit/dynarmic_backend.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
 #include "nemc/thunk/bionic_shim.hpp"
 #include "nemc/thunk/thunk_table.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace nemc::jit {
@@ -38,6 +42,9 @@ namespace nemc::jit {
                                                 std::uint32_t current_adaptive_count,
                                                 bool cache_stats_available,
                                                 std::uint64_t baseline_reclaimed_segments) noexcept;
+[[nodiscard]] std::vector<DirectHotPcEntry> MergeHarvestedDirectHotEntriesForTest(
+    std::span<const CodeImageDescriptor> images,
+    std::span<const std::vector<std::pair<std::uint64_t, std::uint32_t>>> batches);
 } // namespace nemc::jit
 
 namespace nemc::test_jit_v030 {
@@ -819,6 +826,223 @@ inline void TestJoinThreadShutdownRaceAndInlineSemWaitWaiters() {
 #endif
 }
 
+inline void TestDirectHotPrewarmHarvestDedupAndCap() {
+    const std::vector<nemc::jit::CodeImageDescriptor> images = {
+        {"libminecraftpe.so", 0x10000000ULL, 0x01000000U},
+    };
+    std::vector<std::vector<std::pair<std::uint64_t, std::uint32_t>>> batches;
+    // Batch 1: 3000 distinct entries with hit_counts 1..3000.
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> b1;
+    b1.reserve(3000U);
+    for (std::uint32_t i = 0; i < 3000U; ++i) {
+        b1.emplace_back(0x10000000ULL + static_cast<std::uint64_t>(i) * 4ULL, i + 1U);
+    }
+    batches.push_back(std::move(b1));
+    // Batch 2: duplicate entry #10 with higher score (99999), duplicate entry #20 with lower score (5),
+    // plus 3000 more entries (3000..5999) pushing total past kMaxDirectHotPcEntries (4096).
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> b2;
+    b2.reserve(3002U);
+    b2.emplace_back(0x10000000ULL + 10ULL * 4ULL, 99999U);
+    b2.emplace_back(0x10000000ULL + 20ULL * 4ULL, 5U);
+    for (std::uint32_t i = 3000U; i < 6000U; ++i) {
+        b2.emplace_back(0x10000000ULL + static_cast<std::uint64_t>(i) * 4ULL, i + 1U);
+    }
+    batches.push_back(std::move(b2));
+    // Batch 3: repeat batch 2 across simulated multi-world exits (must never grow past cap).
+    batches.push_back(batches.back());
+
+    const auto merged = nemc::jit::MergeHarvestedDirectHotEntriesForTest(images, batches);
+    EXPECT(merged.size() == nemc::jit::kMaxDirectHotPcEntries);
+
+    bool found_upgraded = false;
+    std::uint32_t upgraded_count = 0U;
+    std::uint32_t min_hits = UINT32_MAX;
+    for (const auto& e : merged) {
+        if (e.rva_offset == 10ULL * 4ULL) {
+            found_upgraded = true;
+            ++upgraded_count;
+            EXPECT(e.hit_count == 99999U);
+        }
+        if (e.hit_count < min_hits) min_hits = e.hit_count;
+    }
+    EXPECT(found_upgraded && upgraded_count == 1U);
+    // Top 4096 entries out of {1..6000 with #10 boosted to 99999} must all have hits >= 1906.
+    EXPECT(min_hits >= 1906U);
+}
+
+inline void TestLobbyExitDemotesAdaptiveWorkersAndKeepsRenderWarm() {
+#if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
+    nemc::mem::FastmemArena arena; EXPECT(arena.Initialize(128ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena); EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks); EXPECT(thunks.Seal().ok());
+
+    auto code_reg = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    auto data_reg = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    auto shadow_reg = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    EXPECT(code_reg.ok() && data_reg.ok() && shadow_reg.ok());
+
+    // Tight busy loop checking gate_va == 2 to exit; returns 77.
+    const std::uint32_t spin_code[] = {0xB9400009U, 0x7100093FU, 0x54FFFFC1U, 0xD28009A0U, 0xD65F03C0U};
+    const nemc::GuestAddr spin_va = code_reg.value();
+    const nemc::GuestAddr gate_va = data_reg.value();
+    const std::uint32_t z = 0U, stop_val = 2U;
+    EXPECT(arena.WriteBytes(spin_va, spin_code, sizeof(spin_code)) &&
+           arena.Protect(spin_va, nemc::kPageSize16K, nemc::mem::Prot::RX).ok() &&
+           arena.WriteBytes(gate_va, &z, sizeof(z)));
+
+    auto cfg = MakeV030Cfg(true);
+    cfg.gl_shadow_guest_va = shadow_reg.value();
+    auto cpu_base = nemc::jit::CreateCpuBackend(cfg);
+    auto* dyn = dynamic_cast<nemc::jit::DynarmicBackend*>(cpu_base.get());
+    EXPECT(dyn != nullptr && cpu_base->Initialize(arena, thunks, cfg).ok());
+    dyn->SetLobbyAdaptiveDemoteDelayMsForTest(25ULL);
+
+    std::atomic<std::uint32_t> exit_hook_calls{0U};
+    cpu_base->SetThreadExitHook([&](nemc::GuestAddr) { exit_hook_calls.fetch_add(1U, std::memory_order_relaxed); });
+
+    thunks.SetThreadSpawner(cpu_base.get());
+    cpu_base->SetLoadingPhase(true);
+
+    // First spawned thread is RenderThread (guest_tid == kVirtualGuestTid + 1); second is adaptive compute worker.
+    auto render_t = cpu_base->SpawnThread({.start_routine = spin_va, .arg = gate_va, .stack_size = 256ULL * 1024});
+    auto worker_t = cpu_base->SpawnThread({.start_routine = spin_va, .arg = gate_va, .stack_size = 256ULL * 1024});
+    EXPECT(render_t.ok() && worker_t.ok());
+    EXPECT(nemc::jit::DeferredPrimaryDirectIrCount(*cpu_base) == 1U);
+
+    // Reach HUD #1: RenderThread promotes to Direct-IR (128 MiB); worker adaptively promotes after cooldown.
+    cpu_base->NotifyHudScreenReached();
+    EXPECT(PollUntilMs(3000ULL, 10ULL, [&]() {
+        return nemc::jit::IsThreadUsingDirectIr(*cpu_base, render_t.value().thread_handle);
+    }));
+    EXPECT(PollUntilMs(4500ULL, 50ULL, [&]() {
+        cpu_base->TickIdlePrewarm(500ULL);
+        return nemc::jit::AdaptiveDirectIrActiveCount(*cpu_base) >= 1U &&
+               nemc::jit::IsThreadUsingDirectIr(*cpu_base, worker_t.value().thread_handle);
+    }));
+
+    // Save & Quit window suppression: busy worker MUST NOT promote while suppressed,
+    // and cancelling back to hud_screen re-enables promotion cleanly!
+    cpu_base->SetAdaptivePromotionSuppressed(true);
+    EXPECT(dyn->IsAdaptivePromotionSuppressed());
+    auto saving_w = cpu_base->SpawnThread({.start_routine = spin_va, .arg = gate_va, .stack_size = 256ULL * 1024});
+    EXPECT(saving_w.ok());
+    for (int i = 0; i < 14; ++i) {
+        cpu_base->TickIdlePrewarm(500ULL);
+        std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    }
+    EXPECT(nemc::jit::AdaptiveDirectIrActiveCount(*cpu_base) == 1U &&
+           !nemc::jit::IsThreadUsingDirectIr(*cpu_base, saving_w.value().thread_handle));
+
+    cpu_base->SetAdaptivePromotionSuppressed(false);
+    EXPECT(!dyn->IsAdaptivePromotionSuppressed());
+    EXPECT(PollUntilMs(4500ULL, 50ULL, [&]() {
+        cpu_base->TickIdlePrewarm(500ULL);
+        return nemc::jit::AdaptiveDirectIrActiveCount(*cpu_base) >= 2U &&
+               nemc::jit::IsThreadUsingDirectIr(*cpu_base, saving_w.value().thread_handle);
+    }));
+
+    // Exit World #1 -> Lobby: TickIdlePrewarm runs ONLY Lobby demotion when !in_world_active
+    // (demotes all adaptive workers back to SharedCodeCache, never promotes lobby_w, keeps RenderThread warm)!
+    cpu_base->SetAdaptivePromotionSuppressed(true);
+    cpu_base->NotifyWorldExitedToLobby();
+    EXPECT(!dyn->IsInWorldActive() && !dyn->IsAdaptivePromotionSuppressed());
+    auto lobby_w = cpu_base->SpawnThread({.start_routine = spin_va, .arg = gate_va, .stack_size = 256ULL * 1024});
+    EXPECT(lobby_w.ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    EXPECT(PollUntilMs(3000ULL, 20ULL, [&]() {
+        cpu_base->TickIdlePrewarm(500ULL);
+        return nemc::jit::AdaptiveDirectIrActiveCount(*cpu_base) == 0U &&
+               !nemc::jit::IsThreadUsingDirectIr(*cpu_base, worker_t.value().thread_handle) &&
+               !nemc::jit::IsThreadUsingDirectIr(*cpu_base, saving_w.value().thread_handle);
+    }));
+    // RenderThread MUST stay Direct-IR warm; lobby_w MUST NOT promote in Lobby!
+    EXPECT(nemc::jit::IsThreadUsingDirectIr(*cpu_base, render_t.value().thread_handle));
+    EXPECT(!nemc::jit::IsThreadUsingDirectIr(*cpu_base, lobby_w.value().thread_handle));
+
+    // Re-enter World #2 loading: loading phase re-armed; World #2 HUD must NOT ClearCache RenderThread!
+    cpu_base->NotifyWorldLoadingStarted();
+    EXPECT(dyn->IsInWorldActive() && nemc::jit::IsAdaptiveDirectIrSuppressedByLoadingPhase(*cpu_base));
+    const auto clears_before = cpu_base->GetDirectIrTierStats().full_clears;
+    cpu_base->NotifyHudScreenReached();
+    EXPECT(!nemc::jit::IsAdaptiveDirectIrSuppressedByLoadingPhase(*cpu_base));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT(nemc::jit::IsThreadUsingDirectIr(*cpu_base, render_t.value().thread_handle));
+    EXPECT(cpu_base->GetDirectIrTierStats().full_clears == clears_before);
+
+    EXPECT(arena.WriteBytes(gate_va, &stop_val, sizeof(stop_val)));
+    auto rr = cpu_base->JoinThread(render_t.value().thread_handle);
+    auto wr = cpu_base->JoinThread(worker_t.value().thread_handle);
+    auto sr = cpu_base->JoinThread(saving_w.value().thread_handle);
+    auto lr = cpu_base->JoinThread(lobby_w.value().thread_handle);
+    EXPECT(rr.ok() && rr.value() == 77ULL && wr.ok() && wr.value() == 77ULL &&
+           sr.ok() && sr.value() == 77ULL && lr.ok() && lr.value() == 77ULL);
+    EXPECT(exit_hook_calls.load(std::memory_order_acquire) == 4U);
+    cpu_base->SetThreadExitHook({});
+    thunks.SetThreadSpawner(nullptr);
+#endif
+}
+
+inline void TestCompactPatchTableLinkingUnpatchAndClearCacheDecommit() {
+#if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
+    nemc::mem::FastmemArena arena; EXPECT(arena.Initialize(128ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena); EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks); EXPECT(thunks.Seal().ok());
+
+    constexpr std::uint32_t kChainBlocks = 2048U;
+    constexpr std::size_t kCodeBytes = nemc::AlignUp(static_cast<std::size_t>(kChainBlocks) * 16U + 64U, nemc::kPageSize16K);
+    auto code_reg = arena.AllocateRegion(kCodeBytes, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    auto stack_reg = arena.AllocateRegion(nemc::kPageSize64K, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    auto tls = nemc::thunk::AllocateBionicTls(arena);
+    EXPECT(code_reg.ok() && stack_reg.ok() && tls.ok());
+
+    // Emit a 2048-block linked chain (each block: add x0, x0, #1; cbz x1, +8 -> forces real LinkBlock/LinkBlockFast patch sites).
+    const nemc::GuestAddr base_va = code_reg.value();
+    for (std::uint32_t i = 0; i < kChainBlocks; ++i) {
+        const nemc::GuestAddr b_va = base_va + static_cast<std::uint64_t>(i) * 16ULL;
+        const std::uint32_t insns[4] = {
+            0x91000400U, // add x0, x0, #1
+            (i + 1U < kChainBlocks) ? 0xB4000041U : 0xD503201FU, // cbz x1, +8 (runtime x1==0 -> next block) or nop
+            0xD65F03C0U, // ret
+            0x14000001U, // b +4 (next block)
+        };
+        EXPECT(arena.WriteBytes(b_va, insns, sizeof(insns)));
+    }
+    EXPECT(arena.Protect(base_va, kCodeBytes, nemc::mem::Prot::RX).ok());
+
+    auto cfg = MakeV030Cfg(false); // Direct-IR main slot exercises EmitX64 compact patch_head_slots & block_descriptors.
+    auto cpu = nemc::jit::CreateCpuBackend(cfg);
+    auto* dyn = dynamic_cast<nemc::jit::DynarmicBackend*>(cpu.get());
+    EXPECT(dyn != nullptr && cpu->Initialize(arena, thunks, cfg).ok());
+    const nemc::GuestAddr sp = nemc::AlignDown(stack_reg.value() + nemc::kPageSize64K - 64ULL, 16ULL);
+    const nemc::GuestAddr tpidr = tls.value().tpidr_el0;
+
+    auto r0 = cpu->CallGuestFunction(base_va, sp, tpidr, 0ULL, 0ULL);
+    EXPECT(r0.ok() && r0.value() == static_cast<std::uint64_t>(kChainBlocks));
+    const std::size_t used_before_clear = dyn->MainSlotCacheUsedBytes();
+    EXPECT(used_before_clear > 0U);
+
+    // Patch middle block #1024 to add #10 instead of #1, invalidate its range -> tests compact Unpatch() + re-Patch().
+    const nemc::GuestAddr mid_va = base_va + 1024ULL * 16ULL;
+    EXPECT(arena.Protect(base_va, kCodeBytes, nemc::mem::Prot::RW).ok());
+    const std::uint32_t add10 = 0x91002800U; // add x0, x0, #10
+    EXPECT(arena.WriteBytes(mid_va, &add10, sizeof(add10)));
+    EXPECT(arena.Protect(base_va, kCodeBytes, nemc::mem::Prot::RX).ok());
+    cpu->InvalidateGuestCodeRange(mid_va, 16U);
+    auto r1 = cpu->CallGuestFunction(base_va, sp, tpidr, 0ULL, 0ULL);
+    EXPECT(r1.ok() && r1.value() == static_cast<std::uint64_t>(kChainBlocks + 9U));
+
+    // Trigger full ClearCache() via post-HUD reopt (decommits unused RWX tail + releases compact patch/descriptor tables), then re-run single tail block + full chain!
+    cpu->NotifyHudScreenReached();
+    const nemc::GuestAddr tail_va = base_va + static_cast<std::uint64_t>(kChainBlocks - 1U) * 16ULL;
+    auto r_tail = cpu->CallGuestFunction(tail_va, sp, tpidr, 41ULL, 0ULL);
+    EXPECT(r_tail.ok() && r_tail.value() == 42ULL);
+    const std::size_t used_after_clear = dyn->MainSlotCacheUsedBytes();
+    EXPECT(cpu->GetDirectIrTierStats().full_clears >= 1U && used_after_clear < used_before_clear);
+    auto r2 = cpu->CallGuestFunction(base_va, sp, tpidr, 5ULL, 0ULL);
+    EXPECT(r2.ok() && r2.value() == static_cast<std::uint64_t>(5U + kChainBlocks + 9U));
+#endif
+}
+
 inline void RunServerJitV030Tests() {
     TestBackgroundWorkerStarvationBudgets(); TestAdaptivePromotionLoadingGateAndHwcapCrc32();
     TestLoadingPhaseDeferredPrimaryPromotionAndNoSharedFallback();
@@ -827,6 +1051,9 @@ inline void RunServerJitV030Tests() {
     TestWorkerPoolDirectIrPostHudBurstPromotionAndShutdown(); TestCrashReportPathResolution();
     TestInlineRdtscCntpctMonotonicParity(); TestAdaptiveBurstGuardPromotionPicAndHeatRanking();
     TestDisableShutdownPersistenceAndCrashReport(); TestSelfModifyingCodeIcIvauAndIsb();
+    TestDirectHotPrewarmHarvestDedupAndCap();
+    TestLobbyExitDemotesAdaptiveWorkersAndKeepsRenderWarm();
+    TestCompactPatchTableLinkingUnpatchAndClearCacheDecommit();
 }
 
 } // namespace nemc::test_jit_v030

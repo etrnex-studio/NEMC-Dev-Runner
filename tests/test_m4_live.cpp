@@ -610,9 +610,9 @@ void TestMediumBlockHeap4To32KiBStress() {
     };
 
     constexpr std::array<std::pair<std::size_t, std::size_t>, 3> kMedCases = {{
-        {5000U, 8192U},
-        {12000U, 16384U},
-        {24000U, 32768U},
+        {7000U, 8192U},
+        {14000U, 16384U},
+        {28000U, 32768U},
     }};
     for (std::size_t idx = 0; idx < kMedCases.size(); ++idx) {
         const auto [req, rounded] = kMedCases[idx];
