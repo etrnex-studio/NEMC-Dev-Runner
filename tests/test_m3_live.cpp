@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Milestone-3 tests for thread-safe Fastmem/FakeJvm, 8-arg ABI, and multi-threaded Dynarmic JIT.
-// Exercises real pthread_create/pthread_join, shared ExclusiveMonitor LL/SC, and per-thread TLS.
+// Exercises real pthread_create/pthread_join, shared ExclusiveMonitor LL/SC, LSE mutexes, and TLS.
+// nemc-size-exempt: Cohesive M3 multi-threaded JIT, Fastmem W^X, and LSE pthread_mutex live test suite
 #include "test_harness.hpp"
 #include "nemc/byob/apk_asset_store.hpp"
+#include "nemc/common/process_memory.hpp"
 #include "nemc/jit/cpu_backend.hpp"
 #include "nemc/jni/fake_jvm.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
@@ -399,11 +401,504 @@ void TestFastmemEverExecAndMunmapGating() {
     EXPECT(call("munmap", p_rwx2, 0x4000) == 0ULL && spawner.invalidations.load() == 6U);
 }
 
+void TestPthreadMutexLseTypesContentionAndCondHandoff() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(256ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    auto reg = arena.AllocateRegion(nemc::kPageSize64K, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    auto tls_main = nemc::thunk::AllocateBionicTls(arena, 2001ULL);
+    auto tls_other = nemc::thunk::AllocateBionicTls(arena, 2002ULL);
+    EXPECT(reg.ok() && tls_main.ok() && tls_other.ok());
+    const nemc::GuestAddr base = reg.value();
+    std::memset(arena.HostPtr(base), 0, 0x2000);
+
+    auto dispatch = [&](const char* sym, nemc::GuestAddr tp, std::uint64_t a0 = 0,
+                        std::uint64_t a1 = 0, std::uint64_t a2 = 0) {
+        nemc::thunk::GuestCpuState st{};
+        st.tpidr_el0 = tp;
+        st.x[0] = a0; st.x[1] = a1; st.x[2] = a2;
+        EXPECT(thunks.Dispatch(thunks.FindThunkId(sym), st));
+        return st.x[0];
+    };
+    const nemc::GuestAddr tp1 = tls_main.value().tpidr_el0;
+    const nemc::GuestAddr tp2 = tls_other.value().tpidr_el0;
+
+    // 1. Host-dispatched checks (covers non-Dynarmic & ASan builds):
+    //    PTHREAD_MUTEX_INITIALIZER (zero-init), RECURSIVE, ERRORCHECK, and static 0x4000/0x8000.
+    const nemc::GuestAddr mu_init_zero = base + 0x000;
+    const nemc::GuestAddr mu_rec       = base + 0x040;
+    const nemc::GuestAddr mu_err       = base + 0x080;
+    const nemc::GuestAddr mu_stat_rec  = base + 0x0C0;
+    const nemc::GuestAddr mu_stat_err  = base + 0x100;
+    const nemc::GuestAddr attr_va      = base + 0x140;
+
+    EXPECT(dispatch("pthread_mutex_lock", tp1, mu_init_zero) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_trylock", tp1, mu_init_zero) == 16ULL); // EBUSY
+    EXPECT(dispatch("pthread_mutex_trylock", tp2, mu_init_zero) == 16ULL); // EBUSY
+    EXPECT(dispatch("pthread_mutex_unlock", tp1, mu_init_zero) == 0ULL);
+
+    // PTHREAD_MUTEX_RECURSIVE (type == 1)
+    EXPECT(dispatch("pthread_mutexattr_init", tp1, attr_va) == 0ULL);
+    EXPECT(dispatch("pthread_mutexattr_settype", tp1, attr_va, 1ULL) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_init", tp1, mu_rec, attr_va) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_lock", tp1, mu_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_lock", tp1, mu_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_trylock", tp1, mu_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_trylock", tp2, mu_rec) == 16ULL);
+    EXPECT(dispatch("pthread_mutex_unlock", tp1, mu_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_unlock", tp1, mu_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_trylock", tp2, mu_rec) == 16ULL); // still depth 1
+    EXPECT(dispatch("pthread_mutex_unlock", tp1, mu_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_trylock", tp2, mu_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_unlock", tp2, mu_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_destroy", tp1, mu_rec) == 0ULL);
+
+    // PTHREAD_MUTEX_ERRORCHECK (type == 2)
+    EXPECT(dispatch("pthread_mutexattr_settype", tp1, attr_va, 2ULL) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_init", tp1, mu_err, attr_va) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_unlock", tp1, mu_err) == 1ULL);  // EPERM on unlocked
+    EXPECT(dispatch("pthread_mutex_lock", tp1, mu_err) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_lock", tp1, mu_err) == 35ULL);   // EDEADLK
+    EXPECT(dispatch("pthread_mutex_trylock", tp1, mu_err) == 16ULL);// EBUSY
+    EXPECT(dispatch("pthread_mutex_unlock", tp2, mu_err) == 1ULL);  // EPERM on non-owner
+    EXPECT(dispatch("pthread_mutex_unlock", tp1, mu_err) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_unlock", tp1, mu_err) == 1ULL);  // EPERM on double-unlock
+    EXPECT(dispatch("pthread_mutex_destroy", tp1, mu_err) == 0ULL);
+    EXPECT(dispatch("pthread_mutexattr_destroy", tp1, attr_va) == 0ULL);
+
+    // Static Bionic RECURSIVE (0x4000) & ERRORCHECK (0x8000) initializers.
+    const std::uint32_t kStaticRec = 0x4000U, kStaticErr = 0x8000U;
+    EXPECT(arena.WriteBytes(mu_stat_rec, &kStaticRec, 4));
+    EXPECT(arena.WriteBytes(mu_stat_err, &kStaticErr, 4));
+    EXPECT(dispatch("pthread_mutex_lock", tp1, mu_stat_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_lock", tp1, mu_stat_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_unlock", tp1, mu_stat_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_unlock", tp1, mu_stat_rec) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_unlock", tp1, mu_stat_err) == 1ULL);  // EPERM before first lock
+    EXPECT(dispatch("pthread_mutex_lock", tp1, mu_stat_err) == 0ULL);
+    EXPECT(dispatch("pthread_mutex_lock", tp1, mu_stat_err) == 35ULL);   // EDEADLK
+    EXPECT(dispatch("pthread_mutex_unlock", tp2, mu_stat_err) == 1ULL);  // EPERM
+    EXPECT(dispatch("pthread_mutex_unlock", tp1, mu_stat_err) == 0ULL);
+
+#ifdef NEMC_HAS_DYNARMIC
+    nemc::jit::CpuBackendConfig cfg{};
+    cfg.code_cache_bytes = 16ULL * 1024 * 1024;
+    cfg.enable_fastmem = true;
+    cfg.enable_fastmem_exclusive_access = true;
+    cfg.enable_cycle_counting = false;
+    cfg.call_timeout_ms = 5000;
+    cfg.worker_timeout_ms = 10000;
+    auto cpu = nemc::jit::CreateCpuBackend(cfg);
+    EXPECT(cpu->Initialize(arena, thunks, cfg).ok());
+    thunks.SetCallbackInvoker(cpu.get());
+    thunks.SetThreadSpawner(cpu.get());
+
+    auto stack = arena.AllocateRegion(0x20000, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    EXPECT(stack.ok());
+    const nemc::GuestAddr sp = nemc::AlignDown(stack.value() + 0x1F000ULL, 16ULL);
+    auto call_arm64 = [&](const char* sym, nemc::GuestAddr tp, std::uint64_t a0 = 0,
+                          std::uint64_t a1 = 0, std::uint64_t a2 = 0) {
+        const nemc::GuestAddr fn = thunks.FindStubAddr(sym);
+        EXPECT(fn != 0);
+        auto r = cpu->CallGuestFunction(fn, sp, tp, a0, a1, a2);
+        EXPECT(r.ok());
+        return r.value();
+    };
+
+    // 2. Live ARM64 LSE fast-path checks: zero SVC traps on uncontended lock/trylock(EBUSY)/unlock.
+    const nemc::GuestAddr live_norm = base + 0x200;
+    const nemc::GuestAddr live_rec  = base + 0x240;
+    const nemc::GuestAddr live_err  = base + 0x280;
+    const nemc::GuestAddr live_attr = base + 0x2C0;
+
+    // PTHREAD_MUTEX_INITIALIZER (zero-init): 0 traps!
+    EXPECT(call_arm64("pthread_mutex_lock", tp1, live_norm) == 0ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_trylock", tp1, live_norm) == 16ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_trylock", tp2, live_norm) == 16ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_unlock", tp1, live_norm) == 0ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_trylock", tp2, live_norm) == 0ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_unlock", tp2, live_norm) == 0ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+
+    // Live RECURSIVE: depth 0->1 is 0-trap LSE, depth 1->2 traps & succeeds, final 1->0 is 0-trap LSE!
+    EXPECT(call_arm64("pthread_mutexattr_init", tp1, live_attr) == 0ULL);
+    EXPECT(call_arm64("pthread_mutexattr_settype", tp1, live_attr, 1ULL) == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_init", tp1, live_rec, live_attr) == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_lock", tp1, live_rec) == 0ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_lock", tp1, live_rec) == 0ULL && cpu->LastExecutionStats().thunk_calls >= 1ULL);
+    EXPECT(call_arm64("pthread_mutex_trylock", tp1, live_rec) == 0ULL && cpu->LastExecutionStats().thunk_calls >= 1ULL);
+    EXPECT(call_arm64("pthread_mutex_trylock", tp2, live_rec) == 16ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_unlock", tp1, live_rec) == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_unlock", tp1, live_rec) == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_unlock", tp1, live_rec) == 0ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+
+    // Live ERRORCHECK: uncontended lock/unlock is 0-trap LSE; self-relock -> EDEADLK; non-owner unlock -> EPERM!
+    EXPECT(call_arm64("pthread_mutexattr_settype", tp1, live_attr, 2ULL) == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_init", tp1, live_err, live_attr) == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_lock", tp1, live_err) == 0ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_lock", tp1, live_err) == 35ULL && cpu->LastExecutionStats().thunk_calls >= 1ULL);
+    EXPECT(call_arm64("pthread_mutex_trylock", tp1, live_err) == 16ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_unlock", tp2, live_err) == 1ULL && cpu->LastExecutionStats().thunk_calls >= 1ULL);
+    EXPECT(call_arm64("pthread_mutex_unlock", tp1, live_err) == 0ULL && cpu->LastExecutionStats().thunk_calls == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_unlock", tp1, live_err) == 1ULL && cpu->LastExecutionStats().thunk_calls >= 1ULL);
+
+    // 3. 4-thread heavy contention stress on NORMAL mutex (4 * 2,000 = 8,000 exact increments).
+    // Worker(x0 = cfg_va): {mu_va, counter_va, lock_va, unlock_va, iters}
+    const std::array<std::uint32_t, 27> stress_worker = {
+        0xA9BC7BFDU, // stp x29, x30, [sp, #-64]!
+        0xA90153F3U, // stp x19, x20, [sp, #16]
+        0xA9025BF5U, // stp x21, x22, [sp, #32]
+        0xA90363F7U, // stp x23, x24, [sp, #48]
+        0xF9400013U, // ldr x19, [x0, #0]  (mu_va)
+        0xF9400414U, // ldr x20, [x0, #8]  (counter_va)
+        0xF9400815U, // ldr x21, [x0, #16] (lock_va)
+        0xF9400C16U, // ldr x22, [x0, #24] (unlock_va)
+        0xF9401017U, // ldr x23, [x0, #32] (iters)
+        // loop (idx 9):
+        0xAA1303E0U, // mov x0, x19
+        0xD63F02A0U, // blr x21 (lock)
+        0xB50001A0U, // cbnz x0, fail (+13 -> idx 24)
+        0xF9400281U, // ldr x1, [x20]
+        0x91000421U, // add x1, x1, #1
+        0xF9000281U, // str x1, [x20]
+        0xAA1303E0U, // mov x0, x19
+        0xD63F02C0U, // blr x22 (unlock)
+        0xF10006F7U, // subs x23, x23, #1
+        0x54FFFEE1U, // b.ne loop (-9 -> idx 9)
+        0xD2800000U, // mov x0, #0
+        0xA94363F7U, // epilog: ldp x23, x24, [sp, #48]
+        0xA9425BF5U, // ldp x21, x22, [sp, #32]
+        0xA94153F3U, // ldp x19, x20, [sp, #16]
+        0xA8C47BFDU, // ldp x29, x30, [sp], #64
+        0xD65F03C0U, // ret
+        0xD2800020U, // fail (idx 25): mov x0, #1
+        0x17FFFFFAU, // b epilog (-6 -> idx 20)
+    };
+    // Fix cbnz fail target: idx 11 -> idx 25 is +14 instructions (14 << 5 = 0x1C0 -> 0xB50001C0).
+    auto fixed_stress = stress_worker;
+    fixed_stress[11] = 0xB50001C0U;
+    const nemc::GuestAddr stress_va = EmitCodePageM3(arena, fixed_stress.data(), fixed_stress.size());
+
+    const nemc::GuestAddr c_mu = base + 0x400;
+    const nemc::GuestAddr c_cnt = base + 0x440;
+    const nemc::GuestAddr c_cfg = base + 0x480;
+    constexpr std::uint64_t kItersPerThread = 2000ULL;
+    const std::uint64_t cfg_words[5] = {
+        c_mu, c_cnt, thunks.FindStubAddr("pthread_mutex_lock"),
+        thunks.FindStubAddr("pthread_mutex_unlock"), kItersPerThread,
+    };
+    EXPECT(arena.WriteBytes(c_cfg, cfg_words, sizeof(cfg_words)));
+    std::vector<std::uint64_t> handles;
+    for (int i = 0; i < 4; ++i) {
+        auto h = cpu->SpawnThread(nemc::GuestThreadSpawnRequest{
+            .start_routine = stress_va, .arg = c_cfg, .stack_size = 512ULL * 1024,
+        });
+        EXPECT(h.ok());
+        handles.push_back(h.value().thread_handle);
+    }
+    for (const auto h : handles) {
+        auto jr = cpu->JoinThread(h);
+        EXPECT(jr.ok() && jr.value() == 0ULL);
+    }
+    std::uint64_t final_cnt = 0;
+    std::uint32_t final_mu_word = 99U;
+    EXPECT(arena.ReadBytes(c_cnt, &final_cnt, 8) && final_cnt == 4ULL * kItersPerThread);
+    EXPECT(arena.ReadBytes(c_mu, &final_mu_word, 4) && final_mu_word == 0U);
+
+    // 4. Live ARM64 LSE mutex + pthread_cond_wait handoff across Guest worker & main thread.
+    // Worker(x0 = h_cfg): {mu_va, cond_va, state_va, lock_va, unlock_va, wait_va}
+    //   lock(mu); while (*state == 0) cond_wait(cond, mu); *state = 2; unlock(mu); return 0;
+    const std::array<std::uint32_t, 28> cond_worker = {
+        0xA9BB7BFDU, // stp x29, x30, [sp, #-80]!
+        0xA90153F3U, // stp x19, x20, [sp, #16]
+        0xA9025BF5U, // stp x21, x22, [sp, #32]
+        0xA90363F7U, // stp x23, x24, [sp, #48]
+        0xF9400013U, // ldr x19, [x0, #0]  (mu_va)
+        0xF9400414U, // ldr x20, [x0, #8]  (cond_va)
+        0xF9400815U, // ldr x21, [x0, #16] (state_va)
+        0xF9400C16U, // ldr x22, [x0, #24] (lock_va)
+        0xF9401017U, // ldr x23, [x0, #32] (unlock_va)
+        0xF9401418U, // ldr x24, [x0, #40] (wait_va)
+        0xAA1303E0U, // mov x0, x19
+        0xD63F02C0U, // blr x22 (lock)
+        // check_pred (idx 12):
+        0xB94002A1U, // ldr w1, [x21]
+        0x350000C1U, // cbnz w1, got_signal (+6 -> idx 19)
+        0xAA1403E0U, // mov x0, x20 (cond_va)
+        0xAA1303E1U, // mov x1, x19 (mu_va)
+        0xD63F0300U, // blr x24 (pthread_cond_wait)
+        0x17FFFFFBU, // b check_pred (-5 -> idx 12)
+        0xD503201FU, // nop (idx 18)
+        // got_signal (idx 19):
+        0x52800041U, // movz w1, #2
+        0xB90002A1U, // str w1, [x21]
+        0xAA1303E0U, // mov x0, x19
+        0xD63F02E0U, // blr x23 (unlock)
+        0xD2800000U, // mov x0, #0
+        0xA94363F7U, // ldp x23, x24, [sp, #48]
+        0xA9425BF5U, // ldp x21, x22, [sp, #32]
+        0xA94153F3U, // ldp x19, x20, [sp, #16]
+        0xA8C57BFDU, // ldp x29, x30, [sp], #80
+    };
+    std::array<std::uint32_t, 29> cond_worker_ret{};
+    std::memcpy(cond_worker_ret.data(), cond_worker.data(), sizeof(cond_worker));
+    cond_worker_ret[28] = 0xD65F03C0U; // ret
+    // Fix cbnz w1, got_signal: idx 13 -> idx 19 is +6 insns (6 << 5 = 0xC0 -> 0x350000C1). Exact!
+    const nemc::GuestAddr cond_worker_va = EmitCodePageM3(arena, cond_worker_ret.data(), cond_worker_ret.size());
+
+    const nemc::GuestAddr h_mu = base + 0x500;
+    const nemc::GuestAddr h_cond = base + 0x540;
+    const nemc::GuestAddr h_state = base + 0x580;
+    const nemc::GuestAddr h_cfg = base + 0x5C0;
+    const std::uint64_t h_words[6] = {
+        h_mu, h_cond, h_state, thunks.FindStubAddr("pthread_mutex_lock"),
+        thunks.FindStubAddr("pthread_mutex_unlock"), thunks.FindStubAddr("pthread_cond_wait"),
+    };
+    EXPECT(arena.WriteBytes(h_cfg, h_words, sizeof(h_words)));
+    auto cw = cpu->SpawnThread(nemc::GuestThreadSpawnRequest{
+        .start_routine = cond_worker_va, .arg = h_cfg, .stack_size = 512ULL * 1024,
+    });
+    EXPECT(cw.ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    EXPECT(call_arm64("pthread_mutex_lock", tp1, h_mu) == 0ULL);
+    const std::uint32_t go_val = 1U;
+    EXPECT(arena.WriteBytes(h_state, &go_val, 4));
+    EXPECT(call_arm64("pthread_cond_signal", tp1, h_cond) == 0ULL);
+    EXPECT(call_arm64("pthread_mutex_unlock", tp1, h_mu) == 0ULL);
+    auto cjr = cpu->JoinThread(cw.value().thread_handle);
+    EXPECT(cjr.ok() && cjr.value() == 0ULL);
+    std::uint32_t final_state = 0U;
+    EXPECT(arena.ReadBytes(h_state, &final_state, 4) && final_state == 2U);
+#endif
+}
+
+void TestMadviseDontneedAndFreeSemanticsAndWsRelease() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(128ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    const auto madvise_id = thunks.FindThunkId("madvise");
+    EXPECT(madvise_id != 0);
+    auto call_madvise = [&](nemc::GuestAddr addr, std::uint64_t len, std::uint64_t advice) {
+        nemc::thunk::GuestCpuState st{};
+        st.x[0] = addr;
+        st.x[1] = len;
+        st.x[2] = advice;
+        EXPECT(thunks.Dispatch(madvise_id, st) && st.x[0] == 0ULL);
+    };
+
+    // 1. MADV_DONTNEED (4): zeroes unaligned head/tail edges + full interior pages without touching neighbors.
+    constexpr std::uint64_t kEdgeBytes = 32ULL * 1024;
+    auto edge_reg = arena.AllocateRegion(kEdgeBytes, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    EXPECT(edge_reg.ok());
+    const nemc::GuestAddr edge_va = edge_reg.value();
+    auto* edge_ptr = arena.HostPtr(edge_va);
+    EXPECT(edge_ptr != nullptr);
+    std::memset(edge_ptr, 0xCC, static_cast<std::size_t>(kEdgeBytes));
+
+    constexpr std::uint64_t kOff = 300ULL;
+    constexpr std::uint64_t kLen = 12000ULL; // spans head partial page, full interior pages, tail partial page
+    call_madvise(edge_va + kOff, kLen, 4ULL);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(kOff); ++i) EXPECT(edge_ptr[i] == 0xCCU);
+    for (std::size_t i = static_cast<std::size_t>(kOff); i < static_cast<std::size_t>(kOff + kLen); ++i) {
+        EXPECT(edge_ptr[i] == 0U);
+    }
+    for (std::size_t i = static_cast<std::size_t>(kOff + kLen); i < 16384U; ++i) EXPECT(edge_ptr[i] == 0xCCU);
+
+    // Sub-page (< 4096 B) MADV_DONTNEED zeroes exact byte subrange.
+    call_madvise(edge_va + 16384ULL + 128ULL, 512ULL, 4ULL);
+    for (std::size_t i = 16384U; i < 16384U + 128U; ++i) EXPECT(edge_ptr[i] == 0xCCU);
+    for (std::size_t i = 16384U + 128U; i < 16384U + 640U; ++i) EXPECT(edge_ptr[i] == 0U);
+    for (std::size_t i = 16384U + 640U; i < 20480U; ++i) EXPECT(edge_ptr[i] == 0xCCU);
+
+    // 2. MADV_FREE (8): does not corrupt unaligned head/tail edges and keeps mapping writable.
+    std::memset(edge_ptr, 0xDD, static_cast<std::size_t>(kEdgeBytes));
+    call_madvise(edge_va + 512ULL, 12288ULL, 8ULL);
+    EXPECT(arena.IsWritable(edge_va, kEdgeBytes));
+    for (std::size_t i = 0; i < 512U; ++i) EXPECT(edge_ptr[i] == 0xDDU);
+    for (std::size_t i = 512U + 12288U; i < 16384U; ++i) EXPECT(edge_ptr[i] == 0xDDU);
+
+    // 3. Large 24 MiB buffer Working Set drop verification for both MADV_DONTNEED and MADV_FREE.
+    constexpr std::uint64_t kWsBytes = 24ULL * 1024 * 1024;
+    auto ws_reg = arena.AllocateRegion(kWsBytes, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    EXPECT(ws_reg.ok());
+    const nemc::GuestAddr ws_va = ws_reg.value();
+    auto* ws_ptr = arena.HostPtr(ws_va);
+    EXPECT(ws_ptr != nullptr);
+
+    std::memset(ws_ptr, 0x5A, static_cast<std::size_t>(kWsBytes));
+    const auto ws_touched_dn = nemc::QueryProcessMemoryUsage();
+    call_madvise(ws_va, kWsBytes, 4ULL); // MADV_DONTNEED
+    const auto ws_after_dn = nemc::QueryProcessMemoryUsage();
+#ifdef _WIN32
+    EXPECT(ws_touched_dn.working_set_mib - ws_after_dn.working_set_mib >= 12.0);
+#else
+    (void)ws_touched_dn;
+    (void)ws_after_dn;
+#endif
+    EXPECT(ws_ptr[0] == 0U && ws_ptr[kWsBytes / 2] == 0U && ws_ptr[kWsBytes - 1] == 0U);
+
+    std::memset(ws_ptr, 0x7B, static_cast<std::size_t>(kWsBytes));
+    const auto ws_touched_free = nemc::QueryProcessMemoryUsage();
+    call_madvise(ws_va, kWsBytes, 8ULL); // MADV_FREE
+    const auto ws_after_free = nemc::QueryProcessMemoryUsage();
+#ifdef _WIN32
+    EXPECT(ws_touched_free.working_set_mib - ws_after_free.working_set_mib >= 12.0);
+#else
+    (void)ws_touched_free;
+    (void)ws_after_free;
+#endif
+    EXPECT(arena.IsWritable(ws_va, kWsBytes));
+}
+
+void TestBionicHeapSlabDecommitReuseAndPostHudTrim() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(256ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    const auto malloc_id = thunks.FindThunkId("malloc");
+    const auto free_id = thunks.FindThunkId("free");
+    const auto usable_id = thunks.FindThunkId("malloc_usable_size");
+    EXPECT(malloc_id != 0 && free_id != 0 && usable_id != 0);
+
+    auto g_malloc = [&](std::uint64_t sz) -> nemc::GuestAddr {
+        nemc::thunk::GuestCpuState st{};
+        st.x[0] = sz;
+        EXPECT(thunks.Dispatch(malloc_id, st));
+        return st.x[0];
+    };
+    auto g_free = [&](nemc::GuestAddr p) {
+        nemc::thunk::GuestCpuState st{};
+        st.x[0] = p;
+        EXPECT(thunks.Dispatch(free_id, st));
+    };
+    auto g_usable = [&](nemc::GuestAddr p) -> std::uint64_t {
+        nemc::thunk::GuestCpuState st{};
+        st.x[0] = p;
+        EXPECT(thunks.Dispatch(usable_id, st));
+        return st.x[0];
+    };
+
+    // 1. Sub-large (200 KiB < 256 KiB threshold) allocations force multiple shard slabs.
+    //    Concurrently probe malloc_usable_size while freeing to verify zero faults on real MEM_DECOMMIT.
+    std::vector<nemc::GuestAddr> slab_ptrs;
+    for (int i = 0; i < 16; ++i) {
+        const nemc::GuestAddr p = g_malloc(200ULL * 1024);
+        EXPECT(p != 0 && g_usable(p) >= 200ULL * 1024);
+        std::memset(arena.HostPtr(p), static_cast<int>(0x10 + i), 200ULL * 1024);
+        slab_ptrs.push_back(p);
+    }
+
+    std::atomic<bool> stop_probe{false};
+    std::thread prober([&]() {
+        while (!stop_probe.load(std::memory_order_acquire)) {
+            for (const nemc::GuestAddr p : slab_ptrs) {
+                (void)g_usable(p);
+            }
+        }
+    });
+    for (const nemc::GuestAddr p : slab_ptrs) g_free(p);
+    stop_probe.store(true, std::memory_order_release);
+    prober.join();
+
+    // At least one excess empty slab must be truly decommitted (not committed RW).
+    std::size_t decommitted_before_trim = 0;
+    for (const nemc::GuestAddr p : slab_ptrs) {
+        if (!arena.IsCommitted(p, nemc::kPageSize4K)) ++decommitted_before_trim;
+    }
+    EXPECT(decommitted_before_trim > 0U);
+
+    // 2. Reuse round-trip: re-allocating 200 KiB blocks re-commits decommitted slabs cleanly.
+    std::vector<nemc::GuestAddr> reused_ptrs;
+    for (int i = 0; i < 16; ++i) {
+        const nemc::GuestAddr p = g_malloc(200ULL * 1024);
+        EXPECT(p != 0 && arena.IsWritable(p, 200ULL * 1024));
+        std::memset(arena.HostPtr(p), static_cast<int>(0x40 + i), 200ULL * 1024);
+        reused_ptrs.push_back(p);
+    }
+    for (std::size_t i = 0; i < reused_ptrs.size(); ++i) {
+        const auto* ptr = arena.HostPtr(reused_ptrs[i]);
+        EXPECT(ptr != nullptr && ptr[0] == static_cast<std::uint8_t>(0x40 + i) &&
+               ptr[200ULL * 1024 - 1] == static_cast<std::uint8_t>(0x40 + i));
+    }
+    for (const nemc::GuestAddr p : reused_ptrs) g_free(p);
+
+    // 3. Large hot cache (36 x 2 MiB = 72 MiB fits within boot 128 MiB budget) + TrimBionicHeapAfterHud().
+    std::vector<nemc::GuestAddr> large_ptrs;
+    for (int i = 0; i < 36; ++i) {
+        const nemc::GuestAddr p = g_malloc(2ULL * 1024 * 1024 - 64ULL);
+        EXPECT(p != 0 && arena.IsWritable(p, 2ULL * 1024 * 1024 - 64ULL));
+        std::memset(arena.HostPtr(p), static_cast<int>(0x80 + i), 2ULL * 1024 * 1024 - 64ULL);
+        large_ptrs.push_back(p);
+    }
+    for (const nemc::GuestAddr p : large_ptrs) g_free(p);
+
+    // Before post-HUD trim, all 36 x 2 MiB = 72 MiB spans stay hot in the 128 MiB boot cache.
+    std::size_t hot_before = 0;
+    for (const nemc::GuestAddr p : large_ptrs) {
+        if (arena.IsCommitted(p, nemc::kPageSize4K)) ++hot_before;
+    }
+    EXPECT(hot_before == 36U);
+
+    const auto mem_before_trim = nemc::QueryProcessMemoryUsage();
+    nemc::thunk::TrimBionicHeapAfterHud(thunks);
+    const auto mem_after_trim = nemc::QueryProcessMemoryUsage();
+
+    // After post-HUD trim: hot_large_spans <= 64 MiB (at most 32 of 36 2 MiB spans stay committed),
+    // and all idle empty shard slabs are decommitted.
+    std::size_t hot_after = 0;
+    for (const nemc::GuestAddr p : large_ptrs) {
+        if (arena.IsCommitted(p, nemc::kPageSize4K)) ++hot_after;
+    }
+    EXPECT(hot_after <= 32U);
+    for (const nemc::GuestAddr p : reused_ptrs) {
+        EXPECT(!arena.IsCommitted(p, nemc::kPageSize4K));
+    }
+#ifdef _WIN32
+    EXPECT(mem_before_trim.private_bytes_mib - mem_after_trim.private_bytes_mib >= 6.0);
+#else
+    (void)mem_before_trim;
+    (void)mem_after_trim;
+#endif
+
+    // Post-HUD budget persists: freeing another 36 x 2 MiB keeps at most 32 spans (<= 64 MiB) hot.
+    std::vector<nemc::GuestAddr> post_hud_large;
+    for (int i = 0; i < 36; ++i) {
+        const nemc::GuestAddr p = g_malloc(2ULL * 1024 * 1024 - 64ULL);
+        EXPECT(p != 0 && arena.IsWritable(p, nemc::kPageSize4K));
+        post_hud_large.push_back(p);
+    }
+    for (const nemc::GuestAddr p : post_hud_large) g_free(p);
+    std::size_t post_hud_hot = 0;
+    for (const nemc::GuestAddr p : post_hud_large) {
+        if (arena.IsCommitted(p, nemc::kPageSize4K)) ++post_hud_hot;
+    }
+    EXPECT(post_hud_hot <= 32U);
+
+    // Post-HUD slab re-allocation after full slab trim still works cleanly.
+    const nemc::GuestAddr post_slab = g_malloc(200ULL * 1024);
+    EXPECT(post_slab != 0 && arena.IsWritable(post_slab, 200ULL * 1024));
+    std::memset(arena.HostPtr(post_slab), 0xEE, 200ULL * 1024);
+    g_free(post_slab);
+}
+
 } // namespace
 
 void RunM3LiveTests() {
     TestConcurrentFastmemAndFakeJvm();
     TestFastmemEverExecAndMunmapGating();
+    TestPthreadMutexLseTypesContentionAndCondHandoff();
+    TestMadviseDontneedAndFreeSemanticsAndWsRelease();
+    TestBionicHeapSlabDecommitReuseAndPostHudTrim();
 #ifdef NEMC_HAS_DYNARMIC
     TestDynarmicEightArgAbi();
     TestDynarmicRealMultiThreadPthreadJoinAndAtomics();

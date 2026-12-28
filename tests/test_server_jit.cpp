@@ -73,7 +73,7 @@ void TestPersistentCacheQuotaAndV3SubdirInvariants() {
 
     constexpr std::size_t kMiB = 1024U * 1024U;
     const nemc::jit::CpuBackendConfig default_cfg{};
-    EXPECT(default_cfg.shared_code_cache_bytes == 384ULL * kMiB);
+    EXPECT(default_cfg.shared_code_cache_bytes == 512ULL * kMiB);
     EXPECT(default_cfg.shared_region_bytes == 8ULL * kMiB);
     // Must exceed libminecraftpe.so's 4.5 GiB (0x1_2000_0000) mIsLowPhysicalMemoryDevice cutoff.
     EXPECT(nemc::DeviceProfile{}.total_memory_bytes == 8ULL * 1024 * 1024 * 1024);

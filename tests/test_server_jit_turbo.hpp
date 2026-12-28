@@ -2,11 +2,13 @@
 // Unit tests for post-HUD Direct-IR ClearCache + Superblocks, ResetCallRegisters & nested slots (J-A3),
 // PGO direct_hot_pcs.bin idle-drip (J-B1b), and RSB=64/FDT turbo.
 #pragma once
+// nemc-size-exempt: Consolidated post-HUD Direct-IR turbo, PGO idle-drip, and SharedCodeCache persistence test suite.
 
 #include "test_harness.hpp"
 #include "test_server_jit_v030.hpp"
 #include "nemc/common/device_profile.hpp"
 #include "nemc/jit/cpu_backend.hpp"
+#include "nemc/jit/dynarmic_backend.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
 #include "nemc/thunk/bionic_shim.hpp"
 #include "nemc/thunk/thunk_table.hpp"
@@ -178,8 +180,14 @@ inline void TestPostHudClearCacheOnRenderAndServer() {
     EXPECT(ready == 1U);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     EXPECT(cpu->DirectIrPostHudReoptCount() == 0U);
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+    EXPECT(!nemc::jit::IsThreadUsingDirectIr(*cpu, rt.value().thread_handle) &&
+           !nemc::jit::IsThreadUsingDirectIr(*cpu, sv.value().thread_handle) &&
+           nemc::jit::DeferredPrimaryDirectIrCount(*cpu) == 2U &&
+           nemc::jit::AdaptiveDirectIrActiveCount(*cpu) == 0U);
+#endif
 
-    // One-time post-HUD ClearCache triggers cooperatively on BOTH RenderThread and MC_SERVER.
+    // One-time post-HUD promotion/reopt triggers cooperatively on BOTH RenderThread and MC_SERVER.
     cpu->NotifyHudScreenReached();
     const auto reopt_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (std::chrono::steady_clock::now() < reopt_deadline && cpu->DirectIrPostHudReoptCount() < 2U) {
@@ -189,6 +197,12 @@ inline void TestPostHudClearCacheOnRenderAndServer() {
     cpu->NotifyHudScreenReached();
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     EXPECT(cpu->DirectIrPostHudReoptCount() == 2U);
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+    EXPECT(nemc::jit::IsThreadUsingDirectIr(*cpu, rt.value().thread_handle) &&
+           nemc::jit::IsThreadUsingDirectIr(*cpu, sv.value().thread_handle) &&
+           nemc::jit::DeferredPrimaryDirectIrCount(*cpu) == 0U &&
+           nemc::jit::AdaptiveDirectIrActiveCount(*cpu) == 0U);
+#endif
 
     const std::uint32_t go = 1;
     EXPECT(arena.WriteBytes(gate_va, &go, sizeof(go)));
@@ -197,7 +211,7 @@ inline void TestPostHudClearCacheOnRenderAndServer() {
     EXPECT(rt_res.ok() && rt_res.value() > 7ULL && sv_res.ok() && sv_res.value() > 11ULL && cpu->LastWorkerError().empty());
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
     const auto tier = cpu->GetDirectIrTierStats();
-    EXPECT(tier.full_clears == 2U && tier.post_hud_compiled_blocks >= 2U);
+    EXPECT(tier.full_clears == 0U && tier.post_hud_compiled_blocks >= 2U);
 #endif
     thunks.SetThreadSpawner(nullptr);
 #endif
@@ -392,6 +406,301 @@ inline void TestResetCallRegistersNestedSlotsAndIdleDripRoundtrip() {
 #endif
 }
 
+inline void TestSharedCachePartialRegionShutdownPersistAndWarmRestore() {
+#if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nemc_partial_region_persist_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    struct Cleanup {
+        std::filesystem::path d;
+        ~Cleanup() { std::error_code e; std::filesystem::remove_all(d, e); }
+    } cleanup{tmp_dir};
+
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(128ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    auto code_reg = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    auto table_reg = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    auto stack_reg = arena.AllocateRegion(nemc::kPageSize64K, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    auto tls = nemc::thunk::AllocateBionicTls(arena);
+    EXPECT(code_reg.ok() && table_reg.ok() && stack_reg.ok() && tls.ok());
+
+    const nemc::GuestAddr dispatch_va = code_reg.value();
+    const nemc::GuestAddr funcs_va = code_reg.value() + 0x100;
+    nemc::test_jit_v030::EmitPicBurstDriverAndTable(arena, dispatch_va, funcs_va, table_reg.value(), 256U);
+    EXPECT(arena.Protect(code_reg.value(), nemc::kPageSize16K, nemc::mem::Prot::RX).ok());
+
+    const nemc::GuestAddr sp = nemc::AlignDown(stack_reg.value() + nemc::kPageSize64K - 64ULL, 16ULL);
+    const nemc::GuestAddr tpidr = tls.value().tpidr_el0;
+    constexpr std::uint64_t kSumPerSweep = 4224ULL; // 8 * (32 * 33 / 2)
+
+    std::uint64_t session1_compiled = 0ULL;
+    // Session 1: Compile ~200+ blocks into an unsealed partial SharedCodeCache region (< 2 MiB, < 512 blocks),
+    //            then verify FlushCodeCachePersistence seals & persists it cleanly.
+    {
+        auto cfg = nemc::test_jit_v030::MakeV030Cfg(true, tmp_dir);
+        cfg.shared_worker_count = 1;
+        auto cpu = nemc::jit::CreateCpuBackend(cfg);
+        EXPECT(cpu->Initialize(arena, thunks, cfg).ok());
+        cpu->RegisterCodeImage("test_partial_persist.so", code_reg.value(), nemc::kPageSize16K);
+        cpu->SetLoadingPhase(true);
+
+        for (int iter = 0; iter < 120; ++iter) {
+            auto r = cpu->CallGuestFunction(dispatch_va, sp, tpidr, table_reg.value(), 256ULL * 12ULL, 255ULL);
+            EXPECT(r.ok() && r.value() == kSumPerSweep * 12ULL);
+            if (cpu->GetSharedCacheStats().compiled_blocks >= 220ULL) break;
+        }
+        (void)nemc::test_jit_v030::PollUntilMs(1500ULL, 10ULL, [&]() {
+            return cpu->GetSharedCacheStats().compiled_blocks >= 200ULL;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        session1_compiled = cpu->GetSharedCacheStats().compiled_blocks;
+        EXPECT(session1_compiled >= 150ULL);
+        cpu->FlushCodeCachePersistence();
+        const auto s1 = cpu->GetSharedCacheStats();
+        EXPECT(s1.persisted_regions >= 1ULL && s1.persistence_failures == 0ULL);
+    }
+
+    // Session 2: Fresh backend restores >= 95% of Session 1's partial-region blocks on warm boot!
+    {
+        auto cfg = nemc::test_jit_v030::MakeV030Cfg(true, tmp_dir);
+        cfg.shared_worker_count = 1;
+        auto cpu = nemc::jit::CreateCpuBackend(cfg);
+        EXPECT(cpu->Initialize(arena, thunks, cfg).ok());
+        cpu->RegisterCodeImage("test_partial_persist.so", code_reg.value(), nemc::kPageSize16K);
+        cpu->SetLoadingPhase(true);
+        cpu->RestoreCodeCachePersistence();
+
+        EXPECT(nemc::test_jit_v030::PollUntilMs(3000ULL, 10ULL, [&]() {
+            return cpu->GetSharedCacheStats().restored_blocks * 100ULL >= session1_compiled * 95ULL;
+        }));
+        const auto s2_restored = cpu->GetSharedCacheStats();
+        EXPECT(s2_restored.restored_blocks * 100ULL >= session1_compiled * 95ULL &&
+               s2_restored.persistence_failures == 0ULL);
+
+        auto r = cpu->CallGuestFunction(dispatch_va, sp, tpidr, table_reg.value(), 256ULL * 10ULL, 255ULL);
+        EXPECT(r.ok() && r.value() == kSumPerSweep * 10ULL);
+        const auto s2_after = cpu->GetSharedCacheStats();
+        EXPECT(s2_after.compiled_blocks <= (session1_compiled / 10ULL) + 16ULL &&
+               s2_after.persistence_failures == 0ULL);
+    }
+#endif
+}
+
+inline void TestTier0ConstantPoolDietAnd64MiBRing() {
+#if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(128ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    auto code_reg = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    auto table_reg = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    auto stack_reg = arena.AllocateRegion(nemc::kPageSize64K, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    auto tls = nemc::thunk::AllocateBionicTls(arena);
+    EXPECT(code_reg.ok() && table_reg.ok() && stack_reg.ok() && tls.ok());
+
+    const nemc::GuestAddr dispatch_va = code_reg.value();
+    const nemc::GuestAddr funcs_va = code_reg.value() + 0x100;
+    nemc::test_jit_v030::EmitPicBurstDriverAndTable(arena, dispatch_va, funcs_va, table_reg.value(), 256U);
+    EXPECT(arena.Protect(code_reg.value(), nemc::kPageSize16K, nemc::mem::Prot::RX).ok());
+
+    auto cfg = nemc::test_jit_v030::MakeV030Cfg(true);
+    auto cpu = nemc::jit::CreateCpuBackend(cfg);
+    EXPECT(cpu->Initialize(arena, thunks, cfg).ok());
+
+    auto* dyn = dynamic_cast<nemc::jit::DynarmicBackend*>(cpu.get());
+    EXPECT(dyn != nullptr);
+    // Tier-0 ring retains its full 64 MiB virtual reservation while capping ConstantPool + prelude <= 256 KiB.
+    const std::size_t cap_bytes = dyn->MainSlotCacheCapacityBytes();
+    const std::size_t initial_used = dyn->MainSlotCacheUsedBytes();
+    EXPECT(cap_bytes == 64ULL * 1024 * 1024);
+    EXPECT(initial_used > 0U && initial_used <= 256ULL * 1024);
+
+    const nemc::GuestAddr sp = nemc::AlignDown(stack_reg.value() + nemc::kPageSize64K - 64ULL, 16ULL);
+    const nemc::GuestAddr tpidr = tls.value().tpidr_el0;
+    constexpr std::uint64_t kSumPerSweep = 4224ULL;
+    auto r = cpu->CallGuestFunction(dispatch_va, sp, tpidr, table_reg.value(), 256ULL * 4ULL, 255ULL);
+    EXPECT(r.ok() && r.value() == kSumPerSweep * 4ULL);
+    EXPECT(dyn->MainSlotCacheUsedBytes() > initial_used);
+#endif
+}
+
+inline void TestSharedCachePostHudShrinkAndWarmRestorePreservation() {
+#if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nemc_shared_shrink_restore_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    struct Cleanup {
+        std::filesystem::path d;
+        ~Cleanup() { std::error_code e; std::filesystem::remove_all(d, e); }
+    } cleanup{tmp_dir};
+
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(128ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    // Emit up to 8192 distinct 64-instruction ARM64 blocks (56 chained sdiv/udiv ops, ~2.4 KiB x86_64 each)
+    // and feed them in paced 512-block chunks so 1 worker deterministically spans >= 3 x 8 MiB regions (>= 24 MiB)
+    // with queue depth < admission_limit (dropped_jobs == 0 guaranteed), stopping as soon as >= 24 MiB is allocated.
+    constexpr std::uint32_t kChunkFuncs = 128U;
+    constexpr std::uint32_t kNumChunks = 64U;
+    constexpr std::uint32_t kNumFuncs = kChunkFuncs * kNumChunks;
+    constexpr std::uint32_t kInsnsPerFunc = 64U;
+    constexpr std::size_t kFuncStride = kInsnsPerFunc * 4U;
+    const std::size_t code_bytes = nemc::AlignUp(0x100U + static_cast<std::size_t>(kNumFuncs) * kFuncStride, nemc::kPageSize64K);
+    const std::size_t table_bytes = nemc::AlignUp(static_cast<std::size_t>(kNumFuncs) * sizeof(std::uint64_t), nemc::kPageSize16K);
+
+    auto code_reg = arena.AllocateRegion(code_bytes, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    auto table_reg = arena.AllocateRegion(table_bytes, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    auto stack_reg = arena.AllocateRegion(nemc::kPageSize64K, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    auto tls = nemc::thunk::AllocateBionicTls(arena);
+    EXPECT(code_reg.ok() && table_reg.ok() && stack_reg.ok() && tls.ok());
+
+    const nemc::GuestAddr dispatch_va = code_reg.value();
+    const nemc::GuestAddr funcs_va = code_reg.value() + 0x100;
+    const std::uint32_t pic_driver[] = {
+        0xA9BD7BFDU, 0xA90153F3U, 0xA9025BF5U, 0xAA0003F3U, 0xAA0103F4U, 0xAA0203F5U, 0xD2800016U,
+        0xB4000114U, 0xD1000694U, 0x8A150289U, 0xF8697A6AU, 0xAA1603E0U, 0xD63F0140U, 0xAA0003F6U,
+        0x17FFFFF9U, 0xAA1603E0U, 0xA9425BF5U, 0xA94153F3U, 0xA8C37BFDU, 0xD65F03C0U,
+    };
+    EXPECT(arena.WriteBytes(dispatch_va, pic_driver, sizeof(pic_driver)));
+
+    std::vector<std::uint64_t> fn_ptrs(kNumFuncs, 0ULL);
+    std::vector<std::uint32_t> body(kInsnsPerFunc, 0U);
+    for (std::uint32_t k = 0; k < kNumFuncs; ++k) {
+        std::size_t idx = 0U;
+        body[idx++] = 0xAA0003EAU; // mov x10, x0
+        body[idx++] = 0xD2800029U | (((k & 0x3FFU) + 1U) << 5); // mov x9, #((k&1023)+1)
+        // Chain 56 sdiv/udiv ops (zero-div check + idiv/div each -> ~2.4 KiB x86_64/block).
+        for (std::uint32_t j = 0; j < 28U; ++j) {
+            body[idx++] = 0x9AC90D4AU; // sdiv x10, x10, x9
+            body[idx++] = 0x9AC9094AU; // udiv x10, x10, x9
+        }
+        body[idx++] = 0x8B0A0000U; // add x0, x0, x10
+        body[idx++] = 0x91000400U; // add x0, x0, #1
+        body[idx++] = 0xD65F03C0U; // ret
+        while (idx < kInsnsPerFunc) body[idx++] = 0xD503201FU;
+        const nemc::GuestAddr f_va = funcs_va + static_cast<std::uint64_t>(k) * kFuncStride;
+        EXPECT(arena.WriteBytes(f_va, body.data(), body.size() * sizeof(std::uint32_t)));
+        fn_ptrs[k] = f_va;
+    }
+    EXPECT(arena.WriteBytes(table_reg.value(), fn_ptrs.data(), fn_ptrs.size() * sizeof(std::uint64_t)));
+    EXPECT(arena.Protect(code_reg.value(), code_bytes, nemc::mem::Prot::RX).ok());
+
+    const nemc::GuestAddr sp = nemc::AlignDown(stack_reg.value() + nemc::kPageSize64K - 64ULL, 16ULL);
+    const nemc::GuestAddr tpidr = tls.value().tpidr_el0;
+
+    std::uint64_t session1_compiled = 0ULL;
+    // Session 1: Fill >= 3 regions (>= 24 MiB) under 256 MiB boot budget, shrink to 128 MiB then to 16 MiB
+    // (real physical reclamation of sealed boot regions), verify 0 drops/UAF and disk persistence.
+    {
+        auto cfg = nemc::test_jit_v030::MakeV030Cfg(true, tmp_dir);
+        cfg.shared_code_cache_bytes = 256ULL * 1024 * 1024;
+        cfg.shared_region_bytes = 8ULL * 1024 * 1024;
+        cfg.shared_worker_count = 1;
+        auto cpu = nemc::jit::CreateCpuBackend(cfg);
+        EXPECT(cpu->Initialize(arena, thunks, cfg).ok());
+        auto* dyn = dynamic_cast<nemc::jit::DynarmicBackend*>(cpu.get());
+        EXPECT(dyn != nullptr);
+        cpu->RegisterCodeImage("test_shrink_persist.so", code_reg.value(), code_bytes);
+        cpu->SetLoadingPhase(true);
+
+        for (std::uint32_t chunk = 0; chunk < kNumChunks; ++chunk) {
+            const nemc::GuestAddr chunk_table =
+                table_reg.value() + static_cast<std::uint64_t>(chunk) * kChunkFuncs * sizeof(std::uint64_t);
+            const std::uint64_t base_compiled = cpu->GetSharedCacheStats().compiled_blocks;
+            const std::uint64_t target_compiled = base_compiled + 240ULL;
+            for (int iter = 0; iter < 60; ++iter) {
+                auto r = cpu->CallGuestFunction(dispatch_va, sp, tpidr, chunk_table,
+                                                static_cast<std::uint64_t>(kChunkFuncs) * 4ULL,
+                                                static_cast<std::uint64_t>(kChunkFuncs - 1U));
+                EXPECT(r.ok() && r.value() >= static_cast<std::uint64_t>(kChunkFuncs) * 4ULL);
+                if (cpu->GetSharedCacheStats().compiled_blocks >= target_compiled) break;
+            }
+            (void)nemc::test_jit_v030::PollUntilMs(1500ULL, 5ULL, [&]() {
+                return cpu->GetSharedCacheStats().compiled_blocks >= target_compiled;
+            });
+            if (cpu->GetSharedCacheStats().allocated_bytes >= 24ULL * 1024 * 1024) break;
+        }
+        EXPECT(nemc::test_jit_v030::PollUntilMs(4000ULL, 10ULL, [&]() {
+            return cpu->GetSharedCacheStats().allocated_bytes >= 24ULL * 1024 * 1024;
+        }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto before_shrink = cpu->GetSharedCacheStats();
+        session1_compiled = before_shrink.compiled_blocks;
+        EXPECT(before_shrink.allocated_bytes >= 24ULL * 1024 * 1024 && before_shrink.dropped_jobs == 0ULL);
+
+        // First contract budget to 128 MiB (production post-HUD target) and verify zero drops.
+        cpu->NotifyHudScreenReached();
+        dyn->ShrinkSharedCodeCache(128ULL * 1024 * 1024);
+        EXPECT(nemc::test_jit_v030::PollUntilMs(3000ULL, 10ULL, [&]() {
+            const auto st = cpu->GetSharedCacheStats();
+            return st.allocated_bytes <= 128ULL * 1024 * 1024 && st.retired_bytes == 0ULL;
+        }));
+
+        // Now contract further to 16 MiB (2 x 8 MiB regions) to prove real physical reclamation of
+        // sealed boot regions while persisting them first and avoiding any UAF on continued execution.
+        dyn->ShrinkSharedCodeCache(16ULL * 1024 * 1024);
+        EXPECT(nemc::test_jit_v030::PollUntilMs(4000ULL, 10ULL, [&]() {
+            const auto st = cpu->GetSharedCacheStats();
+            return st.allocated_bytes <= 16ULL * 1024 * 1024 && st.retired_bytes == 0ULL;
+        }));
+        const auto after_shrink = cpu->GetSharedCacheStats();
+        EXPECT(after_shrink.allocated_bytes <= 16ULL * 1024 * 1024 &&
+               after_shrink.allocated_bytes < before_shrink.allocated_bytes &&
+               after_shrink.retired_bytes == 0ULL &&
+               after_shrink.dropped_jobs == 0ULL &&
+               after_shrink.persistence_failures == 0ULL);
+
+        // Execute guest code after reclamation to prove zero UAF / zero crashes.
+        for (int iter = 0; iter < 4; ++iter) {
+            auto r = cpu->CallGuestFunction(dispatch_va, sp, tpidr, table_reg.value(),
+                                            static_cast<std::uint64_t>(kChunkFuncs),
+                                            static_cast<std::uint64_t>(kChunkFuncs - 1U));
+            EXPECT(r.ok() && r.value() >= static_cast<std::uint64_t>(kChunkFuncs));
+        }
+        cpu->FlushCodeCachePersistence();
+        EXPECT(cpu->GetSharedCacheStats().persistence_failures == 0ULL);
+    }
+
+    // Session 2: Fresh backend restores >= 90% of Session 1's boot blocks even though their regions
+    // were shrunk & reclaimed in Session 1!
+    {
+        auto cfg = nemc::test_jit_v030::MakeV030Cfg(true, tmp_dir);
+        cfg.shared_code_cache_bytes = 256ULL * 1024 * 1024;
+        cfg.shared_region_bytes = 8ULL * 1024 * 1024;
+        cfg.shared_worker_count = 1;
+        auto cpu = nemc::jit::CreateCpuBackend(cfg);
+        EXPECT(cpu->Initialize(arena, thunks, cfg).ok());
+        cpu->RegisterCodeImage("test_shrink_persist.so", code_reg.value(), code_bytes);
+        cpu->SetLoadingPhase(true);
+        cpu->RestoreCodeCachePersistence();
+
+        EXPECT(nemc::test_jit_v030::PollUntilMs(6000ULL, 15ULL, [&]() {
+            return cpu->GetSharedCacheStats().restored_blocks * 100ULL >= session1_compiled * 90ULL;
+        }));
+        const auto s2 = cpu->GetSharedCacheStats();
+        EXPECT(s2.restored_blocks * 100ULL >= session1_compiled * 90ULL &&
+               s2.persistence_failures == 0ULL);
+
+        auto r = cpu->CallGuestFunction(dispatch_va, sp, tpidr, table_reg.value(),
+                                        static_cast<std::uint64_t>(kChunkFuncs),
+                                        static_cast<std::uint64_t>(kChunkFuncs - 1U));
+        EXPECT(r.ok() && r.value() >= static_cast<std::uint64_t>(kChunkFuncs));
+    }
+#endif
+}
+
 inline void RunServerJitTurboTests() {
     TestTopologyCoreSelection();
     TestPgoManifestRoundtripAndCap();
@@ -399,6 +708,9 @@ inline void RunServerJitTurboTests() {
     TestPostHudClearCacheOnRenderAndServer();
     TestDirectIrDispatchTurboAndRsb64();
     TestResetCallRegistersNestedSlotsAndIdleDripRoundtrip();
+    TestSharedCachePartialRegionShutdownPersistAndWarmRestore();
+    TestTier0ConstantPoolDietAnd64MiBRing();
+    TestSharedCachePostHudShrinkAndWarmRestorePreservation();
     nemc::test_jit_v030::RunServerJitV030Tests();
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Milestone-4 tests for ELF address symbolizer, GLES3 thunk roundtrip, input dispatch, and JNI.
-// Covers symbolized Guest fault diagnostics, AGDK GameActivity input ABI, and getLogoStep fix.
+// Covers symbolized Guest fault diagnostics, large-buffer <cstring> split, and 4-32 KiB heap cache.
+// nemc-size-exempt: Cohesive M4 live test suite covering symbolizer, GLES3, mem threshold, and 4-32K heap
 #include "test_fixtures.hpp"
 #include "test_harness.hpp"
 #include "nemc/common/device_profile.hpp"
@@ -437,6 +438,300 @@ void TestTrackCScalingAffinityAndCondTimedwait() {
     EXPECT(call_with_tls("pthread_condattr_destroy", tls.value().tpidr_el0, attr_va) == 0ULL);
 }
 
+void TestLargeBufferMemThresholdSplit() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(256ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    auto buf_reg = arena.AllocateRegion(512ULL * 1024, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    auto tls = nemc::thunk::AllocateBionicTls(arena, 3001ULL);
+    EXPECT(buf_reg.ok() && tls.ok());
+    const nemc::GuestAddr base = buf_reg.value();
+    const nemc::GuestAddr src_base = base + 0x00000ULL;
+    const nemc::GuestAddr dst_base = base + 0x20000ULL;
+    const nemc::GuestAddr ovl_base = base + 0x40000ULL;
+    const nemc::GuestAddr cmp_a_base = base + 0x60000ULL;
+    const nemc::GuestAddr cmp_b_base = base + 0x70000ULL;
+
+    constexpr std::array<std::size_t, 9> kSizes = {0, 1, 7, 64, 511, 512, 513, 4096, 65536};
+    constexpr std::array<std::size_t, 3> kOffsets = {0, 3, 7};
+
+    auto fill_pattern = [](std::uint8_t* p, std::size_t n, std::uint8_t seed) {
+        for (std::size_t i = 0; i < n; ++i) p[i] = static_cast<std::uint8_t>((i * 37U + seed) & 0xFFU);
+    };
+
+    // 1. Host thunk verification for __nemc_host_{memcpy,memmove,memset,memcmp} (all builds incl. ASan).
+    for (const std::size_t n : kSizes) {
+        const nemc::GuestAddr s = src_base + 3ULL;
+        const nemc::GuestAddr d = dst_base + 5ULL;
+        fill_pattern(arena.HostPtr(s), n + 16U, 0x11U);
+        std::memset(arena.HostPtr(d), 0xCC, n + 16U);
+        EXPECT(InvokeThunkByName(arena, thunks, "__nemc_host_memcpy", d, s, n).x[0] == d);
+        if (n > 0) EXPECT(std::memcmp(arena.HostPtr(d), arena.HostPtr(s), n) == 0);
+        EXPECT(arena.HostPtr(d)[n] == 0xCCU);
+
+        EXPECT(InvokeThunkByName(arena, thunks, "__nemc_host_memset", d, 0x15AU, n).x[0] == d);
+        for (std::size_t i = 0; i < n; ++i) EXPECT(arena.HostPtr(d)[i] == 0x5AU);
+        EXPECT(arena.HostPtr(d)[n] == 0xCCU);
+
+        if (n > 0) {
+            std::vector<std::uint8_t> ref(n);
+            fill_pattern(ref.data(), n, 0x63U);
+            const nemc::GuestAddr hs = ovl_base + 32ULL;
+            std::memcpy(arena.HostPtr(hs), ref.data(), n);
+            EXPECT(InvokeThunkByName(arena, thunks, "__nemc_host_memmove", hs + 11ULL, hs, n).x[0] == hs + 11ULL);
+            EXPECT(std::memcmp(arena.HostPtr(hs + 11ULL), ref.data(), n) == 0);
+            std::memcpy(arena.HostPtr(hs), ref.data(), n);
+            EXPECT(InvokeThunkByName(arena, thunks, "__nemc_host_memmove", hs - 9ULL, hs, n).x[0] == hs - 9ULL);
+            EXPECT(std::memcmp(arena.HostPtr(hs - 9ULL), ref.data(), n) == 0);
+
+            std::memset(arena.HostPtr(cmp_a_base), 0x42, n);
+            std::memset(arena.HostPtr(cmp_b_base), 0x42, n);
+            EXPECT(InvokeThunkByName(arena, thunks, "__nemc_host_memcmp", cmp_a_base, cmp_b_base, n).x[0] == 0ULL);
+            arena.HostPtr(cmp_a_base)[n - 1] = 0x7FU;
+            arena.HostPtr(cmp_b_base)[n - 1] = 0x80U;
+            const auto lt = static_cast<std::int32_t>(
+                InvokeThunkByName(arena, thunks, "__nemc_host_memcmp", cmp_a_base, cmp_b_base, n).x[0]);
+            const auto gt = static_cast<std::int32_t>(
+                InvokeThunkByName(arena, thunks, "__nemc_host_memcmp", cmp_b_base, cmp_a_base, n).x[0]);
+            EXPECT(lt < 0 && gt > 0);
+        }
+    }
+
+#ifdef NEMC_HAS_DYNARMIC
+    nemc::jit::CpuBackendConfig cfg{};
+    cfg.code_cache_bytes = 16ULL * 1024 * 1024;
+    cfg.enable_fastmem = true;
+    cfg.enable_fastmem_exclusive_access = true;
+    auto cpu = nemc::jit::CreateCpuBackend(cfg);
+    EXPECT(cpu->Initialize(arena, thunks, cfg).ok());
+
+    auto stack = arena.AllocateRegion(0x20000, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    EXPECT(stack.ok());
+    const nemc::GuestAddr sp = nemc::AlignDown(stack.value() + 0x1F000ULL, 16ULL);
+    const nemc::GuestAddr tp = tls.value().tpidr_el0;
+    auto call3 = [&](const char* sym, std::uint64_t a0, std::uint64_t a1, std::uint64_t a2) {
+        const nemc::GuestAddr fn = thunks.FindStubAddr(sym);
+        EXPECT(fn != 0);
+        auto r = cpu->CallGuestFunction(fn, sp, tp, a0, a1, a2);
+        EXPECT(r.ok());
+        return r.value();
+    };
+
+    // 2. Live ARM64 threshold split verification: < 512B -> 0 traps, >= 512B -> 1 host SVC trap!
+    for (const std::size_t off : kOffsets) {
+        for (const std::size_t n : kSizes) {
+            const std::uint64_t expect_traps = (n >= 512U) ? 1ULL : 0ULL;
+            const nemc::GuestAddr s = src_base + off;
+            const nemc::GuestAddr d = dst_base + ((off + 5U) & 7U);
+            fill_pattern(arena.HostPtr(s), n + 16U, static_cast<std::uint8_t>(0x31U + off));
+            std::memset(arena.HostPtr(d), 0xEE, n + 16U);
+
+            // memcpy
+            EXPECT(call3("memcpy", d, s, n) == d);
+            EXPECT(cpu->LastExecutionStats().thunk_calls == expect_traps);
+            if (n > 0) EXPECT(std::memcmp(arena.HostPtr(d), arena.HostPtr(s), n) == 0);
+            EXPECT(arena.HostPtr(d)[n] == 0xEEU);
+
+            // memcmp equal & unsigned-byte 0x7F vs 0x80 at tail
+            EXPECT(call3("memcmp", d, s, n) == 0ULL);
+            EXPECT(cpu->LastExecutionStats().thunk_calls == expect_traps);
+            if (n > 0) {
+                arena.HostPtr(d)[n - 1] = 0x7FU;
+                arena.HostPtr(s)[n - 1] = 0x80U;
+                const auto lt = static_cast<std::int32_t>(call3("memcmp", d, s, n));
+                EXPECT(lt < 0 && cpu->LastExecutionStats().thunk_calls == expect_traps);
+                const auto gt = static_cast<std::int32_t>(call3("memcmp", s, d, n));
+                EXPECT(gt > 0 && cpu->LastExecutionStats().thunk_calls == expect_traps);
+            }
+
+            // memset (verify low byte masking 0xAB from 0x1AB + guard byte untouched)
+            arena.HostPtr(d)[n] = 0xDD;
+            EXPECT(call3("memset", d, 0x1ABULL, n) == d);
+            EXPECT(cpu->LastExecutionStats().thunk_calls == expect_traps);
+            for (std::size_t i = 0; i < n; ++i) EXPECT(arena.HostPtr(d)[i] == 0xABU);
+            EXPECT(arena.HostPtr(d)[n] == 0xDDU);
+
+            // memmove: backward overlap (dst > src) and forward overlap (dst < src)
+            if (n > 0) {
+                std::vector<std::uint8_t> ref(n);
+                fill_pattern(ref.data(), n, static_cast<std::uint8_t>(0x77U + off));
+                const nemc::GuestAddr o_src = ovl_base + 32ULL + off;
+                const nemc::GuestAddr o_bwd_dst = o_src + 13ULL;
+                std::memcpy(arena.HostPtr(o_src), ref.data(), n);
+                EXPECT(call3("memmove", o_bwd_dst, o_src, n) == o_bwd_dst);
+                EXPECT(cpu->LastExecutionStats().thunk_calls == expect_traps);
+                EXPECT(std::memcmp(arena.HostPtr(o_bwd_dst), ref.data(), n) == 0);
+
+                const nemc::GuestAddr o_fwd_dst = o_src - 11ULL;
+                std::memcpy(arena.HostPtr(o_src), ref.data(), n);
+                EXPECT(call3("memmove", o_fwd_dst, o_src, n) == o_fwd_dst);
+                EXPECT(cpu->LastExecutionStats().thunk_calls == expect_traps);
+                EXPECT(std::memcmp(arena.HostPtr(o_fwd_dst), ref.data(), n) == 0);
+            }
+        }
+    }
+#endif
+}
+
+void TestMediumBlockHeap4To32KiBStress() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(256ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    auto tls = nemc::thunk::AllocateBionicTls(arena, 4001ULL);
+    auto scratch = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    EXPECT(tls.ok() && scratch.ok());
+
+#ifdef NEMC_HAS_DYNARMIC
+    // 1. Live ARM64 zero-trap inline Guest TLS reuse for 8 KiB, 16 KiB, and 32 KiB bins (46..48).
+    nemc::jit::CpuBackendConfig cfg{};
+    cfg.code_cache_bytes = 16ULL * 1024 * 1024;
+    cfg.enable_fastmem = true;
+    auto cpu = nemc::jit::CreateCpuBackend(cfg);
+    EXPECT(cpu->Initialize(arena, thunks, cfg).ok());
+
+    auto stack = arena.AllocateRegion(0x20000, nemc::kPageSize64K, nemc::mem::Prot::RW);
+    EXPECT(stack.ok());
+    const nemc::GuestAddr sp = nemc::AlignDown(stack.value() + 0x1F000ULL, 16ULL);
+    const nemc::GuestAddr tp = tls.value().tpidr_el0;
+    auto call_live = [&](const char* sym, std::uint64_t a0 = 0, std::uint64_t a1 = 0, std::uint64_t a2 = 0) {
+        const nemc::GuestAddr fn = thunks.FindStubAddr(sym);
+        EXPECT(fn != 0);
+        auto r = cpu->CallGuestFunction(fn, sp, tp, a0, a1, a2);
+        EXPECT(r.ok());
+        return r.value();
+    };
+
+    constexpr std::array<std::pair<std::size_t, std::size_t>, 3> kMedCases = {{
+        {5000U, 8192U},
+        {12000U, 16384U},
+        {24000U, 32768U},
+    }};
+    for (std::size_t idx = 0; idx < kMedCases.size(); ++idx) {
+        const auto [req, rounded] = kMedCases[idx];
+        const nemc::GuestAddr p1 = call_live("malloc", req);
+        EXPECT(p1 != 0 && (p1 & 15ULL) == 0);
+        EXPECT(InvokeThunkByName(arena, thunks, "malloc_usable_size", p1).x[0] == rounded);
+        std::memset(arena.HostPtr(p1), static_cast<int>(0xA1U + idx), req);
+        (void)call_live("free", p1);
+        EXPECT(cpu->LastExecutionStats().thunk_calls == 0ULL);
+
+        // Next malloc of same class pops from Guest TLS bin with ZERO traps and exact LIFO reuse!
+        const nemc::GuestAddr p2 = call_live("malloc", req);
+        EXPECT(p2 == p1 && cpu->LastExecutionStats().thunk_calls == 0ULL);
+        (void)call_live("free", p2);
+        EXPECT(cpu->LastExecutionStats().thunk_calls == 0ULL);
+
+        // posix_memalign(..., 16, req) also hits the 0-trap 4-32 KiB TLS bin!
+        const nemc::GuestAddr out_va = scratch.value() + 0x100ULL + idx * 16ULL;
+        EXPECT(call_live("posix_memalign", out_va, 16ULL, req) == 0ULL &&
+               cpu->LastExecutionStats().thunk_calls == 0ULL);
+        nemc::GuestAddr p3 = 0;
+        EXPECT(arena.ReadBytes(out_va, &p3, 8) && p3 == p1);
+        (void)call_live("free", p3);
+        EXPECT(cpu->LastExecutionStats().thunk_calls == 0ULL);
+    }
+
+    // Verify per-bin cap enforcement (32 KiB bin cap == 8 -> freeing 12 flushes half, leaving count <= 8).
+    std::vector<nemc::GuestAddr> burst;
+    for (int i = 0; i < 12; ++i) {
+        const nemc::GuestAddr p = call_live("malloc", 32768ULL);
+        EXPECT(p != 0);
+        burst.push_back(p);
+    }
+    for (const nemc::GuestAddr p : burst) (void)call_live("free", p);
+    std::uint32_t bin48_cnt = 999U;
+    EXPECT(arena.ReadBytes(tp + 0x1200ULL + 48ULL * 4ULL, &bin48_cnt, 4) && bin48_cnt <= 8U);
+    nemc::thunk::FlushBionicThreadHeapCache(thunks, tp);
+    EXPECT(arena.ReadBytes(tp + 0x1200ULL + 48ULL * 4ULL, &bin48_cnt, 4) && bin48_cnt == 0U);
+#endif
+
+    // 2. Multi-threaded 4-32 KiB stress across 4 threads (both Guest TLS & Host LocalHeapMagazine).
+    const auto malloc_id = thunks.FindThunkId("malloc");
+    const auto calloc_id = thunks.FindThunkId("calloc");
+    const auto realloc_id = thunks.FindThunkId("realloc");
+    const auto free_id = thunks.FindThunkId("free");
+    EXPECT(malloc_id && calloc_id && realloc_id && free_id);
+
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        const bool use_guest_tls = (t % 2 == 0);
+        nemc::GuestAddr worker_tp = 0;
+        if (use_guest_tls) {
+            auto wtls = nemc::thunk::AllocateBionicTls(arena, 4100ULL + static_cast<std::uint64_t>(t));
+            EXPECT(wtls.ok());
+            worker_tp = wtls.value().tpidr_el0;
+        }
+        workers.emplace_back([&, t, worker_tp]() {
+            constexpr std::array<std::size_t, 7> kStressSizes = {
+                4097U, 6000U, 8192U, 12288U, 16384U, 24576U, 32768U,
+            };
+            std::vector<std::pair<nemc::GuestAddr, std::pair<std::size_t, std::uint8_t>>> live;
+            live.reserve(24);
+            for (int iter = 0; iter < 160; ++iter) {
+                const std::size_t sz = kStressSizes[static_cast<std::size_t>((iter + t) % kStressSizes.size())];
+                const std::uint8_t tag = static_cast<std::uint8_t>((t * 53 + iter * 17 + 1) & 0xFF);
+                nemc::thunk::GuestCpuState st{};
+                st.tpidr_el0 = worker_tp;
+                if ((iter % 11) == 0) {
+                    st.x[0] = 1; st.x[1] = sz;
+                    EXPECT(thunks.Dispatch(calloc_id, st) && st.x[0] != 0);
+                    const auto* p = arena.HostPtr(st.x[0]);
+                    EXPECT(p[0] == 0U && p[sz / 2U] == 0U && p[sz - 1U] == 0U);
+                } else {
+                    st.x[0] = sz;
+                    EXPECT(thunks.Dispatch(malloc_id, st) && st.x[0] != 0);
+                }
+                const nemc::GuestAddr ptr = st.x[0];
+                std::memset(arena.HostPtr(ptr), tag, sz);
+                live.push_back({ptr, {sz, tag}});
+
+                if ((iter % 7) == 0 && !live.empty()) {
+                    const auto [old_p, meta] = live.back();
+                    live.pop_back();
+                    const std::size_t grown = std::min<std::size_t>(meta.first + 8192U, 32768U);
+                    st.x[0] = old_p; st.x[1] = grown;
+                    EXPECT(thunks.Dispatch(realloc_id, st) && st.x[0] != 0);
+                    const auto* gp = arena.HostPtr(st.x[0]);
+                    EXPECT(gp[0] == meta.second && gp[meta.first - 1U] == meta.second);
+                    std::memset(arena.HostPtr(st.x[0]), meta.second, grown);
+                    live.push_back({st.x[0], {grown, meta.second}});
+                }
+
+                if (live.size() >= 18U) {
+                    for (std::size_t k = 0; k < 10U; ++k) {
+                        const auto [fp, meta] = live.back();
+                        live.pop_back();
+                        const auto* vp = arena.HostPtr(fp);
+                        EXPECT(vp[0] == meta.second && vp[meta.first / 2U] == meta.second &&
+                               vp[meta.first - 1U] == meta.second);
+                        st.x[0] = fp;
+                        EXPECT(thunks.Dispatch(free_id, st));
+                    }
+                }
+            }
+            for (const auto& [fp, meta] : live) {
+                const auto* vp = arena.HostPtr(fp);
+                EXPECT(vp[0] == meta.second && vp[meta.first - 1U] == meta.second);
+                nemc::thunk::GuestCpuState st{};
+                st.tpidr_el0 = worker_tp;
+                st.x[0] = fp;
+                EXPECT(thunks.Dispatch(free_id, st));
+            }
+            nemc::thunk::FlushBionicThreadHeapCache(thunks, worker_tp);
+        });
+    }
+    for (auto& w : workers) w.join();
+    nemc::thunk::FlushBionicThreadHeapCache(thunks, tls.value().tpidr_el0);
+}
+
 } // namespace
 
 void RunM4LiveTests() {
@@ -444,4 +739,6 @@ void RunM4LiveTests() {
     TestGles3FullPipelineThunks();
     TestDesktopInputDispatchAndLogoStepRegression();
     TestTrackCScalingAffinityAndCondTimedwait();
+    TestLargeBufferMemThresholdSplit();
+    TestMediumBlockHeap4To32KiBStress();
 }

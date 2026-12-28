@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Tests native x64 SSE4.2/scalar CRC32C, linker scoped interposition, and OVERLAPPED pwrite.
+// Tests native x64 SSE4.2/scalar CRC32C, linker scoped interposition, OVERLAPPED pwrite, and Bionic regressions.
+// nemc-size-exempt: cohesive M11 CRC32C, OVERLAPPED pwrite, pthread/futex/pipe/GNU-hash regression test cases
 #pragma once
 
 #include "test_harness.hpp"
@@ -10,11 +11,14 @@
 #include "nemc/thunk/thunk_table.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace m11_crc_pwrite {
@@ -298,6 +302,171 @@ inline void TestConcurrentOverlappedPwriteAndPread() {
     }
     EXPECT(CallSym(thunks, "close", static_cast<std::uint64_t>(rfd)).x[0] == 0ULL);
     std::filesystem::remove_all(tmp_root, ec);
+}
+
+inline void TestThreadExitTimeoutsFutexPipeAndGnuHash() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    // 1. CleanupBionicThreadExit runs __cxa_thread_atexit_impl LIFO and pthread_key dtors (slot reset to 0 first).
+    auto tls = nemc::thunk::AllocateBionicTls(arena, 9001);
+    EXPECT(tls.ok());
+    const nemc::GuestAddr tp = tls.value().tpidr_el0;
+    auto mem = arena.AllocateRegion(64ULL * 1024, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    EXPECT(mem.ok());
+    const nemc::GuestAddr base = mem.value();
+
+    auto call_with_tp = [&](const char* sym, std::uint64_t x0 = 0, std::uint64_t x1 = 0,
+                            std::uint64_t x2 = 0, std::uint64_t x3 = 0, std::uint64_t x4 = 0) {
+        const auto id = thunks.FindThunkId(sym);
+        EXPECT(id != 0);
+        nemc::thunk::GuestCpuState st{};
+        st.tpidr_el0 = tp;
+        st.x[0] = x0; st.x[1] = x1; st.x[2] = x2; st.x[3] = x3; st.x[4] = x4;
+        EXPECT(thunks.Dispatch(id, st));
+        return st;
+    };
+
+    struct RecordingInvoker final : public nemc::IGuestCallbackInvoker {
+        std::vector<std::pair<nemc::GuestAddr, std::uint64_t>> calls;
+        nemc::thunk::ThunkTable* tbl = nullptr;
+        nemc::GuestAddr tls_va = 0;
+        std::uint32_t check_key = 0;
+        bool saw_zero_slot = false;
+        nemc::Result<std::uint64_t> InvokeGuestCallback(
+            nemc::GuestAddr fn, std::uint64_t x0, std::uint64_t, std::uint64_t,
+            std::uint64_t, std::uint64_t, std::uint64_t) override {
+            calls.emplace_back(fn, x0);
+            if (fn == 0x2001ULL && tbl) {
+                nemc::thunk::GuestCpuState st{};
+                st.tpidr_el0 = tls_va;
+                st.x[0] = check_key;
+                (void)tbl->Dispatch(tbl->FindThunkId("pthread_getspecific"), st);
+                saw_zero_slot = (st.x[0] == 0ULL);
+            }
+            return nemc::Result<std::uint64_t>::Ok(0ULL);
+        }
+    } invoker;
+    invoker.tbl = &thunks;
+    invoker.tls_va = tp;
+    thunks.SetCallbackInvoker(&invoker);
+
+    EXPECT(call_with_tp("__cxa_thread_atexit_impl", 0x1001ULL, 0xA1ULL, 0ULL).x[0] == 0ULL);
+    EXPECT(call_with_tp("__cxa_thread_atexit_impl", 0x1002ULL, 0xA2ULL, 0ULL).x[0] == 0ULL);
+    EXPECT(call_with_tp("pthread_key_create", base, 0x2001ULL).x[0] == 0ULL);
+    std::uint32_t key = 0;
+    EXPECT(arena.ReadBytes(base, &key, 4) && key > 0U);
+    invoker.check_key = key;
+    EXPECT(call_with_tp("pthread_setspecific", key, 0xB1ULL).x[0] == 0ULL);
+    EXPECT(arena.WriteBytes(base + 16, "worker-A", 9));
+    EXPECT(call_with_tp("pthread_setname_np", tp, base + 16).x[0] == 0ULL);
+
+    nemc::thunk::CleanupBionicThreadExit(thunks, tp);
+    EXPECT(invoker.calls.size() == 3U &&
+           invoker.calls[0] == std::make_pair(nemc::GuestAddr{0x1002ULL}, 0xA2ULL) &&
+           invoker.calls[1] == std::make_pair(nemc::GuestAddr{0x1001ULL}, 0xA1ULL) &&
+           invoker.calls[2] == std::make_pair(nemc::GuestAddr{0x2001ULL}, 0xB1ULL) &&
+           invoker.saw_zero_slot);
+    // Second invocation must be idempotent and thread_names/tls_keys must be erased.
+    nemc::thunk::CleanupBionicThreadExit(thunks, tp);
+    EXPECT(invoker.calls.size() == 3U);
+    EXPECT(call_with_tp("pthread_getspecific", key).x[0] == 0ULL);
+    EXPECT(call_with_tp("pthread_getname_np", tp, base + 32, 16ULL).x[0] == 0ULL &&
+           arena.ReadCString(base + 32, 16).empty());
+    thunks.SetCallbackInvoker(nullptr);
+
+    // 2. Far-future INT64_MAX timeout in pthread_cond_timedwait and sem_timedwait must NOT overflow to ETIMEDOUT.
+    const nemc::GuestAddr mu_va = base + 0x100, cv_va = base + 0x140, sem_va = base + 0x180, ts_va = base + 0x1C0;
+    const std::int64_t far_ts[2] = {std::numeric_limits<std::int64_t>::max(), 500'000'000LL};
+    EXPECT(arena.WriteBytes(ts_va, far_ts, sizeof(far_ts)));
+    EXPECT(call_with_tp("pthread_mutex_init", mu_va, 0ULL).x[0] == 0ULL &&
+           call_with_tp("pthread_cond_init", cv_va, 0ULL).x[0] == 0ULL &&
+           call_with_tp("pthread_mutex_lock", mu_va).x[0] == 0ULL);
+    std::thread sig_t([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        (void)CallSym(thunks, "pthread_cond_signal", cv_va);
+    });
+    EXPECT(call_with_tp("pthread_cond_timedwait", cv_va, mu_va, ts_va).x[0] == 0ULL);
+    sig_t.join();
+    EXPECT(call_with_tp("pthread_mutex_unlock", mu_va).x[0] == 0ULL);
+
+    EXPECT(call_with_tp("sem_init", sem_va, 0ULL, 0ULL).x[0] == 0ULL);
+    std::thread post_t([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        (void)CallSym(thunks, "sem_post", sem_va);
+    });
+    EXPECT(call_with_tp("sem_timedwait", sem_va, ts_va).x[0] == 0ULL);
+    post_t.join();
+
+    // 3. SYS_futex FUTEX_WAIT_BITSET past absolute deadline returns ETIMEDOUT immediately; untimed waits past 50 ms.
+    const nemc::GuestAddr fut_va = base + 0x200, past_ts_va = base + 0x210;
+    const std::uint32_t zero32 = 0U, one32 = 1U;
+    const std::int64_t past_ts[2] = {0LL, 1LL};
+    EXPECT(arena.WriteBytes(fut_va, &zero32, 4) && arena.WriteBytes(past_ts_va, past_ts, sizeof(past_ts)));
+    const auto t_abs0 = std::chrono::steady_clock::now();
+    EXPECT(static_cast<std::int64_t>(call_with_tp("syscall", 98ULL, fut_va, 9ULL, 0ULL, past_ts_va).x[0]) == -1LL);
+    EXPECT(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_abs0).count() < 200LL);
+
+    std::thread fut_wake([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        (void)arena.WriteBytes(fut_va, &one32, 4);
+        (void)CallSym(thunks, "syscall", 98ULL, fut_va, 1ULL, 1ULL);
+    });
+    const auto t_unt0 = std::chrono::steady_clock::now();
+    EXPECT(call_with_tp("syscall", 98ULL, fut_va, 0ULL, 0ULL, 0ULL).x[0] == 0ULL);
+    const auto unt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_unt0).count();
+    fut_wake.join();
+    EXPECT(unt_ms >= 60LL);
+
+    // 4. Blocking pipe read waits past 50 ms without spurious EAGAIN.
+    const nemc::GuestAddr fds_va = base + 0x240, pbuf_va = base + 0x260;
+    EXPECT(call_with_tp("pipe", fds_va).x[0] == 0ULL);
+    std::int32_t pfds[2]{-1, -1};
+    EXPECT(arena.ReadBytes(fds_va, pfds, sizeof(pfds)));
+    std::thread pipe_w([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        EXPECT(arena.WriteBytes(pbuf_va + 64, "PIPE_OK", 7));
+        EXPECT(CallSym(thunks, "write", static_cast<std::uint64_t>(pfds[1]), pbuf_va + 64, 7ULL).x[0] == 7ULL);
+    });
+    EXPECT(call_with_tp("read", static_cast<std::uint64_t>(pfds[0]), pbuf_va, 7ULL).x[0] == 7ULL);
+    pipe_w.join();
+    char pgot[8]{};
+    EXPECT(arena.ReadBytes(pbuf_va, pgot, 7) && std::memcmp(pgot, "PIPE_OK", 7) == 0);
+    EXPECT(call_with_tp("close", static_cast<std::uint64_t>(pfds[0])).x[0] == 0ULL &&
+           call_with_tp("close", static_cast<std::uint64_t>(pfds[1])).x[0] == 0ULL);
+
+    // 5. InferDynsymCount on ELF with empty DT_GNU_HASH buckets (0 chains) returns symoffset without OOB read.
+    std::vector<std::uint8_t> elf(0x320U, 0U);
+    auto put16 = [&](std::size_t o, std::uint16_t v) { std::memcpy(elf.data() + o, &v, 2); };
+    auto put32 = [&](std::size_t o, std::uint32_t v) { std::memcpy(elf.data() + o, &v, 4); };
+    auto put64 = [&](std::size_t o, std::uint64_t v) { std::memcpy(elf.data() + o, &v, 8); };
+    elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F'; elf[4] = 2; elf[5] = 1; elf[6] = 1;
+    put16(16, 3); put16(18, 183); put32(20, 1); put64(32, 64); put16(52, 64); put16(54, 56); put16(56, 2);
+    // PHDR 0: PT_LOAD covering [0, 0x320)
+    put32(64 + 0, 1); put32(64 + 4, 5); put64(64 + 8, 0); put64(64 + 16, 0); put64(64 + 24, 0);
+    put64(64 + 32, elf.size()); put64(64 + 40, elf.size()); put64(64 + 48, 0x1000);
+    // PHDR 1: PT_DYNAMIC at 0x100 (5 entries = 80B)
+    put32(120 + 0, 2); put32(120 + 4, 6); put64(120 + 8, 0x100); put64(120 + 16, 0x100);
+    put64(120 + 32, 80); put64(120 + 40, 80); put64(120 + 48, 8);
+    auto put_dyn = [&](std::size_t idx, std::uint64_t tag, std::uint64_t val) {
+        put64(0x100 + idx * 16, tag); put64(0x100 + idx * 16 + 8, val);
+    };
+    put_dyn(0, 5, 0x200);               // DT_STRTAB
+    put_dyn(1, 10, 16);                 // DT_STRSZ
+    put_dyn(2, 6, 0x220);               // DT_SYMTAB (2 syms = 48B)
+    put_dyn(3, 0x6FFFFEF5ULL, 0x300);   // DT_GNU_HASH at end of file (32B: hdr 16 + bloom 8 + 2 zero buckets 8)
+    put_dyn(4, 0, 0);
+    std::memcpy(elf.data() + 0x201, "imp_fn", 7);
+    put32(0x220 + 24, 1); // sym[1].st_name = 1 ("imp_fn")
+    put32(0x300 + 0, 2);  // nbuckets = 2
+    put32(0x300 + 4, 2);  // symoffset = 2
+    put32(0x300 + 8, 1);  // bloom_size = 1 (all buckets at 0x318..0x320 are 0; 0 chain bytes)
+    auto parsed = nemc::elf::ParseElf64("empty_gnuhash.so", elf.data(), elf.size());
+    EXPECT(parsed.ok() && parsed.value().dynsyms.size() == 2U && parsed.value().dynsyms[1].name == "imp_fn");
 }
 
 } // namespace m11_crc_pwrite

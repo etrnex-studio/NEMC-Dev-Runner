@@ -13,6 +13,7 @@
 #include "nemc/thunk/thunk_table.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -329,12 +330,91 @@ void TestThreeModeNetPolicyAndCaCertAutoFetch() {
     if (srv_thr.joinable()) srv_thr.join();
 }
 
+void TestFailClosedSpinBackoffAndInstantLocalhost() {
+    // 1. Localhost/Safaia resolution stays instant (0 backoff across 20 rapid calls).
+    {
+        BionicTestEnv te(4010);
+        nemc::thunk::SetBionicSafaiaTarget(te.thunks, "127.0.0.1", 26600, true, false);
+        const nemc::GuestAddr buf = te.scratch;
+        EXPECT(te.arena.WriteBytes(buf, "127.0.0.1", 10) && te.arena.WriteBytes(buf + 32, "26600", 6));
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) {
+            EXPECT(te.Call("getaddrinfo", buf, buf + 32, 0, buf + 64) == 0ULL);
+            nemc::GuestAddr ai_va = 0;
+            EXPECT(te.arena.ReadBytes(buf + 64, &ai_va, 8) && ai_va != 0);
+            (void)te.Call("freeaddrinfo", ai_va);
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        EXPECT(ms < 40);
+    }
+
+    // 2. Repeated fail-closed external connect() retries are bounded (no tight spin) and abort on shutdown.
+    {
+        BionicTestEnv te(4011);
+        nemc::MockProxyConfig mock_cfg{};
+        mock_cfg.enabled = true; mock_cfg.host = "127.0.0.1"; mock_cfg.port = 18888;
+        nemc::thunk::SetBionicMockProxyConfig(te.thunks, mock_cfg);
+        const int fd = static_cast<int>(te.Call("socket", 2, 1, 6));
+        EXPECT(fd >= 500);
+        std::uint8_t sa_pub[16]{};
+        sa_pub[0] = 2; sa_pub[2] = 0x01; sa_pub[3] = 0xBB;
+        sa_pub[4] = 8; sa_pub[5] = 8; sa_pub[6] = 8; sa_pub[7] = 8;
+        EXPECT(te.arena.WriteBytes(te.scratch, sa_pub, sizeof(sa_pub)));
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 10; ++i) {
+            EXPECT(static_cast<std::int64_t>(te.Call("connect", static_cast<std::uint64_t>(fd), te.scratch, 16)) == -1LL);
+            EXPECT(te.Errno() == 13);
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        EXPECT(ms >= 60 && ms < 800);
+        (void)te.Call("close", static_cast<std::uint64_t>(fd));
+    }
+
+    // 3. Shutdown immediately interrupts an in-flight fail-closed DNS spin loop (< 50 ms).
+    {
+        BionicTestEnv te(4012);
+        EXPECT(te.arena.WriteBytes(te.scratch, "g79.update.netease.com", 23) &&
+               te.arena.WriteBytes(te.scratch + 32, "443", 4));
+        std::atomic<bool> stop_loop{false}, warmed{false};
+        std::thread spinner([&]() {
+            for (int i = 0; !stop_loop.load(std::memory_order_acquire) && i < 200; ++i) {
+                if (i == 6) warmed.store(true, std::memory_order_release);
+                (void)te.Call("getaddrinfo", te.scratch, te.scratch + 32, 0, te.scratch + 64);
+            }
+        });
+        while (!warmed.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto wake_t0 = std::chrono::steady_clock::now();
+        stop_loop.store(true, std::memory_order_release);
+        nemc::thunk::WakeAllBionicSync(te.thunks);
+        spinner.join();
+        const auto wake_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - wake_t0).count();
+        EXPECT(wake_ms < 50);
+    }
+
+    // 4. Adaptive sched_yield keeps short bursts instant (< 10 ms) while throttling tight spin loops.
+    {
+        BionicTestEnv te(4013);
+        const auto burst_t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 16; ++i) EXPECT(te.Call("sched_yield") == 0ULL);
+        EXPECT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - burst_t0).count() < 15);
+        const auto spin_t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 84; ++i) EXPECT(te.Call("sched_yield") == 0ULL);
+        EXPECT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - spin_t0).count() >= 8);
+    }
+}
+
 } // namespace
 
 void RunNetBionicTests() {
     TestSetjmpLongjmpAArch64();
     TestEpollEtAndRdhup();
     TestThreeModeNetPolicyAndCaCertAutoFetch();
+    TestFailClosedSpinBackoffAndInstantLocalhost();
     nemc_test_net::TestGetNameInfoInetNtoaGaiStrerror<BionicTestEnv>();
     nemc_test_net::TestRunnerHostnameAndLoopbackListenAccept<BionicTestEnv>();
     nemc_test_net::TestUdpSendtoRecvfromAndSkipLobbySafaiaIsolation<BionicTestEnv>();

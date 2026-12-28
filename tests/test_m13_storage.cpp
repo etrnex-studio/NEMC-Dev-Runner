@@ -2,6 +2,7 @@
 // Unit tests for shared-cache/profile split, Android POSIX mount table, SharedPreferences, and MAP_SHARED flush.
 #include "test_fixtures.hpp"
 #include "test_harness.hpp"
+#include "test_m13_p0_boot_cases.hpp"
 #include "nemc/byob/apk_extractor.hpp"
 #include "nemc/common/atomic_file.hpp"
 #include "nemc/common/device_profile.hpp"
@@ -296,6 +297,55 @@ void TestMapSharedFlushedOnTeardownEvenAfterClose() {
     }
     auto flushed = nemc::ReadFileText(host_file);
     EXPECT(flushed.ok() && flushed.value() == "FLUSHED_ON_EXIT!!");
+
+    // Verify file-backed mmap(MAP_FIXED) reads file content and superset munmap flushes SharedMapRegistry.
+    const auto fixed_file = paths.internal_dir / "fixed_shared.bin";
+    {
+        nemc::mem::FastmemArena arena;
+        EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+        nemc::thunk::ThunkTable thunks(arena);
+        EXPECT(thunks.Initialize().ok());
+        nemc::thunk::RegisterBionicShims(thunks);
+        nemc::thunk::SetBionicSandboxPaths(thunks, paths);
+        EXPECT(thunks.Seal().ok());
+
+        auto reg = arena.AllocateRegion(nemc::kPageSize64K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+        EXPECT(reg.ok());
+        const char* gpath = "/data/user/0/com.netease.x19/files/fixed_shared.bin";
+        EXPECT(arena.WriteBytes(reg.value(), gpath, std::strlen(gpath) + 1));
+        const auto fd = static_cast<std::int64_t>(CallBionic(thunks, "open", reg.value(), 01102ULL, 0644ULL).x[0]);
+        const std::string init = "ORIG_FIXED_16B!!", mod = "SUPERSET_FLUSH!!";
+        EXPECT(fd >= 0 && arena.WriteBytes(reg.value() + 256, init.data(), init.size()) &&
+               CallBionic(thunks, "write", static_cast<std::uint64_t>(fd), reg.value() + 256, init.size()).x[0] == init.size());
+
+        const nemc::GuestAddr map_base = CallBionic(thunks, "mmap", 0ULL, nemc::kPageSize64K, 3ULL, 0x22ULL,
+                                                    static_cast<std::uint64_t>(-1LL), 0ULL).x[0];
+        EXPECT(map_base != 0 && map_base != ~0ULL);
+        const nemc::GuestAddr fixed_va = map_base + nemc::kPageSize16K;
+        EXPECT(CallBionic(thunks, "mmap", fixed_va, init.size(), 3ULL, 0x11ULL,
+                          static_cast<std::uint64_t>(fd), 0ULL).x[0] == fixed_va);
+        std::string read_back(init.size(), '\0');
+        EXPECT(arena.ReadBytes(fixed_va, read_back.data(), init.size()) && read_back == init);
+        EXPECT(arena.WriteBytes(fixed_va, mod.data(), mod.size()));
+        // Superset munmap starting before fixed_va must still flush fixed_va back to disk.
+        EXPECT(CallBionic(thunks, "munmap", map_base, nemc::kPageSize64K).x[0] == 0ULL);
+        EXPECT(CallBionic(thunks, "close", static_cast<std::uint64_t>(fd)).x[0] == 0ULL);
+
+        // Verify FastmemArena::DiscardPages handles mixed Prot::None + Prot::RW ranges cleanly.
+        auto mix = arena.AllocateRegion(32ULL * 1024, nemc::kPageSize16K, nemc::mem::Prot::RW);
+        EXPECT(mix.ok());
+        std::vector<std::uint8_t> fill(32U * 1024U, 0xABU);
+        EXPECT(arena.WriteBytes(mix.value(), fill.data(), fill.size()));
+        EXPECT(arena.Protect(mix.value(), nemc::kPageSize16K, nemc::mem::Prot::None).ok());
+        EXPECT(arena.DiscardPages(mix.value(), 32ULL * 1024).ok());
+        EXPECT(!arena.IsCommitted(mix.value(), nemc::kPageSize16K));
+        std::uint8_t rw_byte = 0xFFU;
+        EXPECT(arena.ReadBytes(mix.value() + nemc::kPageSize16K, &rw_byte, 1) && rw_byte == 0U);
+        EXPECT(arena.Protect(mix.value(), nemc::kPageSize16K, nemc::mem::Prot::RW).ok());
+        EXPECT(arena.ReadBytes(mix.value(), &rw_byte, 1) && rw_byte == 0U);
+    }
+    auto fixed_flushed = nemc::ReadFileText(fixed_file);
+    EXPECT(fixed_flushed.ok() && fixed_flushed.value() == "SUPERSET_FLUSH!!");
 }
 
 void TestSharedApkBucketVanillaHardlinkAndEphemeral() {
@@ -346,4 +396,11 @@ void RunM13StorageTests() {
     TestSharedPreferencesAndSecureStorageRoundtrip();
     TestMapSharedFlushedOnTeardownEvenAfterClose();
     TestSharedApkBucketVanillaHardlinkAndEphemeral();
+    nemc::p0_tests::TestSharedZipIndexWarmStampAndParallelExtract();
+    nemc::p0_tests::TestParallelRelativeRelocationsBitExact();
+    nemc::p0_tests::TestPrewarmPriorityClassificationAndOrdering();
+    nemc::p0_tests::TestPgoBootAssetManifestAndPrewarmOrdering();
+    nemc::p0_tests::TestApkAssetStoreConcurrentUnmapAndFallback();
+    nemc::p0_tests::TestPostHudShaderAndAstcTrimFallback();
+    nemc::p0_tests::TestJsBridgeReadySignalAndFallbackSafety();
 }

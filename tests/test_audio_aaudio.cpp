@@ -9,9 +9,13 @@
 #include "nemc/thunk/bionic_shim.hpp"
 #include "nemc/thunk/thunk_table.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -242,12 +246,88 @@ void TestAAudioBuilderStreamLifecycleAndRead() {
     EXPECT(stats.streams_opened == 1 && stats.streams_started == 1 && stats.silent_sink);
 }
 
+void TestSilentSinkRealTimePacingAndImmediateAbort() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterAndroidAndGraphicsShims(thunks, nemc::thunk::AndroidShimConfig{
+        .audio_silent_sink = true,
+    });
+
+    // 1. Silent-sink HostPcmOutput paces at true real-time cadence (4 * 960 frames @ 24 kHz = 160 ms).
+    const std::uint64_t sid1 = nemc::thunk::OpenHostAudioOutput(thunks, 24000, 2);
+    EXPECT(sid1 != 0);
+    const std::vector<std::int16_t> buf_960(960U * 2U, 0);
+    const auto pace_t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 4; ++i) {
+        nemc::thunk::WriteHostAudioOutputI16(thunks, sid1, buf_960.data(), 960U);
+    }
+    const auto pace_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - pace_t0).count();
+    EXPECT(pace_ms >= 100 && pace_ms < 800);
+
+    // 2. CloseHostAudioOutput aborts an in-flight 200 ms silent write immediately (< 50 ms).
+    const std::vector<std::int16_t> buf_4800(4800U * 2U, 0);
+    std::atomic<bool> entered_write{false};
+    std::thread writer1([&]() {
+        entered_write.store(true, std::memory_order_release);
+        nemc::thunk::WriteHostAudioOutputI16(thunks, sid1, buf_4800.data(), 4800U);
+    });
+    while (!entered_write.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const auto close_t0 = std::chrono::steady_clock::now();
+    nemc::thunk::CloseHostAudioOutput(thunks, sid1);
+    writer1.join();
+    const auto close_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - close_t0).count();
+    EXPECT(close_ms < 50);
+
+    // 3. Blocking AAudioStream_write paces at real-time cadence; non-blocking (timeout=0) stays instant.
+    auto mem_res = arena.AllocateRegion(0x4000, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    EXPECT(mem_res.ok());
+    const nemc::GuestAddr out_b = mem_res.value(), out_s = mem_res.value() + 0x10, pcm_va = mem_res.value() + 0x100;
+    EXPECT(InvokeAudioThunk(thunks, "AAudio_createStreamBuilder", out_b) == 0ULL);
+    nemc::GuestAddr builder = 0, stream = 0;
+    std::memcpy(&builder, arena.HostPtr(out_b), 8);
+    EXPECT(InvokeAudioThunk(thunks, "AAudioStreamBuilder_openStream", builder, out_s) == 0ULL);
+    std::memcpy(&stream, arena.HostPtr(out_s), 8);
+    EXPECT(InvokeAudioThunk(thunks, "AAudioStreamBuilder_delete", builder) == 0ULL);
+    const auto nb_t0 = std::chrono::steady_clock::now();
+    EXPECT(InvokeAudioThunk(thunks, "AAudioStream_write", stream, pcm_va, 480ULL, 0ULL) == 480ULL);
+    EXPECT(std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - nb_t0).count() < 20);
+    const auto blk_t0 = std::chrono::steady_clock::now();
+    EXPECT(InvokeAudioThunk(thunks, "AAudioStream_write", stream, pcm_va, 1920ULL, 200'000'000ULL) == 1920ULL);
+    EXPECT(std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - blk_t0).count() >= 25);
+    EXPECT(InvokeAudioThunk(thunks, "AAudioStream_close", stream) == 0ULL);
+
+    // 4. StopAllAndroidAudio aborts an in-flight silent HostPcmOutput write immediately (< 50 ms).
+    const std::uint64_t sid2 = nemc::thunk::OpenHostAudioOutput(thunks, 24000, 2);
+    EXPECT(sid2 != 0);
+    std::atomic<bool> entered_write2{false};
+    std::thread writer2([&]() {
+        entered_write2.store(true, std::memory_order_release);
+        nemc::thunk::WriteHostAudioOutputI16(thunks, sid2, buf_4800.data(), 4800U);
+    });
+    while (!entered_write2.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    nemc::thunk::StopAllAndroidAudio(thunks);
+    writer2.join();
+    const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - stop_t0).count();
+    EXPECT(stop_ms < 50);
+}
+
 } // namespace
 
 void RunAudioAAudioTests() {
     TestFmodJniAndDlopenAAudio();
     TestConsecutiveThunkTableAudioLifecycles();
     TestAAudioBuilderStreamLifecycleAndRead();
+    TestSilentSinkRealTimePacingAndImmediateAbort();
 #ifdef NEMC_HAS_DYNARMIC
     nemc::test_audio::TestLiveArm64AAudioDataCallbackAndFastShutdown();
     nemc::test_audio::TestLiveArm64AAudioRestartAfterCallbackStop();

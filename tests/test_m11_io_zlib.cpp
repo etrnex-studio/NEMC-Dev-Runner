@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Tests M11 Windows extended-length (280+ char) SandboxFs POSIX I/O and O(N) streaming libz inflate.
+// Tests M11 SandboxFs I/O, streaming libz inflate, MappedBinaryFile streaming, and Linker symbol interning.
 #include "test_harness.hpp"
+// nemc-size-exempt: Cohesive M11 SandboxFs I/O, streaming zlib, overlay pread, MappedBinaryFile, and Linker tests.
+#include "test_fixtures.hpp"
 #include "test_m11_crc_pwrite_cases.hpp"
 #include "nemc/common/asset_provider.hpp"
 #include "nemc/common/atomic_file.hpp"
+#include "nemc/elf/elf64.hpp"
+#include "nemc/elf/linker.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
 #include "nemc/thunk/android_ndk_shim.hpp"
 #include "nemc/thunk/bionic_shim.hpp"
@@ -15,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -427,6 +432,303 @@ void TestOverlayRoStatCacheAndConcurrentPread() {
     std::filesystem::remove_all(tmp_root, ec);
 }
 
+void TestLinkerNativeInterposeToggle() {
+    auto run_case = [](bool enable_interpose) {
+        nemc::mem::FastmemArena arena;
+        EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+        nemc::thunk::ThunkTable thunks(arena);
+        EXPECT(thunks.Initialize().ok());
+        nemc::thunk::RegisterBionicShims(thunks);
+        EXPECT(thunks.Seal().ok());
+
+        nemc::elf::Linker linker(arena, thunks);
+        EXPECT(linker.native_interpose_enabled());
+        linker.SetNativeInterposeEnabled(enable_interpose);
+        EXPECT(linker.native_interpose_enabled() == enable_interpose);
+
+        nemc::elf::Elf64Image mc{};
+        mc.filename = "libminecraftpe.so";
+        mc.soname = "libminecraftpe.so";
+        mc.min_vaddr = 0;
+        mc.max_vaddr = nemc::kPageSize64K;
+        mc.min_pt_load_align = nemc::kPageSize64K;
+        mc.raw_bytes.resize(nemc::kPageSize16K, 0);
+        constexpr std::uint32_t kOrigPrologue[2] = {0xD503201FU, 0xD65F03C0U}; // NOP; RET
+        std::memcpy(mc.raw_bytes.data() + 0x00, kOrigPrologue, sizeof(kOrigPrologue));
+        std::memcpy(mc.raw_bytes.data() + 0x10, kOrigPrologue, sizeof(kOrigPrologue));
+        mc.phdrs.push_back(nemc::elf::ProgramHeader{
+            nemc::elf::kPtLoad, nemc::elf::kPfR | nemc::elf::kPfX, 0, 0, 0, nemc::kPageSize16K, nemc::kPageSize16K, nemc::kPageSize64K
+        });
+        mc.dynsyms.push_back(nemc::elf::DynSymbol{"_ZN7leveldb6crc32c6ExtendEjPKcm", nemc::elf::kStbGlobal, 2, 1, 0x00, 16});
+        mc.dynsyms.push_back(nemc::elf::DynSymbol{"crc32", nemc::elf::kStbGlobal, 2, 1, 0x10, 8});
+        auto mc_res = linker.LoadImage(mc);
+        EXPECT(mc_res.ok());
+
+        std::uint32_t insn0[2]{0, 0}, insn1[2]{0, 0};
+        const auto mc_base = mc_res.value().base_addr;
+        EXPECT(arena.ReadBytes(mc_base + 0x00, insn0, sizeof(insn0)) &&
+               arena.ReadBytes(mc_base + 0x10, insn1, sizeof(insn1)));
+
+        nemc::elf::Elf64Image caller{};
+        caller.filename = "libcaller.so";
+        caller.soname = "libcaller.so";
+        caller.min_vaddr = 0;
+        caller.max_vaddr = nemc::kPageSize64K;
+        caller.min_pt_load_align = nemc::kPageSize64K;
+        caller.raw_bytes.resize(nemc::kPageSize16K, 0);
+        caller.phdrs.push_back(nemc::elf::ProgramHeader{
+            nemc::elf::kPtLoad, nemc::elf::kPfR | nemc::elf::kPfW, 0, 0, 0, nemc::kPageSize16K, nemc::kPageSize16K, nemc::kPageSize64K
+        });
+        caller.dynsyms.push_back(nemc::elf::DynSymbol{"", 0, 0, 0, 0, 0});
+        caller.dynsyms.push_back(nemc::elf::DynSymbol{"_ZN7leveldb6crc32c6ExtendEjPKcm", nemc::elf::kStbGlobal, 2, 0, 0, 0});
+        caller.dynsyms.push_back(nemc::elf::DynSymbol{"crc32", nemc::elf::kStbGlobal, 2, 0, 0, 0});
+        caller.rela_plt.push_back(nemc::elf::RelaEntry{0x100, 1, nemc::elf::kRAArch64JumpSlot, 0});
+        caller.rela_plt.push_back(nemc::elf::RelaEntry{0x108, 2, nemc::elf::kRAArch64JumpSlot, 0});
+        auto caller_res = linker.LoadImage(caller);
+        EXPECT(caller_res.ok());
+        std::uint64_t got0 = 0, got1 = 0;
+        EXPECT(arena.ReadBytes(caller_res.value().base_addr + 0x100, &got0, 8) &&
+               arena.ReadBytes(caller_res.value().base_addr + 0x108, &got1, 8));
+
+        if (enable_interpose) {
+            EXPECT(mc_res.value().thunked_symbols == 2ULL &&
+                   insn0[0] == nemc::thunk::ThunkTable::EncodeSvcThunk(thunks.FindThunkId("_ZN7leveldb6crc32c6ExtendEjPKcm")) &&
+                   insn0[1] == nemc::thunk::ThunkTable::kArm64Ret &&
+                   insn1[0] == nemc::thunk::ThunkTable::EncodeSvcThunk(thunks.FindThunkId("crc32")) &&
+                   insn1[1] == nemc::thunk::ThunkTable::kArm64Ret &&
+                   caller_res.value().thunked_symbols == 2ULL &&
+                   got0 == thunks.FindStubAddr("_ZN7leveldb6crc32c6ExtendEjPKcm") &&
+                   got1 == thunks.FindStubAddr("crc32"));
+        } else {
+            EXPECT(mc_res.value().thunked_symbols == 0ULL &&
+                   insn0[0] == kOrigPrologue[0] && insn0[1] == kOrigPrologue[1] &&
+                   insn1[0] == kOrigPrologue[0] && insn1[1] == kOrigPrologue[1] &&
+                   caller_res.value().thunked_symbols == 0ULL &&
+                   got0 == mc_base + 0x00 && got1 == mc_base + 0x10);
+        }
+    };
+    run_case(false);
+    run_case(true);
+}
+
+void TestMappedBinaryFileAndStreamingPreload() {
+    const auto tmp_root = std::filesystem::temp_directory_path() / "nemc_m11_mapped_elf_test";
+    struct TempCleanup {
+        std::filesystem::path dir;
+        ~TempCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{tmp_root};
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+    std::filesystem::create_directories(tmp_root / "lib", ec);
+
+    // 1. Missing file and invalid empty path must fail cleanly.
+    EXPECT(!nemc::elf::MappedBinaryFile::Open(tmp_root / "does_not_exist.so").ok());
+    EXPECT(!nemc::elf::MappedBinaryFile::Open(std::filesystem::path{}).ok());
+
+    // 2. Empty (0-byte) file must open without calling CreateFileMappingW / mmap on 0 bytes.
+    const auto empty_path = tmp_root / "empty.bin";
+    {
+        std::ofstream ofs(empty_path, std::ios::binary | std::ios::trunc);
+        EXPECT(static_cast<bool>(ofs));
+    }
+    {
+        auto empty_res = nemc::elf::MappedBinaryFile::Open(empty_path);
+        EXPECT(empty_res.ok());
+        auto& mf = empty_res.value();
+        EXPECT(mf.is_open() && static_cast<bool>(mf) && mf.empty() && mf.size() == 0U && mf.data() == nullptr);
+        EXPECT(!nemc::elf::ParseElf64("empty.bin", mf.data(), mf.size()).ok());
+        EXPECT(!nemc::elf::ParseElf64("null.bin", nullptr, 64U).ok());
+        mf.Close();
+        EXPECT(!mf.is_open() && !static_cast<bool>(mf) && mf.data() == nullptr && mf.size() == 0U);
+        mf.Close(); // Idempotent close.
+    }
+    EXPECT(std::filesystem::remove(empty_path, ec) && !ec);
+
+    // 3. Valid synthetic ELF64: move ctor, move assign, self-move, zero-copy ParseElf64, clean unmap.
+    const auto elf_bytes = nemc::test_fixtures::BuildSyntheticArm64Elf();
+    const auto elf_path = tmp_root / "lib" / "libroot_stream.so";
+    {
+        std::ofstream ofs(elf_path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(elf_bytes.data()), static_cast<std::streamsize>(elf_bytes.size()));
+        EXPECT(static_cast<bool>(ofs));
+    }
+    {
+        auto m1_res = nemc::elf::MappedBinaryFile::Open(elf_path);
+        EXPECT(m1_res.ok());
+        nemc::elf::MappedBinaryFile m1 = std::move(m1_res.value());
+        EXPECT(m1.is_open() && !m1.empty() && m1.size() == elf_bytes.size() && m1.data() != nullptr);
+        EXPECT(std::memcmp(m1.data(), elf_bytes.data(), elf_bytes.size()) == 0);
+
+        nemc::elf::MappedBinaryFile m2(std::move(m1));
+        EXPECT(!m1.is_open() && m1.data() == nullptr && m1.size() == 0U);
+        EXPECT(m2.is_open() && m2.size() == elf_bytes.size() &&
+               std::memcmp(m2.data(), elf_bytes.data(), elf_bytes.size()) == 0);
+
+        auto m3_res = nemc::elf::MappedBinaryFile::Open(elf_path);
+        EXPECT(m3_res.ok());
+        nemc::elf::MappedBinaryFile m3 = std::move(m3_res.value());
+        m3 = std::move(m2);
+        EXPECT(!m2.is_open() && m2.data() == nullptr && m2.size() == 0U);
+        EXPECT(m3.is_open() && m3.size() == elf_bytes.size());
+
+        auto& m3_self = m3;
+        m3 = std::move(m3_self);
+        EXPECT(m3.is_open() && m3.size() == elf_bytes.size() &&
+               std::memcmp(m3.data(), elf_bytes.data(), elf_bytes.size()) == 0);
+
+        auto parsed = nemc::elf::ParseElf64("libroot_stream.so", m3.data(), m3.size());
+        EXPECT(parsed.ok());
+        EXPECT(parsed.value().raw_bytes.empty()); // Zero heap copy!
+        EXPECT(parsed.value().pass_16kb_align && parsed.value().dynsyms.size() == 3U);
+
+        m3.Close();
+        EXPECT(!m3.is_open() && m3.data() == nullptr && m3.size() == 0U);
+    }
+
+    // 4. End-to-end streaming Linker::PreloadWithDependencies + LoadPreloaded unmaps immediately.
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    nemc::thunk::RegisterAndroidAndGraphicsShims(thunks, nemc::thunk::AndroidShimConfig{});
+    EXPECT(thunks.Seal().ok());
+
+    auto preloaded = nemc::elf::Linker::PreloadWithDependencies(tmp_root / "lib", "libroot_stream.so");
+    EXPECT(preloaded.ok());
+    EXPECT(preloaded.value().topo_order.size() == 1U &&
+           preloaded.value().images.at("libroot_stream.so").raw_bytes.empty() &&
+           preloaded.value().mapped_files.at("libroot_stream.so").is_open());
+
+    nemc::elf::Linker linker(arena, thunks);
+    auto link_res = linker.LoadPreloaded(std::move(preloaded.value()));
+    EXPECT(link_res.ok() && link_res.value().modules.size() == 1U);
+    const auto& mod = link_res.value().modules[0];
+    EXPECT(mod.jni_onload_addr == mod.load_bias + 0x4000ULL &&
+           mod.relocations_applied == 2ULL &&
+           mod.thunked_symbols == 1ULL &&
+           linker.FindExportedSymbol("JNI_OnLoad") == mod.jni_onload_addr);
+
+    // File must be cleanly unmapped on Windows immediately after LoadPreloaded (removable right away).
+    EXPECT(std::filesystem::remove(elf_path, ec) && !ec && !std::filesystem::exists(elf_path));
+}
+
+void TestLinkerInternedMultiModuleSymbolsAndLifetime() {
+    nemc::mem::FastmemArena arena;
+    EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
+    nemc::thunk::ThunkTable thunks(arena);
+    EXPECT(thunks.Initialize().ok());
+    nemc::thunk::RegisterBionicShims(thunks);
+    EXPECT(thunks.Seal().ok());
+
+    auto scratch = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
+    EXPECT(scratch.ok());
+    const nemc::GuestAddr str_va = scratch.value();
+    const nemc::GuestAddr sym_va = scratch.value() + 512ULL;
+
+    nemc::elf::Linker linker(arena, thunks);
+
+    constexpr int kModuleCount = 16;
+    constexpr int kSymsPerModule = 128;
+    std::vector<nemc::GuestAddr> mod_bases(kModuleCount, 0);
+
+    auto make_long_sym = [](int mod_idx, int sym_idx) {
+        return "_ZN4nemc9interning24long_mangled_export_symbol_module_" + std::to_string(mod_idx) +
+               "_entry_" + std::to_string(sym_idx) + "_padded_past_sso_limitEv";
+    };
+
+    // Load 16 modules in inner scopes so every Elf64Image (and its std::string dynsyms) is destroyed
+    // immediately after LoadImage(); ASan verifies zero dangling string_view references across rehashes.
+    for (int m = 0; m < kModuleCount; ++m) {
+        nemc::elf::Elf64Image img{};
+        img.filename = "libintern_mod_" + std::to_string(m) + ".so";
+        img.soname = img.filename;
+        img.min_vaddr = 0;
+        img.max_vaddr = nemc::kPageSize64K;
+        img.min_pt_load_align = nemc::kPageSize64K;
+        img.raw_bytes.resize(nemc::kPageSize16K, 0);
+        img.phdrs.push_back(nemc::elf::ProgramHeader{
+            nemc::elf::kPtLoad, nemc::elf::kPfR | nemc::elf::kPfW, 0, 0, 0,
+            nemc::kPageSize16K, nemc::kPageSize16K, nemc::kPageSize64K
+        });
+        img.dynsyms.push_back(nemc::elf::DynSymbol{}); // index 0 null sym
+        for (int s = 0; s < kSymsPerModule; ++s) {
+            img.dynsyms.push_back(nemc::elf::DynSymbol{
+                make_long_sym(m, s), nemc::elf::kStbGlobal, 2, 1,
+                0x1000ULL + static_cast<std::uint64_t>(s) * 16ULL, 16ULL
+            });
+        }
+        // Weak-vs-strong precedence: mod 0 exports weak, mod 1 exports strong with same name.
+        img.dynsyms.push_back(nemc::elf::DynSymbol{
+            "_ZN4nemc9interning28shared_weak_or_strong_symbol_padded_past_ssoEv",
+            (m == 1) ? nemc::elf::kStbGlobal : nemc::elf::kStbWeak, 2, 1, 0x2800ULL, 16ULL
+        });
+        // Local sized symbol (not exported, only in module_symbols_ for ResolveAddressSymbol).
+        img.dynsyms.push_back(nemc::elf::DynSymbol{
+            "_ZN4nemc9interning24local_internal_symbol_mod_" + std::to_string(m) + "_padded_past_ssoEv",
+            nemc::elf::kStbLocal, 2, 1, 0x2900ULL, 32ULL
+        });
+        // Cross-module relocation against module 0 and previous module (m - 1).
+        if (m > 0) {
+            const auto imp_mod0 = static_cast<std::uint32_t>(img.dynsyms.size());
+            img.dynsyms.push_back(nemc::elf::DynSymbol{make_long_sym(0, 7), nemc::elf::kStbGlobal, 2, 0, 0, 0});
+            const auto imp_prev = static_cast<std::uint32_t>(img.dynsyms.size());
+            img.dynsyms.push_back(nemc::elf::DynSymbol{make_long_sym(m - 1, 42), nemc::elf::kStbGlobal, 2, 0, 0, 0});
+            img.rela_plt.push_back(nemc::elf::RelaEntry{0x3000ULL, imp_mod0, nemc::elf::kRAArch64JumpSlot, 0});
+            img.rela_plt.push_back(nemc::elf::RelaEntry{0x3008ULL, imp_prev, nemc::elf::kRAArch64JumpSlot, 0});
+        }
+
+        auto res = linker.LoadImage(img);
+        EXPECT(res.ok());
+        mod_bases[static_cast<std::size_t>(m)] = res.value().base_addr;
+        if (m > 0) {
+            std::uint64_t got0 = 0, got_prev = 0;
+            EXPECT(arena.ReadBytes(res.value().base_addr + 0x3000ULL, &got0, 8) &&
+                   arena.ReadBytes(res.value().base_addr + 0x3008ULL, &got_prev, 8));
+            EXPECT(got0 == mod_bases[0] + 0x1000ULL + 7ULL * 16ULL);
+            EXPECT(got_prev == mod_bases[static_cast<std::size_t>(m - 1)] + 0x1000ULL + 42ULL * 16ULL);
+        }
+    }
+
+    // Verify every module's interned exports & address symbolization remain valid after all Elf64Images died.
+    for (int m = 0; m < kModuleCount; ++m) {
+        const auto base = mod_bases[static_cast<std::size_t>(m)];
+        for (int s : {0, 17, 63, kSymsPerModule - 1}) {
+            const std::string name = make_long_sym(m, s);
+            const nemc::GuestAddr expected = base + 0x1000ULL + static_cast<std::uint64_t>(s) * 16ULL;
+            EXPECT(linker.FindExportedSymbol(name) == expected);
+            const auto resolved = linker.ResolveAddressSymbol(expected + 4ULL);
+            EXPECT(resolved.found &&
+                   resolved.module_name == "libintern_mod_" + std::to_string(m) + ".so" &&
+                   resolved.symbol_name == name &&
+                   resolved.symbol_offset == 4ULL);
+        }
+        const auto local_res = linker.ResolveAddressSymbol(base + 0x2900ULL + 12ULL);
+        EXPECT(local_res.found &&
+               local_res.symbol_name == "_ZN4nemc9interning24local_internal_symbol_mod_" + std::to_string(m) + "_padded_past_ssoEv" &&
+               local_res.symbol_offset == 12ULL);
+    }
+
+    // Strong export in mod 1 must take precedence over weak export in mod 0.
+    EXPECT(linker.FindExportedSymbol("_ZN4nemc9interning28shared_weak_or_strong_symbol_padded_past_ssoEv") ==
+           mod_bases[1] + 0x2800ULL);
+
+    // Handle-scoped dlsym via Bionic dlopen/dlsym hooks resolves per-module exports without leaking across modules.
+    const std::string mod0_name = "libintern_mod_0.so";
+    const std::string mod0_sym = make_long_sym(0, 5);
+    const std::string mod5_sym = make_long_sym(5, 5);
+    EXPECT(arena.WriteBytes(str_va, mod0_name.c_str(), mod0_name.size() + 1));
+    const nemc::GuestAddr h0 = CallBionic(thunks, "dlopen", str_va, 0ULL).x[0];
+    EXPECT(h0 != 0ULL);
+    EXPECT(arena.WriteBytes(sym_va, mod0_sym.c_str(), mod0_sym.size() + 1));
+    EXPECT(CallBionic(thunks, "dlsym", h0, sym_va).x[0] == mod_bases[0] + 0x1000ULL + 5ULL * 16ULL);
+    EXPECT(arena.WriteBytes(sym_va, mod5_sym.c_str(), mod5_sym.size() + 1));
+    EXPECT(CallBionic(thunks, "dlsym", h0, sym_va).x[0] == 0ULL);
+}
+
 } // namespace
 
 void RunM11IoZlibTests() {
@@ -434,6 +736,10 @@ void RunM11IoZlibTests() {
     TestStreamingInflateMultiChunk();
     TestAssetDecommitFutexPipeAndOfflineSocket();
     TestOverlayRoStatCacheAndConcurrentPread();
+    TestLinkerNativeInterposeToggle();
+    TestMappedBinaryFileAndStreamingPreload();
+    TestLinkerInternedMultiModuleSymbolsAndLifetime();
     m11_crc_pwrite::TestNativeCrc32cAndZlibHashThunks();
     m11_crc_pwrite::TestConcurrentOverlappedPwriteAndPread();
+    m11_crc_pwrite::TestThreadExitTimeoutsFutexPipeAndGnuHash();
 }

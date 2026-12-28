@@ -339,20 +339,25 @@ void TestVfsRetentionPoolReuseAnd11BitInflate() {
         ofs.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
     };
 
-    // 1. AssetLruCache 4-shard 128 MiB post-HUD retention (32 MiB/shard).
-    const std::string blob_a(3ULL * 1024 * 1024, 'A'), blob_b(6ULL * 1024 * 1024, '\x3C'), blob_c(10ULL * 1024 * 1024, '\x5A');
+    // 1. AssetLruCache 4-shard 192 MiB boot / 64 MiB post-HUD retention (16 MiB/shard) + mmap retained.
+    const std::string blob_a(2ULL * 1024 * 1024, 'A'), blob_b(3ULL * 1024 * 1024, '\x3C'), blob_c(10ULL * 1024 * 1024, '\x5A');
     write_bin(tmp_big, nemc::test_fixtures::BuildSyntheticStoredZip({
-        {"assets/ui/atlas_a.astc", blob_a}, {"assets/ui/mid6m.bin", blob_b}, {"assets/ui/big10m.bin", blob_c}}));
+        {"assets/ui/atlas_a.astc", blob_a}, {"assets/ui/mid3m.bin", blob_b}, {"assets/ui/big10m.bin", blob_c}}));
     nemc::byob::ApkAssetStore store;
     EXPECT(store.Open(tmp_big).ok());
+    EXPECT(store.cache_max_bytes() == 192ULL * 1024 * 1024);
+    auto r3_boot = store.ReadAssetShared("ui/big10m.bin");
+    auto r3_boot_hit = store.ReadAssetShared("ui/big10m.bin");
+    EXPECT(r3_boot.ok() && r3_boot_hit.ok() && r3_boot_hit.value().get() == r3_boot.value().get());
     store.TrimAfterHud();
-    EXPECT(store.cache_max_bytes() == nemc::byob::ApkAssetStore::kPostHudCacheMaxBytes && store.cache_max_bytes() == 128ULL * 1024 * 1024);
-    auto r1 = store.ReadAssetShared("ui/atlas_a.astc"), r2 = store.ReadAssetShared("ui/mid6m.bin"), r3 = store.ReadAssetShared("ui/big10m.bin");
+    EXPECT(store.is_mapped());
+    EXPECT(store.cache_max_bytes() == nemc::byob::ApkAssetStore::kPostHudCacheMaxBytes && store.cache_max_bytes() == 64ULL * 1024 * 1024);
+    auto r1 = store.ReadAssetShared("ui/atlas_a.astc"), r2 = store.ReadAssetShared("ui/mid3m.bin"), r3 = store.ReadAssetShared("ui/big10m.bin");
     EXPECT(r1.ok() && r2.ok() && r3.ok() && r3.value()->size() == blob_c.size());
     const std::uint64_t hits_before = store.cache_hits();
-    auto r1h = store.ReadAssetShared("ui/atlas_a.astc"), r2h = store.ReadAssetShared("ui/mid6m.bin"), r3h = store.ReadAssetShared("ui/big10m.bin");
-    EXPECT(r1h.ok() && r2h.ok() && r3h.ok() && store.cache_hits() >= hits_before + 3U &&
-           r1h.value().get() == r1.value().get() && r2h.value().get() == r2.value().get() && r3h.value().get() == r3.value().get());
+    auto r1h = store.ReadAssetShared("ui/atlas_a.astc"), r2h = store.ReadAssetShared("ui/mid3m.bin");
+    EXPECT(r1h.ok() && r2h.ok() && store.cache_hits() >= hits_before + 2U &&
+           r1h.value().get() == r1.value().get() && r2h.value().get() == r2.value().get());
 
     // 2. 11-bit LUT InflateRaw: stored + dynamic (1..11-bit LUT & 12-bit slow path) + fixed block.
     std::vector<std::uint8_t> raw_def;
@@ -397,7 +402,7 @@ void TestVfsRetentionPoolReuseAnd11BitInflate() {
         EXPECT(bad_store.Open(tmp_bad).ok() && !bad_store.ReadAsset("pack/bad.dat").ok());
     }
 
-    // 3. 16 MiB AAsset reusable pool reuses a 6 MiB slot across close/reopen & releases on shutdown.
+    // 3. 8 MiB AAsset reusable pool reuses a 3 MiB slot across close/reopen & releases on shutdown.
     nemc::mem::FastmemArena arena;
     EXPECT(arena.Initialize(64ULL * 1024 * 1024).ok());
     nemc::GuestAddr reused_va = 0;
@@ -407,7 +412,7 @@ void TestVfsRetentionPoolReuseAnd11BitInflate() {
         nemc::thunk::RegisterAndroidAndGraphicsShims(thunks, nemc::thunk::AndroidShimConfig{.asset_provider = &store});
         EXPECT(thunks.Seal().ok());
         auto path_reg = arena.AllocateRegion(nemc::kPageSize16K, nemc::kPageSize16K, nemc::mem::Prot::RW);
-        EXPECT(path_reg.ok() && arena.WriteBytes(path_reg.value(), "ui/mid6m.bin", 13));
+        EXPECT(path_reg.ok() && arena.WriteBytes(path_reg.value(), "ui/mid3m.bin", 13));
         auto call = [&](const char* sym, std::uint64_t x0, std::uint64_t x1 = 0, std::uint64_t x2 = 0) {
             nemc::thunk::GuestCpuState st{}; st.x[0] = x0; st.x[1] = x1; st.x[2] = x2;
             EXPECT(thunks.Dispatch(thunks.FindThunkId(sym), st));
@@ -415,16 +420,16 @@ void TestVfsRetentionPoolReuseAnd11BitInflate() {
         };
         const nemc::GuestAddr a1 = call("AAssetManager_open", 0, path_reg.value(), 0);
         const nemc::GuestAddr va1 = call("AAsset_getBuffer", a1);
-        EXPECT(a1 != 0 && va1 != 0 && arena.IsCommitted(va1, 6ULL * 1024 * 1024));
+        EXPECT(a1 != 0 && va1 != 0 && arena.IsCommitted(va1, 3ULL * 1024 * 1024));
         std::uint8_t probe = 0;
-        EXPECT(arena.ReadBytes(va1 + 5ULL * 1024 * 1024, &probe, 1) && probe == 0x3CU);
+        EXPECT(arena.ReadBytes(va1 + 2ULL * 1024 * 1024, &probe, 1) && probe == 0x3CU);
         EXPECT(call("AAsset_close", a1) == 0ULL);
         const nemc::GuestAddr a2 = call("AAssetManager_open", 0, path_reg.value(), 0);
         const nemc::GuestAddr va2 = call("AAsset_getBuffer", a2);
         EXPECT(a2 != 0 && va2 == va1 && call("AAsset_close", a2) == 0ULL);
         reused_va = va1;
     }
-    EXPECT(reused_va != 0 && !arena.IsCommitted(reused_va, 6ULL * 1024 * 1024));
+    EXPECT(reused_va != 0 && !arena.IsCommitted(reused_va, 3ULL * 1024 * 1024));
 }
 
 } // namespace

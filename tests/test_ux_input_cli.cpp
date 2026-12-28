@@ -2,6 +2,7 @@
 // Unit tests for CLI routing, --plain-py/--safaia, dynamic core scaling, fast libm/fmod,
 // window titles, Host-authoritative Alt/Cocos overlay input state, and Python script staging.
 #include "test_harness.hpp"
+// nemc-size-exempt: Cohesive CLI routing, input context, script staging, and fast libm unit test suite.
 #include "nemc/byob/apk_asset_store.hpp"
 #include "nemc/common/device_profile.hpp"
 #include "nemc/common/input_event.hpp"
@@ -312,7 +313,8 @@ void TestOfflineBattleUiAndRuntimeHookScripts() {
            has(psrc, "LoadMoblieAddonPy(mod_main_path_list, 'InitServer')") && !has(psrc, "'InitClient'") &&
            has(psrc, "from mod.client.plugin.generalSetting import generalSettingsClientSystem") &&
            has(psrc, "_getItemId") && has(psrc, "DetectMcpName") && has(psrc, "GetIIDByMcp") &&
-           has(psrc, "traceback.extract_stack") && has(psrc, "extra_info.json") && has(psrc, "(\\d+)_") &&
+           has(psrc, "sys._getframe(1)") && has(psrc, "_nemc_iid_cache") && !has(psrc, "traceback.extract_stack") &&
+           has(psrc, "extra_info.json") && has(psrc, "(\\d+)_") &&
            has(psrc, "LoadClientAddonScripts") && has(psrc, "_nemc_detect_plain_item_id") &&
            has(psrc, "._orig = _orig") && !has(psrc, "_hasCocos = False") &&
            !has(psrc, "_nemc_plain_py_patched") && !has(psrc, "_nemc_plain_py_patch_ver") && !has(psrc, "MCSSafaia"));
@@ -335,9 +337,9 @@ void TestOfflineBattleUiAndRuntimeHookScripts() {
     const std::string msrc = ReadFileText(nemc::runtime::StagePlainPyLoaderScript(paths, false, "", 0, true));
     EXPECT(has(msrc, "self._hasCocos = False") && has(msrc, "PauseScreenMgr") && !has(msrc, "_DevPlainPyImporter"));
 
-    // M3 AssetStore default 256 MiB boot LRU + TrimAfterHud() -> kPostHudCacheMaxBytes.
+    // M3 AssetStore default 192 MiB boot LRU + TrimAfterHud() -> kPostHudCacheMaxBytes.
     nemc::byob::ApkAssetStore asset_store;
-    EXPECT(asset_store.cache_max_bytes() == 256ULL * 1024 * 1024);
+    EXPECT(asset_store.cache_max_bytes() == 192ULL * 1024 * 1024);
     asset_store.TrimAfterHud();
     EXPECT(asset_store.cache_max_bytes() == nemc::byob::ApkAssetStore::kPostHudCacheMaxBytes);
 }
@@ -362,6 +364,14 @@ void TestPlainPyAndSafaiaCliFlags() {
     }
     auto s_lan = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--safaia", "192.168.1.20:26600", "--allow-lan"});
     EXPECT(s_lan.ok() && s_lan.value().options.safaia_allow_lan && s_lan.value().options.safaia_port == 26600U);
+    auto ni_def = ParseCliArgs({"nemc-dev-runner", "dev.apk"});
+    auto ni_off = ParseCliArgs({"nemc-dev-runner", "dev.apk", "--no-native-interpose"});
+    auto ni_ld = ParseCliArgs({"nemc-dev-runner", "load", "dev.apk", "--no-native-interpose"});
+    auto ni_bp = ParseCliArgs({"nemc-dev-runner", "boot-probe", "dev.apk", "--no-native-interpose"});
+    EXPECT(ni_def.ok() && ni_def.value().options.enable_native_interpose &&
+           ni_off.ok() && !ni_off.value().options.enable_native_interpose &&
+           ni_ld.ok() && !ni_ld.value().options.enable_native_interpose &&
+           ni_bp.ok() && !ni_bp.value().options.enable_native_interpose);
 }
 
 void TestDynamicCoreScalingAndFastLibm() {
