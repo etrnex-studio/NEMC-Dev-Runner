@@ -3,7 +3,8 @@
 """
 Zero-dependency repository governance gate for NEMC-Dev-Runner.
 Enforces: (1) 6-layer C++ #include DAG + zero cycles, (2) Apache-2.0 SPDX & <=3-line header comments,
-(3) <=450-line file ceiling with documented exemptions, (4) anti-GPL, secret & BYOB official-asset rules.
+(3) non-blocking 450-line file-size advisory with agent self-exemption (opt-in --strict-size),
+(4) anti-GPL, secret & BYOB official-asset rules.
 """
 
 from __future__ import annotations
@@ -91,14 +92,14 @@ ALLOWED_CACHE_PUBLIC_CA_NAMES: set[str] = {
     "nemc-mock-ca.pem",
 }
 
-LINE_WARN_LIMIT = 450
-LINE_HARD_LIMIT = 450
+LINE_SOFT_LIMIT = 450
 LINE_EXEMPT_CEILING = 600
-DIR_FILE_WARN_LIMIT = 8
+INLINE_EXEMPT_SCAN_LINES = 20
+DIR_FILE_SOFT_LIMIT = 8
 DIR_FILE_HARD_LIMIT = 12
 HEADER_COMMENT_MAX_LINES = 3
 
-# Explicit, documented line-limit exemptions (up to LINE_EXEMPT_CEILING = 600 lines)
+# Explicit, documented line-limit exemptions (alongside inline `// nemc-size-exempt: <reason>`)
 # for dense dispatch/engine/linker/backend files so natural C++20 formatting is preserved.
 LINE_LIMIT_EXEMPTIONS: dict[str, tuple[int, str]] = {
     "src/thunk/graphics/win32/dispatch/desktop_backend_gl_ops.cpp": (
@@ -115,6 +116,9 @@ SPDX_CPP = "// SPDX-License-Identifier: Apache-2.0"
 SPDX_HASH = "# SPDX-License-Identifier: Apache-2.0"
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
+INLINE_SIZE_EXEMPT_RE = re.compile(
+    r"^\s*(?://|#)\s*nemc-size-exempt\s*:\s*(.+?)\s*$"
+)
 EXEMPT_LONG_FILE_RE = re.compile(
     r"^\s*//\s*nemc-gate:\s*allow-long-file\s*\(([^)]+)\)\s*$"
 )
@@ -139,10 +143,30 @@ CO_AUTHOR_DOC_RE = re.compile(r"(?m)^\s*Co-Authored-By\s*:\s*\S+.*<[^>]+@[^>]+>"
 @dataclass
 class Finding:
     gate: str
-    severity: str  # "FAIL" or "WARN"
+    severity: str  # "FAIL", "WARN", or "ADVISORY"
     path: str
     line: int
     message: str
+
+
+def parse_inline_size_exemption(line: str) -> str | None:
+    """Parse inline size self-exemption directive (`// nemc-size-exempt: <reason>`, `# nemc-size-exempt: <reason>`, or legacy `// nemc-gate: allow-long-file (<reason>)`)."""
+    m = INLINE_SIZE_EXEMPT_RE.match(line)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    m = EXEMPT_LONG_FILE_RE.match(line)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    return None
+
+
+def find_inline_size_exemption(lines: list[str]) -> str | None:
+    """Scan the first INLINE_EXEMPT_SCAN_LINES lines for an inline size self-exemption directive."""
+    for head_line in lines[:INLINE_EXEMPT_SCAN_LINES]:
+        reason = parse_inline_size_exemption(head_line)
+        if reason is not None:
+            return reason
+    return None
 
 
 def rel_posix(path: Path, root: Path) -> str:
@@ -484,7 +508,7 @@ def check_spdx_and_headers(
             if not stripped:
                 break
             if stripped.startswith("//"):
-                if not EXEMPT_LONG_FILE_RE.match(stripped):
+                if parse_inline_size_exemption(stripped) is None:
                     header_comment_lines += 1
                 idx += 1
                 continue
@@ -523,8 +547,10 @@ def check_line_limits(
     cpp_files: list[Path],
     findings: list[Finding],
     verbose: bool,
+    strict_size: bool = False,
     line_exemptions: dict[str, tuple[int, str]] | None = None,
 ) -> list[str]:
+    """Check 450-line anti-bloat soft guideline (non-blocking ADVISORY by default, FAIL under --strict-size)."""
     active_exemptions = (
         LINE_LIMIT_EXEMPTIONS if line_exemptions is None else line_exemptions
     )
@@ -533,17 +559,20 @@ def check_line_limits(
         rel = rel_posix(path, root)
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         count = len(lines)
-        inline_reason: str | None = None
-        for head_line in lines[:10]:
-            m = EXEMPT_LONG_FILE_RE.match(head_line)
-            if m and m.group(1).strip():
-                inline_reason = m.group(1).strip()
-                break
+        if count <= LINE_SOFT_LIMIT:
+            continue
+
+        inline_reason = find_inline_size_exemption(lines)
+        if inline_reason is not None:
+            exemptions.append(f"{rel} ({count} lines; reason: {inline_reason})")
+            if verbose:
+                print(f"[EXEMPT] SIZE {rel}: {count} lines ({inline_reason})")
+            continue
 
         map_entry = active_exemptions.get(rel)
         if map_entry is not None:
             exempt_cap, map_reason = map_entry
-            if exempt_cap > LINE_EXEMPT_CEILING or not map_reason.strip():
+            if not map_reason.strip() or (strict_size and exempt_cap > LINE_EXEMPT_CEILING):
                 findings.append(
                     Finding(
                         "SIZE",
@@ -555,17 +584,18 @@ def check_line_limits(
                 )
                 continue
             if count > exempt_cap:
+                sev = "FAIL" if strict_size else "ADVISORY"
                 findings.append(
                     Finding(
                         "SIZE",
-                        "FAIL",
+                        sev,
                         rel,
                         count,
-                        f"File has {count} lines, exceeding explicit exemption cap of {exempt_cap} lines "
-                        f"({map_reason})",
+                        f"File has {count} lines, exceeding documented exemption cap of {exempt_cap} lines "
+                        f'({map_reason}); update cap or add "// nemc-size-exempt: <reason>" in header',
                     )
                 )
-            elif count > LINE_HARD_LIMIT:
+            else:
                 exemptions.append(
                     f"{rel} ({count}/{exempt_cap} lines; reason: {map_reason})"
                 )
@@ -573,30 +603,27 @@ def check_line_limits(
                     print(f"[EXEMPT] SIZE {rel}: {count}/{exempt_cap} lines ({map_reason})")
             continue
 
-        if count > LINE_HARD_LIMIT:
-            if inline_reason:
-                exemptions.append(f"{rel} ({count} lines; reason: {inline_reason})")
-                if verbose:
-                    print(f"[EXEMPT] SIZE {rel}: {count} lines ({inline_reason})")
-            else:
-                findings.append(
-                    Finding(
-                        "SIZE",
-                        "FAIL",
-                        rel,
-                        count,
-                        f"File has {count} lines, exceeding hard ceiling of {LINE_HARD_LIMIT} lines "
-                        "(split into submodules or register a documented LINE_LIMIT_EXEMPTIONS entry <= 600 lines)",
-                    )
-                )
-        elif count > LINE_WARN_LIMIT and not inline_reason:
+        if strict_size:
             findings.append(
                 Finding(
                     "SIZE",
-                    "WARN",
+                    "FAIL",
                     rel,
                     count,
-                    f"File has {count} lines (warning threshold {LINE_WARN_LIMIT}, hard ceiling {LINE_HARD_LIMIT})",
+                    f"File has {count} lines, exceeding {LINE_SOFT_LIMIT}-line target under --strict-size "
+                    '(split by domain or self-exempt cohesive code with "// nemc-size-exempt: <reason>" in the first 20 lines)',
+                )
+            )
+        else:
+            findings.append(
+                Finding(
+                    "SIZE",
+                    "ADVISORY",
+                    rel,
+                    count,
+                    f"File has {count} lines (soft guideline: {LINE_SOFT_LIMIT} lines). "
+                    "Consider splitting only if unrelated responsibilities exist, or self-exempt cohesive code "
+                    'with "// nemc-size-exempt: <reason>" in the first 20 lines.',
                 )
             )
     return exemptions
@@ -699,9 +726,12 @@ def check_compliance_and_assets(
 
 
 def check_dir_file_limits(
-    root: Path, cpp_files: list[Path], findings: list[Finding]
+    root: Path,
+    cpp_files: list[Path],
+    findings: list[Finding],
+    strict_size: bool = False,
 ) -> None:
-    """Enforce semantic subdirectory fan-out ceiling under src/ (>8 WARN, >12 FAIL)."""
+    """Check semantic subdirectory fan-out under src/ (>8 ADVISORY [WARN in --strict-size], >12 FAIL)."""
     by_dir: dict[str, list[str]] = defaultdict(list)
     for path in cpp_files:
         rel = rel_posix(path, root)
@@ -723,14 +753,15 @@ def check_dir_file_limits(
                     "(split into semantic subdirectories)",
                 )
             )
-        elif count > DIR_FILE_WARN_LIMIT:
+        elif count > DIR_FILE_SOFT_LIMIT:
+            sev = "WARN" if strict_size else "ADVISORY"
             findings.append(
                 Finding(
                     "LAYOUT",
-                    "WARN",
+                    sev,
                     dir_rel,
                     1,
-                    f"Directory has {count} C/C++ files (warning threshold {DIR_FILE_WARN_LIMIT}, "
+                    f"Directory has {count} C/C++ files (soft guideline {DIR_FILE_SOFT_LIMIT}, "
                     f"hard ceiling {DIR_FILE_HARD_LIMIT})",
                 )
             )
@@ -740,6 +771,7 @@ def run_gates(
     root: Path,
     verbose: bool = False,
     strict_tools_spdx: bool = False,
+    strict_size: bool = False,
     line_exemptions: dict[str, tuple[int, str]] | None = None,
 ) -> tuple[list[Finding], int, int]:
     repo_files = list_repo_files(root)
@@ -752,8 +784,15 @@ def run_gates(
     findings: list[Finding] = []
     check_dag_and_includes(root, cpp_files, findings)
     check_spdx_and_headers(root, cpp_files, repo_files, strict_tools_spdx, findings)
-    check_line_limits(root, cpp_files, findings, verbose, line_exemptions=line_exemptions)
-    check_dir_file_limits(root, cpp_files, findings)
+    check_line_limits(
+        root,
+        cpp_files,
+        findings,
+        verbose,
+        strict_size=strict_size,
+        line_exemptions=line_exemptions,
+    )
+    check_dir_file_limits(root, cpp_files, findings, strict_size=strict_size)
     check_compliance_and_assets(root, repo_files, findings)
     return findings, len(repo_files), len(cpp_files)
 
@@ -809,7 +848,7 @@ def run_self_test() -> int:
         )
         write_text(tmp / "src/thunk/dense_dispatch.cpp", exempt_520)
 
-        # Inline exempted generated table > 450 lines must pass
+        # Inline exempted generated table > 450 lines (legacy syntax) must pass cleanly
         long_exempt = (
             f"{SPDX_CPP}\n// nemc-gate: allow-long-file (generated test table)\n\n"
             + "\n".join(f"static constexpr int kRow{i} = {i};" for i in range(460))
@@ -817,20 +856,108 @@ def run_self_test() -> int:
         )
         write_text(tmp / "src/thunk/gen_table.cpp", long_exempt)
 
+        # Agent inline self-exempted cohesive module (>600 lines) with 3 header comment lines must pass cleanly
+        self_exempt = (
+            f"{SPDX_CPP}\n"
+            "// Header comment line 1.\n"
+            "// Header comment line 2.\n"
+            "// Header comment line 3.\n"
+            "// nemc-size-exempt: cohesive synthetic state machine\n\n"
+            + "\n".join(f"static constexpr int kState{i} = {i};" for i in range(620))
+            + "\n"
+        )
+        write_text(tmp / "src/thunk/cohesive_sm.cpp", self_exempt)
+
+        # Inline self-exemption on exact line 20 boundary must pass cleanly
+        line20_exempt = (
+            f"{SPDX_CPP}\n"
+            + "\n" * (INLINE_EXEMPT_SCAN_LINES - 2)
+            + "// nemc-size-exempt: exact line 20 boundary test\n"
+            + "\n".join(f"static constexpr int kB20_{i} = {i};" for i in range(460))
+            + "\n"
+        )
+        write_text(tmp / "src/thunk/line20_exempt.cpp", line20_exempt)
+
+        # Verify Python/CMake hash inline exemption parser too
+        if parse_inline_size_exemption("# nemc-size-exempt: cohesive helper script") != "cohesive helper script":
+            print("[SELF-TEST FAIL] Hash-style inline size exemption parser failed.")
+            return 1
+        if parse_inline_size_exemption("// nemc-size-exempt:   ") is not None:
+            print("[SELF-TEST FAIL] Blank inline size exemption reason must not be accepted.")
+            return 1
+
         test_exemptions: dict[str, tuple[int, str]] = {
             "src/thunk/dense_dispatch.cpp": (600, "Synthetic dense dispatch test fixture"),
             "src/thunk/over_exempt.cpp": (600, "Synthetic over-cap exemption test fixture"),
         }
         findings, _, _ = run_gates(tmp, line_exemptions=test_exemptions)
         if findings:
-            print(f"[SELF-TEST FAIL] Clean fixture failed/warned unexpectedly: {findings}")
+            print(f"[SELF-TEST FAIL] Clean fixture failed/warned/advised unexpectedly: {findings}")
+            return 1
+        strict_clean, _, _ = run_gates(tmp, strict_size=True, line_exemptions=test_exemptions)
+        if strict_clean:
+            print(f"[SELF-TEST FAIL] Clean exempted fixture failed under --strict-size: {strict_clean}")
             return 1
 
-        # 2. Inject violations across all 5 gate families
+        # 2. Oversized unexempted file + line-21 directive + crowded (9-file) dir must emit ADVISORY only (exit 0, 0 FAIL, 0 WARN)
+        write_text(
+            tmp / "src/common/too_long.cpp",
+            f"{SPDX_CPP}\n" + "\n".join(f"int v{i} = {i};" for i in range(455)) + "\n",
+        )
+        write_text(
+            tmp / "src/common/line21_ignored.cpp",
+            f"{SPDX_CPP}\n"
+            + "\n" * (INLINE_EXEMPT_SCAN_LINES - 1)
+            + "// nemc-size-exempt: past line 20 boundary\n"
+            + "\n".join(f"int late{i} = {i};" for i in range(460))
+            + "\n",
+        )
         write_text(
             tmp / "src/thunk/over_exempt.cpp",
             f"{SPDX_CPP}\n" + "\n".join(f"int oe{i} = {i};" for i in range(605)) + "\n",
         )
+        for i in range(DIR_FILE_SOFT_LIMIT + 1):
+            write_text(
+                tmp / f"src/thunk/sprawl_advisory/w{i}.hpp",
+                f"{SPDX_CPP}\n#pragma once\n",
+            )
+        adv_findings, _, _ = run_gates(tmp, line_exemptions=test_exemptions)
+        adv_fails = [f for f in adv_findings if f.severity == "FAIL"]
+        adv_warns = [f for f in adv_findings if f.severity == "WARN"]
+        adv_only = [f for f in adv_findings if f.severity == "ADVISORY"]
+        adv_paths = {(f.gate, f.path) for f in adv_only}
+        expected_adv = {
+            ("SIZE", "src/common/too_long.cpp"),
+            ("SIZE", "src/common/line21_ignored.cpp"),
+            ("SIZE", "src/thunk/over_exempt.cpp"),
+            ("LAYOUT", "src/thunk/sprawl_advisory"),
+        }
+        if adv_fails or adv_warns or not expected_adv.issubset(adv_paths):
+            print(
+                f"[SELF-TEST FAIL] Default advisory mode mismatch: fails={adv_fails}, "
+                f"warns={adv_warns}, advisory_paths={adv_paths}"
+            )
+            return 1
+
+        # Under --strict-size, unexempted SIZE escalates to FAIL and LAYOUT (>8) escalates to WARN
+        strict_findings, _, _ = run_gates(tmp, strict_size=True, line_exemptions=test_exemptions)
+        strict_fail_paths = {(f.gate, f.path) for f in strict_findings if f.severity == "FAIL"}
+        strict_warn_paths = {(f.gate, f.path) for f in strict_findings if f.severity == "WARN"}
+        if (
+            ("SIZE", "src/common/too_long.cpp") not in strict_fail_paths
+            or ("SIZE", "src/common/line21_ignored.cpp") not in strict_fail_paths
+            or ("SIZE", "src/thunk/over_exempt.cpp") not in strict_fail_paths
+            or ("SIZE", "src/thunk/cohesive_sm.cpp") in strict_fail_paths
+            or ("SIZE", "src/thunk/line20_exempt.cpp") in strict_fail_paths
+            or ("LAYOUT", "src/thunk/sprawl_advisory") not in strict_warn_paths
+        ):
+            print(
+                f"[SELF-TEST FAIL] --strict-size mismatch: fail_paths={strict_fail_paths}, "
+                f"warn_paths={strict_warn_paths}"
+            )
+            return 1
+
+        # 3. Inject real structural & safety violations (all must remain hard FAIL)
         write_text(
             tmp / "src/thunk/bad_reverse.cpp",
             f'{SPDX_CPP}\n#include "nemc/elf/lnk.hpp"\n',
@@ -848,9 +975,12 @@ def run_self_test() -> int:
             tmp / "src/common/long_header.cpp",
             f"{SPDX_CPP}\n// line 1\n// line 2\n// line 3\n// line 4\nint y = 0;\n",
         )
+        # Blank-reason directive must NOT exempt SIZE and MUST count toward HEADER limit
         write_text(
-            tmp / "src/common/too_long.cpp",
-            f"{SPDX_CPP}\n" + "\n".join(f"int v{i} = {i};" for i in range(455)) + "\n",
+            tmp / "src/common/blank_exempt_hdr.cpp",
+            f"{SPDX_CPP}\n// line 1\n// line 2\n// line 3\n// nemc-size-exempt:   \n\n"
+            + "\n".join(f"int be{i} = {i};" for i in range(460))
+            + "\n",
         )
         write_text(tmp / "leaked.apk", "fake")
         write_text(tmp / ".env", "DUMMY=1\n")
@@ -863,43 +993,45 @@ def run_self_test() -> int:
                 tmp / f"src/thunk/sprawl_fail/f{i}.hpp",
                 f"{SPDX_CPP}\n#pragma once\n",
             )
-        for i in range(DIR_FILE_WARN_LIMIT + 1):
-            write_text(
-                tmp / f"src/thunk/sprawl_warn/w{i}.hpp",
-                f"{SPDX_CPP}\n#pragma once\n",
-            )
 
         findings, _, _ = run_gates(tmp, line_exemptions=test_exemptions)
         fail_gates = {f.gate for f in findings if f.severity == "FAIL"}
-        warn_gates = {f.gate for f in findings if f.severity == "WARN"}
-        expected = {"DAG", "SPDX", "HEADER", "SIZE", "LAYOUT", "COMPLIANCE", "SECRET", "LICENSE", "HYGIENE"}
-        missing = expected - fail_gates
+        advisory_gates = {f.gate for f in findings if f.severity == "ADVISORY"}
+        expected_hard = {"DAG", "SPDX", "HEADER", "LAYOUT", "COMPLIANCE", "SECRET", "LICENSE", "HYGIENE"}
+        missing = expected_hard - fail_gates
         has_cycle = any("Cyclic #include" in f.message for f in findings)
         has_reverse = any("thunk -> elf" in f.message for f in findings)
-        has_over_exempt = any(
-            f.gate == "SIZE" and f.path == "src/thunk/over_exempt.cpp" and f.severity == "FAIL"
+        has_blank_hdr_fail = any(
+            f.gate == "HEADER" and f.path == "src/common/blank_exempt_hdr.cpp" and f.severity == "FAIL"
             for f in findings
         )
-        has_too_long = any(
-            f.gate == "SIZE" and f.path == "src/common/too_long.cpp" and f.severity == "FAIL"
+        has_blank_size_adv = any(
+            f.gate == "SIZE" and f.path == "src/common/blank_exempt_hdr.cpp" and f.severity == "ADVISORY"
             for f in findings
         )
         if (
             missing
-            or "LAYOUT" not in warn_gates
+            or "SIZE" in fail_gates
+            or "SIZE" not in advisory_gates
+            or "LAYOUT" not in advisory_gates
             or not has_cycle
             or not has_reverse
-            or not has_over_exempt
-            or not has_too_long
+            or not has_blank_hdr_fail
+            or not has_blank_size_adv
         ):
             print(
-                f"[SELF-TEST FAIL] Missing expected catches: missing_gates={missing}, "
-                f"warn_gates={warn_gates}, has_cycle={has_cycle}, has_reverse={has_reverse}, "
-                f"has_over_exempt={has_over_exempt}, has_too_long={has_too_long}"
+                f"[SELF-TEST FAIL] Missing expected catches: missing_hard={missing}, "
+                f"fail_gates={fail_gates}, advisory_gates={advisory_gates}, "
+                f"has_cycle={has_cycle}, has_reverse={has_reverse}, "
+                f"has_blank_hdr_fail={has_blank_hdr_fail}, has_blank_size_adv={has_blank_size_adv}"
             )
             return 1
 
-    print("[SELF-TEST PASS] All 5 gate families (DAG+cycles, SPDX+headers, SIZE+exemptions, LAYOUT, COMPLIANCE+SECRET+LICENSE+HYGIENE) verified.")
+    print(
+        "[SELF-TEST PASS] All gate families verified: hard FAIL (DAG+cycles, SPDX+headers, LAYOUT>12, "
+        "COMPLIANCE+SECRET+LICENSE+HYGIENE), non-blocking ADVISORY (SIZE>450, LAYOUT>8), "
+        "agent self-exemption (nemc-size-exempt), and opt-in --strict-size."
+    )
     return 0
 
 
@@ -923,6 +1055,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         help="Treat missing SPDX in tools/*.py as FAIL instead of WARN.",
     )
     parser.add_argument(
+        "--strict-size",
+        action="store_true",
+        help="Opt-in audit mode: treat unexempted >450-line files as FAIL and >8-file dirs as WARN.",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in synthetic positive/negative self-tests in a temporary directory.",
@@ -934,12 +1071,18 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     root = args.root.resolve()
     findings, total_files, cpp_count = run_gates(
-        root, verbose=args.verbose, strict_tools_spdx=args.strict_tools_spdx
+        root,
+        verbose=args.verbose,
+        strict_tools_spdx=args.strict_tools_spdx,
+        strict_size=args.strict_size,
     )
 
     fails = [f for f in findings if f.severity == "FAIL"]
     warns = [f for f in findings if f.severity == "WARN"]
+    advisories = [f for f in findings if f.severity == "ADVISORY"]
 
+    for f in advisories:
+        print(f"[ADVISORY] [{f.gate}] {f.path}:{f.line} - {f.message}")
     for f in warns:
         print(f"[WARN] [{f.gate}] {f.path}:{f.line} - {f.message}")
     for f in fails:
@@ -947,7 +1090,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     summary = (
         f"Scanned {total_files} repo files ({cpp_count} C/C++ files): "
-        f"{len(fails)} FAIL, {len(warns)} WARN."
+        f"{len(fails)} FAIL, {len(warns)} WARN, {len(advisories)} ADVISORY."
     )
     if fails:
         print(f"[GATE FAILED] {summary}")

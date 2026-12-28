@@ -6,7 +6,7 @@
 
 - **目录即边界**：每个层次只通过 `include/nemc/<layer>/` 暴露公开头文件；跨层内部实现完全私有化。
 - **严格单向 6 层 DAG**：禁止反向包含、禁止未授权跨同层包含、禁止任意文件级或层级循环依赖。
-- **规则交由工具把关**：所有 `#include` 依赖边界、循环检测、SPDX 头与文件行数上限均由 `python tools/check_repo_gates.py` 自动拦截。
+- **规则交由工具把关**：所有 `#include` 依赖边界、循环检测、SPDX 头与合规红线均由 `python tools/check_repo_gates.py` 自动拦截；450 行文件规模与单目录 >8 文件以非阻塞 `[ADVISORY]` 提醒把关并支持文件头自豁免。
 
 ## 2. 六层依赖 DAG 总览
 
@@ -98,7 +98,7 @@ NEMC-Dev-Runner/
 │  │                              font_rasterizer.hpp（IFontRasterizer DirectWrite 灰度/GDI/无头字形光栅器）、
 │  │                              graphics_backend.hpp（IGraphicsBackend、着色器缓存、指针捕获、按需 IME 开关、大厅限频与字体 Mipmap）、
 │  │                              graphics_types.hpp、glsl_translator.hpp（GLSL ES 1.00/3.00 → Desktop GLSL 3.30 Core 翻译）
-│  ├─ elf/                        L2：elf64.hpp、linker.hpp
+│  ├─ elf/                        L2：elf64.hpp、linker.hpp（支持 SetNativeInterposeEnabled 原生插桩开关）
 │  ├─ jni/                        L3：fake_jvm.hpp（233 槽位 JNI 1.6、双路文本框/剪贴板/Cocos 弹窗态与无锁热路径）、lobby_bridge.hpp（ILauncherBridge）、
 │  │                              main_activity_bridge.hpp（支持 NativeKbMouse/TouchEmulation、5 参数 nativeSetTextboxText 与 SdkCallback 解析）
 │  ├─ jit/                        L3：cpu_backend.hpp（继承 IGuestCallbackInvoker）、dynarmic_backend.hpp
@@ -111,7 +111,7 @@ NEMC-Dev-Runner/
 │  │                              log.cpp、mock_proxy_config.cpp、process_memory.cpp、profile_store.cpp
 │  ├─ mem/                        fastmem_arena.cpp、fastmem_os_ops.hpp、fastmem_snapshot.hpp
 │  ├─ byob/                       apk_extractor.cpp、apk_asset_store.cpp、asset_lru_cache.hpp、asset_prewarm.hpp、
-│  │  │                           elf_needed_scan.hpp、silent_audio.hpp
+│  │  │                           elf_needed_scan.hpp、extract_stamp.hpp、silent_audio.hpp
 │  │  └─ zip/                     inflate.hpp、inflate.cpp（RFC 1951 DEFLATE 解压）、zip_reader.hpp、zip_reader.cpp（ZIP64 中央目录解析）
 │  ├─ thunk/                      thunk_table.cpp、bionic_shim.cpp、android_ndk_shim.cpp
 │  │  ├─ arm64_inline/            arm64_asm.hpp、inline_gl.hpp（PIC GL 影页）、inline_heap.hpp（46-bin TLS 堆）、
@@ -159,7 +159,7 @@ NEMC-Dev-Runner/
 │  │     │     └─ atlas/          ui_font_mipmap.hpp（DynamicTextTexture 动态 UI 字体图集自动 Mipmap 与 LOD Bias）
 │  │     └─ thunks/               egl_gles_thunk.cpp、egl_gles_thunk.hpp、gles_thunk_state.hpp、
 │  │                              gles_shader_thunk.cpp、gles_draw_thunk.cpp、gles_ext_thunk.hpp、gles_3d_thunk.hpp
-│  ├─ elf/                        elf64.cpp、linker.cpp、linker_reloc.hpp、linker_reloc.cpp、linker_symtab.hpp（实现 IAddressSymbolizer 实时地址符号化）
+│  ├─ elf/                        elf64.cpp、linker.cpp、linker_preload.hpp、linker_reloc.hpp、linker_reloc.cpp、linker_symtab.hpp（实现 IAddressSymbolizer 实时地址符号化）
 │  ├─ jni/                        L3 JNI 按子域拆分：
 │  │  ├─ jvm/                     fake_jvm.cpp、fake_jvm_internal.hpp、jni_env_methods.cpp、jni_env_fields.cpp、
 │  │  │                           jni_env_arrays_strings.cpp（UTF-8↔UTF-16 JNI 字符串）、jni_input_events.cpp、jni_security.cpp、jni_rsa_verify.hpp
@@ -199,7 +199,7 @@ NEMC-Dev-Runner/
 
 - **共享缓存与实例配置解耦**：`--cache <dir>` 仅保存只读/派生共享产物（`apks/<stem>_<crc8>/lib/arm64-v8a/*.so`、`vanilla.mcp` 硬链接源、`shader_cache/`、`jit_cache/` 默认启用且可用 `--no-jit-cache` 关闭）；可写用户数据按实例严格隔离至 `--data-dir <dir>`、`--profile <name>`（默认 `<cache>/profiles/default`）或退出自动清理的 `--ephemeral` 临时沙箱。每个配置目录通过 `<profile>/profile.json` 原子持久化固定 `device_seed`，迁移或重命名目录不改变设备身份；`SharedPreferences` 原子落盘于 `<profile>/shared_prefs/*.json`。
 - **零宿主机盘符泄漏**：所有 Guest 可见边界（`MainActivityBridge`、`AppPlatform`、`java/io/File`、`realpath` 与 `nativeJsCall` Python `execfile` 参数）一律只传递纯 Android Linux POSIX 虚拟路径（`/data/user/0/com.netease.x19/files`、`/storage/emulated/0/Android/data/com.netease.x19/files`、`.../obb/...`、`.../cache`、`/data/local/tmp`），由 `bionic_path_resolver.hpp` 的单一真源最长前缀挂载表在 `SandboxFs` 内部转换为受限宿主机路径并严守 `..` 越界拒绝。
-- **关键运行开关**：支持省略 `run` 子命令直传 `<apk>` 且默认 `direct` 模式 + 1280×720 交互窗口（`--headless` 切换为 3 帧 / 8000 ms 无头 CI）；支持 `--mode <direct|proxy|skip-lobby>`、`--skip-lobby`（等价 `skip-lobby`）、`--world [name_or_id]` / `--new-world [name]`（未显式指定模式时自动切离线 `skip-lobby`，同名或同目录 ID 存档优先重进）、`--world-config <file|json>`（JSON/JSONC 文件或内联对象自定义世界创建参数，非法/未知字段告警并安全回退）、`--mod <path>`（可重复，零拷贝只读挂载本地模组包，隐式启用 `--plain-py` 并在未指定模式/世界时默认离线进档与纯离线暂停菜单模组设置）、`--proxy [host:port]` 自动切换 `proxy` 模式（默认 `127.0.0.1:18888`，未传 `--ca-cert` 时依次读取 `NEMC_CA_CERT` 或从本地代理自动发现 `/ca.crt`）、`--allow-lan`、`--safaia [host:port]`（全模式可选回环 Safaia 调试 IPC）、`--plain-py`（首次进档原生加载明文 `.py` 行为包）、`--no-watermark`（全模式可选隐藏开发水印），以及 `--data-dir <dir>`、`--profile <name>`、`--ephemeral`、`--no-jit-cache`、`--no-font-mipmaps`、`--no-audio`、`--lobby-fps-cap <N>`、`--ingame-ui` 与 `--show-update-ui`。
+- **关键运行开关**：支持省略 `run` 子命令直传 `<apk>` 且默认 `direct` 模式 + 1280×720 交互窗口（`--headless` 切换为 3 帧 / 8000 ms 无头 CI）；支持 `--mode <direct|proxy|skip-lobby>`、`--skip-lobby`（等价 `skip-lobby`）、`--world [name_or_id]` / `--new-world [name]`（未显式指定模式时自动切离线 `skip-lobby`，同名或同目录 ID 存档优先重进）、`--world-config <file|json>`（JSON/JSONC 文件或内联对象自定义世界创建参数，非法/未知字段告警并安全回退）、`--mod <path>`（可重复，零拷贝只读挂载本地模组包，隐式启用 `--plain-py` 并在未指定模式/世界时默认离线进档与纯离线暂停菜单模组设置）、`--proxy [host:port]` 自动切换 `proxy` 模式（默认 `127.0.0.1:18888`，未传 `--ca-cert` 时依次读取 `NEMC_CA_CERT` 或从本地代理自动发现 `/ca.crt`）、`--allow-lan`、`--safaia [host:port]`（全模式可选回环 Safaia 调试 IPC）、`--plain-py`（首次进档原生加载明文 `.py` 行为包）、`--no-watermark`（全模式可选隐藏开发水印），以及 `--data-dir <dir>`、`--profile <name>`、`--ephemeral`、`--no-jit-cache`、`--no-native-interpose`（禁用宿主原生 x64 插桩与 `libminecraftpe.so` 8 字节序言热补丁，一键回退至纯 Guest ARM64 执行排障）、`--no-font-mipmaps`、`--no-audio`、`--lobby-fps-cap <N>`、`--ingame-ui` 与 `--show-update-ui`。
 
 ### 3.2 目录拆分与头文件隐私规则
 

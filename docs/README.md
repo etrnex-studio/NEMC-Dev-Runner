@@ -14,6 +14,7 @@
 - [分层架构与目录编排](architecture/overview.md) — 6 层依赖 DAG（`L0` → `L5`）、子模块组织、头文件隔离规则与运行期数据流。
 - [原生键鼠输入、光标锁定与可热切换输入架构](architecture/input-and-pointer-capture.md) — `MainActivity.lockCursor/unlockCursor`、Win32 Raw Input、`SOURCE_MOUSE_RELATIVE` 与输入模式切换。
 - [启动模式与 `CocosUI` 架构](architecture/launch-modes-and-cocos-ui.md) — 直连模式、纯离线 `CocosUI` 模式与严格 Fail-Closed 的本地代理大厅模式。
+- [客体符号拦截清单与 ABI 契约](architecture/symbol-interposition.md) — `libminecraftpe.so`、`libc++_shared.so` 与零陷阱内联 ARM64 符号来源、函数签名契约及防漂移维护规范。
 
 ## 工程与合规规范
 

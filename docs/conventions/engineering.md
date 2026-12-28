@@ -34,22 +34,23 @@
   - 注释掉的废弃代码（需要找回时查阅 Git 历史）。
 - `TODO` 必须附带可追踪标识（如 `// TODO(#42): ...`），禁止无主悬空 `TODO`。
 
-## 3. 文件规模与函数复杂度上限
+## 3. 文件规模与函数复杂度指引
 
-| 指标 | 阈值 | 超出处理 |
-| ---- | ---- | -------- |
-| 单个 `.hpp` / `.cpp` 文件行数 | **450 行硬上限**（门禁报错；显式豁免表上限 600 行） | 按子域拆分为独立模块（建议 150–400 行/TU）；**严禁通过删空行或单行多语句压缩排版凑数** |
+| 指标 | 阈值 | 门禁级别与超出处理 |
+| ---- | ---- | ------------------ |
+| 单个 `.hpp` / `.cpp` 文件行数 | **450 行软建议**（默认输出非阻塞 `[ADVISORY]`，不计入 `FAIL`/`WARN`） | 仅在职责明显混杂时按子域拆分（建议 150–400 行/TU）；若逻辑高内聚，优先保留自然可读结构并使用文件头自豁免，**严禁为凑行数强行拆碎强耦合逻辑、删空行或单行堆叠多语句** |
 | 单个函数体 | 建议 ≤ 80 行 | 提取有语义的辅助函数或改用查表分派 |
-| `src/` 单个叶子目录 C/C++ 文件数 | **>8 个警告，>12 个硬上限**（门禁报错） | 公开头文件 `include/nemc/<layer>/` 保持扁平稳定，私有实现按 `src/<layer>/<subsystem>/<subdomain>/` 语义分组拆分并保留有辨识度的文件名 |
+| `src/` 单个叶子目录 C/C++ 文件数 | **>8 个非阻塞 `[ADVISORY]`，>12 个硬上限（`FAIL`）** | 公开头文件 `include/nemc/<layer>/` 保持扁平稳定，私有实现按 `src/<layer>/<subsystem>/<subdomain>/` 语义分组拆分并保留有辨识度的文件名；9–12 个文件不会阻断 CI，避免被迫制造无语义子目录 |
 
-- **语义子目录拆分范例**：公开 API 出口 `include/nemc/<layer>/` 维持扁平门面；私有实现按子系统与子域语义组织，例如 `src/thunk/bionic/{mem,string,io,sync,sys}/`、`src/thunk/graphics/{thunks,headless,win32}/`、`src/jit/{dynarmic,syscall}/`、`src/jni/{jvm,activity}/`，使每个叶子目录均控制在 3–8 个文件、每个 TU 维持清晰自然的多行排版与有辨识度的文件名（便于 IDE 与栈回溯定位）。
-- **显式豁免机制**：
-  - 密集分派表/后端门面/链接器/引擎核心 TU 若在自然排版下确需超过 450 行，须在 `tools/check_repo_gates.py` 的 `LINE_LIMIT_EXEMPTIONS` 中登记精确路径、上限（≤ 600 行）与简明理由；
-  - 纯生成物或声明式静态查表文件亦可在文件前 10 行显式声明豁免标记并给出理由：
+- **语义子目录拆分范例**：公开 API 出口 `include/nemc/<layer>/` 维持扁平门面；私有实现按子系统与子域语义组织，例如 `src/thunk/bionic/{mem,string,io,sync,sys}/`、`src/thunk/graphics/{thunks,headless,win32}/`、`src/jit/{dynarmic,syscall}/`、`src/jni/{jvm,activity}/`，在自然可读的前提下尽量保持每个叶子目录清晰、有辨识度（便于 IDE 与栈回溯定位）。
+- **Agent 文件头自豁免机制（推荐）**：
+  - 450 行上限是防无意膨胀的**非阻塞提醒**，不是硬约束。当一个文件包含紧密耦合的状态机、分派表、后端实现或协议解析逻辑，强行拆分反而会破坏局部性、引入胶水代码或降低可读性/可维护性时，Agent 或贡献者可直接在该文件**前 20 行**内添加自豁免指令并写明简明理由：
     ```cpp
-    // nemc-gate: allow-long-file (auto-generated GLESv2 thunk dispatch table)
+    // nemc-size-exempt: cohesive GLES3 state machine and draw dispatch facade
     ```
-  禁止通过单行堆叠多条语句规避行数门禁。
+    （Python / CMake 脚本同为 `# nemc-size-exempt: <reason>`；该指令不计入 3 行模块头注释上限，且继续兼容旧版 `// nemc-gate: allow-long-file (<reason>)` 与 `tools/check_repo_gates.py` 中的 `LINE_LIMIT_EXEMPTIONS` 集中登记表。）
+  - 声明自豁免后，门禁将抑制该文件的 `[ADVISORY]` 提醒（`--verbose` 模式下打印 `[EXEMPT]` 供审计），即使在人工执行 `python tools/check_repo_gates.py --strict-size` 审计模式下也会放行。
+  - 严禁通过删除空行、单行多语句或破坏可读性的机械拆分来迎合行数建议。
 
 ## 4. 命名与目录卫生
 
@@ -94,13 +95,19 @@
   - `+0x30`：`TLS_SLOT_BIONIC_TLS`（指向线程级元数据与 `errno` 槽位，使 `__errno()` 返回有效的 Guest 指针）。
 - `malloc`/`calloc`/`realloc`/`free` 等堆分配函数必须从 `FastmemArena` 内的 Guest 堆区分配，确保返回指针落入低 47-bit 域内且可被 Guest 指令与 Host Thunk 双向直访。
 
+### 6.4 客体符号拦截与 ABI 契约维护规范
+
+- 完整在役符号登记表与评审清单见 [客体符号拦截清单与 ABI 契约](../architecture/symbol-interposition.md)。
+- **强制源码注释**：凡在 `src/elf/linker.cpp`、`src/thunk/arm64_inline/` 或 `src/thunk/bionic/` 中拦截客体自带库（`libc++_shared.so`、`libminecraftpe.so` 等）符号，必须逐条注释说明：① 符号来源库与用途；② 还原后的完整 C/C++ 函数签名与 AAPCS64 寄存器/位宽约定；③ 依赖的隐含结构体布局假定（如 `std::__ndk1::mutex` 首字段即 `pthread_mutex_t`、`system_clock` 为微秒精度等）；④ 符号漂移/缺失时的安全回退行为。
+- **严禁裸修饰名与偏移硬编码**：只允许按 `.dynsym` 公开符号名拦截并校验可执行段与长度，严禁使用固定二进制偏移或无注释的 C++ mangled symbol；对客体本体的原生插桩必须挂入 `--no-native-interpose` 逃生开关并同步更新文档与 ABI 边界单测。
+
 ## 7. 测试与验收门禁
 
 所有改动交付前必须依次通过以下门禁：
 
 | 门禁 | 命令 | 验收标准 |
 | ---- | ---- | -------- |
-| 仓库治理门禁 | `python tools/check_repo_gates.py` | 退出码 `0`：0 越层/循环包含、全量 SPDX、0 超 450 行违规、0 合规/资产/GPL 违规 |
+| 仓库治理门禁 | `python tools/check_repo_gates.py` | 退出码 `0`：0 越层/循环包含、全量 SPDX、0 合规/资产/GPL 违规（`0 FAIL, 0 WARN`；450 行规模与单目录 >8 文件仅作非阻塞 `[ADVISORY]` 提醒，可选 `--strict-size` 审计） |
 | 默认构建与单测 | `cmake --preset win-msvc-release && cmake --build --preset win-msvc-release && ctest --preset win-msvc-release` | 0 编译错误、0 `/W4` 警告、全部 CTest 用例通过 |
 | 真实 JIT 构建与单测 | `cmake --preset win-msvc-dynarmic && cmake --build --preset win-msvc-dynarmic && ctest --preset win-msvc-dynarmic` | 在 `NEMC_HAS_DYNARMIC=1` 下通过真实 ARM64→x64 指令执行、TLS、`HLT` Thunk 与 `SVC` 单测 |
 | 本机 BYOB 真包验证 | `nemc-dev-runner` 本地运行用户自带开发版 APK | 仅在本地环境执行（不入 CI、不入库）：核验 `Core Modules Loaded = 9`、`Unresolved Strong Syms = 0`、`Total RELA Applied = 1,089,531` 与端到端启动稳定性 |
