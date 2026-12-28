@@ -33,6 +33,10 @@ struct UiTexFixMockGl {
     static inline std::int32_t pack_row = 0, pack_srow = 0, pack_spx = 0, pack_align = 4;
     static inline bool pack_clean_during_readback = false;
     static inline std::uint32_t del_tex_calls = 0;
+    static inline std::atomic<std::uint32_t> del_fbo_calls{0U};
+    static inline std::atomic<DWORD> last_del_fbo_tid{0U};
+    static inline std::atomic<std::uint32_t> del_vao_calls{0U};
+    static inline std::atomic<std::uint32_t> del_query_calls{0U};
     static inline bool pbo_was_unbound_during_upload = false;
     static inline std::array<std::uint8_t, 16> pbo_bytes{};
     static inline std::vector<std::uint8_t> mock_tex_rgba;
@@ -44,6 +48,10 @@ struct UiTexFixMockGl {
         bind_calls.store(0U, std::memory_order_relaxed);
         mip_gens = 0; max_lvl_calls = 0; last_max_lvl = -1;
         tex_image_calls = 0; comp_sub_calls = 0; del_tex_calls = 0;
+        del_fbo_calls.store(0U, std::memory_order_relaxed);
+        last_del_fbo_tid.store(0U, std::memory_order_relaxed);
+        del_vao_calls.store(0U, std::memory_order_relaxed);
+        del_query_calls.store(0U, std::memory_order_relaxed);
         last_sub_x = last_sub_y = last_sub_w = last_sub_h = -1;
         cur_pbo_host = 0; cur_pack_pbo_host = 0; pbo_was_unbound_during_upload = false;
         pack_row = pack_srow = pack_spx = 0; pack_align = 4; pack_clean_during_readback = false;
@@ -57,6 +65,16 @@ struct UiTexFixMockGl {
     }
     static void __stdcall DeleteTextures(std::int32_t n, const std::uint32_t*) noexcept {
         del_tex_calls += static_cast<std::uint32_t>(n > 0 ? n : 0);
+    }
+    static void __stdcall DeleteFramebuffers(std::int32_t n, const std::uint32_t*) noexcept {
+        del_fbo_calls.fetch_add(static_cast<std::uint32_t>(n > 0 ? n : 0), std::memory_order_relaxed);
+        last_del_fbo_tid.store(::GetCurrentThreadId(), std::memory_order_relaxed);
+    }
+    static void __stdcall DeleteVertexArrays(std::int32_t n, const std::uint32_t*) noexcept {
+        del_vao_calls.fetch_add(static_cast<std::uint32_t>(n > 0 ? n : 0), std::memory_order_relaxed);
+    }
+    static void __stdcall DeleteQueries(std::int32_t n, const std::uint32_t*) noexcept {
+        del_query_calls.fetch_add(static_cast<std::uint32_t>(n > 0 ? n : 0), std::memory_order_relaxed);
     }
     static void __stdcall BindTexture(std::uint32_t, std::uint32_t) noexcept {
         bind_calls.fetch_add(1U, std::memory_order_relaxed);
@@ -286,6 +304,48 @@ inline bool VerifyCubemapTargetAndContextRebindAndSecondarySafety() {
     b.SetContextBoundLocked(true, 3ULL);
     b.DrainDeferredDeletes();
     if (UiTexFixMockGl::del_tex_calls == 0U || b.FindObject(GlObjectKind::Texture, deferred_tex) != 0U) return false;
+
+    // 7. Non-shared GL container objects (FBO/VAO/Query) deleted on a secondary context MUST delete
+    //    immediately on the secondary thread instead of being deferred onto the primary context.
+    b.fwd.glGenFramebuffers = &UiTexFixMockGl::GenTextures;
+    b.fwd.glDeleteFramebuffers = &UiTexFixMockGl::DeleteFramebuffers;
+    b.fwd.glGenVertexArrays = &UiTexFixMockGl::GenTextures;
+    b.fwd.glDeleteVertexArrays = &UiTexFixMockGl::DeleteVertexArrays;
+    b.fwd.ext.glGenQueries = &UiTexFixMockGl::GenTextures;
+    b.fwd.ext.glDeleteQueries = &UiTexFixMockGl::DeleteQueries;
+    DWORD sec_tid_seen = 0;
+    bool sec_nonshared_ok = false;
+    std::thread sec_del_thread([&]() {
+        sec_tid_seen = ::GetCurrentThreadId();
+        if (!b.secondary_ctx.Register(sec_tid_seen)) return;
+        const std::uint32_t fbo = 901U, vao = 902U, qry = 903U;
+        b.GenObjects(GlObjectKind::Framebuffer, 1, &fbo);
+        b.GenObjects(GlObjectKind::VertexArray, 1, &vao);
+        b.GenObjects(GlObjectKind::Query, 1, &qry);
+        b.DeleteObjects(GlObjectKind::Framebuffer, 1, &fbo);
+        b.DeleteObjects(GlObjectKind::VertexArray, 1, &vao);
+        b.DeleteObjects(GlObjectKind::Query, 1, &qry);
+        sec_nonshared_ok = (b.FindObject(GlObjectKind::Framebuffer, fbo) == 0U &&
+                            b.FindObject(GlObjectKind::VertexArray, vao) == 0U &&
+                            b.FindObject(GlObjectKind::Query, qry) == 0U);
+        // Simulate secondary thread exit via DetachGate (verifies P1 #11 lifetime-safe unregister).
+        if (auto gate = b.secondary_ctx.GetDetachGate().lock()) gate->UnregisterIfAlive(sec_tid_seen);
+    });
+    sec_del_thread.join();
+    if (!sec_nonshared_ok || b.secondary_ctx.BoundCount() != 0U ||
+        UiTexFixMockGl::del_fbo_calls.load() != 1U ||
+        UiTexFixMockGl::last_del_fbo_tid.load() != sec_tid_seen ||
+        UiTexFixMockGl::del_vao_calls.load() != 1U ||
+        UiTexFixMockGl::del_query_calls.load() != 1U) {
+        return false;
+    }
+    // Draining primary deferred deletes must NOT emit any extra FBO/VAO/Query deletes.
+    b.DrainDeferredDeletes();
+    if (UiTexFixMockGl::del_fbo_calls.load() != 1U || UiTexFixMockGl::del_vao_calls.load() != 1U ||
+        UiTexFixMockGl::del_query_calls.load() != 1U) {
+        return false;
+    }
+
     b.SetContextBoundLocked(false, 3ULL);
     return true;
 }

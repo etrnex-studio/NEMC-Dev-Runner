@@ -364,18 +364,23 @@ struct Win32SurfaceWindow {
     }
 
     void Destroy() noexcept {
-        if (hwnd && !IsUiThread()) {
-            const HWND h = hwnd;
-            pointer_capture.SetDesiredCapture(false);
-            open.store(false, std::memory_order_release);
-            // Detach GWLP_USERDATA before posting WM_CLOSE so WndProc destroys h without touching self.
-            ::SetWindowLongPtrW(h, GWLP_USERDATA, 0);
-            hwnd = nullptr;
-            hdc = nullptr;
-            ui_thread_id = 0;
-            (void)::ShowWindowAsync(h, SW_HIDE);
-            (void)::PostMessageW(h, WM_CLOSE, 0, 0);
-            return;
+        if (hwnd) {
+            const DWORD win_tid = ::GetWindowThreadProcessId(hwnd, nullptr);
+            const bool on_win_thread = IsUiThread() || (win_tid != 0 && win_tid == ::GetCurrentThreadId());
+            if (!on_win_thread) {
+                const HWND h = hwnd;
+                pointer_capture.SetDesiredCapture(false);
+                open.store(false, std::memory_order_release);
+                // Detach GWLP_USERDATA then send synchronous WM_CLOSE so any in-flight WndProc finishes
+                // before clearing hwnd/hdc/ui_thread_id or returning to ~Win32SurfaceWindow().
+                ::SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+                (void)::ShowWindowAsync(h, SW_HIDE);
+                if (::IsWindow(h)) (void)::SendMessageW(h, WM_CLOSE, 0, 0);
+                hwnd = nullptr;
+                hdc = nullptr;
+                ui_thread_id = 0;
+                return;
+            }
         }
         pointer_capture.ForceReleaseOnUiThread();
         if (hdc && hwnd) ::ReleaseDC(hwnd, hdc);

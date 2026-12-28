@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Async persistent shader program binary cache with RAM preload, 128-bit key hashing & CRC32.
 // Bounded background EcoQoS writer queue deduplicates keys and flushes cleanly on Shutdown().
+// nemc-size-exempt: Cohesive async shader binary cache with RAM preload, CRC32 & post-HUD RAM eviction.
 #pragma once
 
 #include "nemc/common/atomic_file.hpp"
@@ -50,6 +51,7 @@ public:
         has_warm_entries_ = false;
         preload_complete_ = false;
         ram_cache_overflowed_ = false;
+        ram_evicted_post_hud_ = false;
         ram_cache_.clear(); ram_bytes_ = 0;
         disk_fallback_reads_.store(0, std::memory_order_relaxed);
         if (cache_dir_.empty()) return;
@@ -123,19 +125,53 @@ public:
         }
     }
 
+    // Evicts preloaded RAM copies post-HUD; rare late lookups fall back cleanly to disk files.
+    void ClearRamCache() noexcept {
+        preload_cancel_.store(true, std::memory_order_release);
+        std::lock_guard lk(mu_);
+        preload_complete_ = false;
+        ram_cache_overflowed_ = false;
+        ram_evicted_post_hud_ = true;
+        if (pending_.empty() && active_write_key_.empty()) {
+            RamCacheMap{}.swap(ram_cache_);
+            ram_bytes_ = 0;
+            return;
+        }
+        auto is_in_flight = [&](const std::string& k) noexcept {
+            if (!active_write_key_.empty() && active_write_key_ == k) return true;
+            for (const auto& j : pending_) {
+                if (j.key == k) return true;
+            }
+            return false;
+        };
+        for (auto it = ram_cache_.begin(); it != ram_cache_.end(); ) {
+            if (is_in_flight(it->first)) {
+                ++it;
+            } else {
+                ram_bytes_ -= it->second.bytes.size();
+                it = ram_cache_.erase(it);
+            }
+        }
+        if (ram_cache_.empty()) {
+            RamCacheMap{}.swap(ram_cache_);
+            ram_bytes_ = 0;
+        }
+    }
+
     [[nodiscard]] bool IsEnabled() const noexcept { std::lock_guard lk(mu_); return !cache_dir_.empty(); }
     [[nodiscard]] bool IsWarm() const noexcept { std::lock_guard lk(mu_); return !cache_dir_.empty() && has_warm_entries_; }
     [[nodiscard]] bool IsPreloadComplete() const noexcept { std::lock_guard lk(mu_); return preload_complete_; }
     [[nodiscard]] std::uint64_t DiskFallbackReads() const noexcept { return disk_fallback_reads_.load(std::memory_order_relaxed); }
     [[nodiscard]] std::filesystem::path CacheDir() const { std::lock_guard lk(mu_); return cache_dir_; }
     [[nodiscard]] std::size_t RamCachedCount() const noexcept { std::lock_guard lk(mu_); return ram_cache_.size(); }
+    [[nodiscard]] std::size_t RamCachedBytes() const noexcept { std::lock_guard lk(mu_); return ram_bytes_; }
 
     [[nodiscard]] bool HasKey(std::string_view key) const {
         if (key.size() != 32) return false;
         std::filesystem::path dir;
         {
             std::lock_guard lk(mu_);
-            if (ram_cache_.find(std::string(key)) != ram_cache_.end()) return true;
+            if (ram_cache_.find(key) != ram_cache_.end()) return true;
             if (preload_complete_ || cache_dir_.empty()) return false;
             dir = cache_dir_;
         }
@@ -192,7 +228,7 @@ public:
         std::filesystem::path dir;
         {
             std::lock_guard lk(mu_);
-            if (auto it = ram_cache_.find(std::string(key)); it != ram_cache_.end()) {
+            if (auto it = ram_cache_.find(key); it != ram_cache_.end()) {
                 out_format = it->second.format;
                 out_binary = it->second.bytes;
                 return true;
@@ -218,21 +254,32 @@ public:
         {
             std::unique_lock lk(mu_);
             if (cache_dir_.empty() || stopping_) return false;
-            InsertRamCacheLocked(key_str, binary_format, bytes);
-            has_warm_entries_ = true;
-
             for (auto& j : pending_) {
                 if (j.key == key_str) {
+                    InsertRamCacheLocked(key_str, binary_format, bytes);
+                    has_warm_entries_ = true;
                     j.binary_format = binary_format;
                     j.data = std::move(bytes);
                     return true;
                 }
             }
+            // Check capacity BEFORE inserting into ram_cache_ so dropped post-HUD writes never leak in RAM.
             if (pending_.size() >= kMaxQueuedWrites) {
                 if (!wait_if_full) return false;
                 cv_space_.wait(lk, [this]() { return stopping_ || pending_.size() < kMaxQueuedWrites; });
                 if (stopping_ || cache_dir_.empty()) return false;
+                for (auto& j : pending_) {
+                    if (j.key == key_str) {
+                        InsertRamCacheLocked(key_str, binary_format, bytes);
+                        has_warm_entries_ = true;
+                        j.binary_format = binary_format;
+                        j.data = std::move(bytes);
+                        return true;
+                    }
+                }
             }
+            InsertRamCacheLocked(key_str, binary_format, bytes);
+            has_warm_entries_ = true;
             if (!writer_.joinable()) {
                 writer_ = std::thread([this]() { WriterMain(); });
             }
@@ -245,15 +292,14 @@ public:
     void Remove(std::string_view key) noexcept {
         if (key.size() != 32) return;
         std::filesystem::path dir;
-        const std::string key_str(key);
         {
             std::lock_guard lk(mu_);
-            if (auto it = ram_cache_.find(key_str); it != ram_cache_.end()) {
+            if (auto it = ram_cache_.find(key); it != ram_cache_.end()) {
                 ram_bytes_ -= it->second.bytes.size();
                 ram_cache_.erase(it);
             }
             for (auto it = pending_.begin(); it != pending_.end(); ) {
-                if (it->key == key_str) it = pending_.erase(it);
+                if (it->key == key) it = pending_.erase(it);
                 else ++it;
             }
             cv_space_.notify_all();
@@ -261,7 +307,7 @@ public:
         }
         if (dir.empty()) return;
         std::error_code ec;
-        std::filesystem::remove(dir / (key_str + ".bin"), ec);
+        std::filesystem::remove(dir / (std::string(key) + ".bin"), ec);
     }
 
 private:
@@ -280,6 +326,20 @@ private:
         std::uint32_t format = 0;
         std::vector<std::uint8_t> bytes;
     };
+
+    struct SvHash {
+        using is_transparent = void;
+        [[nodiscard]] std::size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
+    struct SvEqual {
+        using is_transparent = void;
+        [[nodiscard]] bool operator()(std::string_view a, std::string_view b) const noexcept {
+            return a == b;
+        }
+    };
+    using RamCacheMap = std::unordered_map<std::string, RamBlob, SvHash, SvEqual>;
 
     struct WriteJob {
         std::filesystem::path dir;
@@ -316,7 +376,7 @@ private:
                 std::uint32_t fmt = 0; std::vector<std::uint8_t> bytes;
                 if (!ReadBinaryFile(entry.path(), fmt, bytes)) continue;
                 std::lock_guard lk(mu_);
-                if (preload_cancel_.load(std::memory_order_acquire)) { full_scan = false; break; }
+                if (preload_cancel_.load(std::memory_order_acquire) || ram_evicted_post_hud_) { full_scan = false; break; }
                 if (ram_bytes_ + bytes.size() > kMaxRamPreloadBytes) { ram_cache_overflowed_ = true; full_scan = false; break; }
                 if (ram_cache_.find(stem) == ram_cache_.end()) {
                     ram_bytes_ += bytes.size();
@@ -326,7 +386,10 @@ private:
             }
             if (full_scan && !ec && !preload_cancel_.load(std::memory_order_acquire)) {
                 std::lock_guard lk(mu_);
-                if (cache_dir_ == dir && !stopping_ && !ram_cache_overflowed_) preload_complete_ = true;
+                if (cache_dir_ == dir && !stopping_ && !ram_cache_overflowed_ &&
+                    !ram_evicted_post_hud_ && !preload_cancel_.load(std::memory_order_acquire)) {
+                    preload_complete_ = true;
+                }
             }
         } catch (...) {}
     }
@@ -344,13 +407,32 @@ private:
                 }
                 job = std::move(pending_.front());
                 pending_.pop_front();
+                active_write_key_ = job.key;
                 writing_active_ = true;
             }
             cv_space_.notify_one();
             WriteJobToDisk(job);
             {
                 std::lock_guard lk(mu_);
+                const std::string done_key = std::move(active_write_key_);
+                active_write_key_.clear();
                 writing_active_ = false;
+                if (ram_evicted_post_hud_ && !done_key.empty()) {
+                    bool requeued = false;
+                    for (const auto& j : pending_) {
+                        if (j.key == done_key) { requeued = true; break; }
+                    }
+                    if (!requeued) {
+                        if (auto it = ram_cache_.find(done_key); it != ram_cache_.end()) {
+                            ram_bytes_ -= it->second.bytes.size();
+                            ram_cache_.erase(it);
+                            if (ram_cache_.empty()) {
+                                RamCacheMap{}.swap(ram_cache_);
+                                ram_bytes_ = 0;
+                            }
+                        }
+                    }
+                }
                 if (pending_.empty()) cv_idle_.notify_all();
             }
         }
@@ -437,12 +519,14 @@ private:
     bool preload_started_ = false;
     bool preload_complete_ = false;
     bool ram_cache_overflowed_ = false;
+    bool ram_evicted_post_hud_ = false;
     std::atomic<bool> preload_cancel_{false};
     mutable std::atomic<std::uint64_t> disk_fallback_reads_{0};
+    std::string active_write_key_;
     std::deque<WriteJob> pending_;
     std::thread writer_;
     std::thread preloader_;
-    std::unordered_map<std::string, RamBlob> ram_cache_;
+    RamCacheMap ram_cache_;
     std::size_t ram_bytes_ = 0;
     std::atomic<std::uint64_t> tmp_seq_{0};
 };

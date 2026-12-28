@@ -15,8 +15,8 @@ namespace {
 
 class HeadlessGraphicsBackend final : public IGraphicsBackend {
 public:
-    HeadlessGraphicsBackend(std::uint32_t width, std::uint32_t height)
-        : egl_(width, height), gles_(egl_.width(), egl_.height()) {}
+    HeadlessGraphicsBackend(std::uint32_t width, std::uint32_t height, bool track_swap_timing = true)
+        : egl_(width, height), gles_(egl_.width(), egl_.height()), track_swap_timing_(track_swap_timing) {}
 
     std::string BackendName() const override { return "HeadlessGLES3"; }
     std::uint32_t WindowWidth() const noexcept override { std::lock_guard lk(mu_); return egl_.width(); }
@@ -95,7 +95,7 @@ public:
     bool EglSwapBuffers(std::uint64_t d, std::uint64_t s) override {
         bool ok = false;
         { std::lock_guard lk(mu_); ok = egl_.SwapBuffers(d, s, stats_); }
-        if (ok) frame_timing_.RecordSwap();
+        if (ok && track_swap_timing_) frame_timing_.RecordSwap();
         return ok;
     }
     bool EglSwapInterval(std::uint64_t d, std::int32_t) override { std::lock_guard lk(mu_); return egl_.SwapInterval(d); }
@@ -274,12 +274,22 @@ private:
     std::atomic<std::uint64_t> hot_buf_bytes_{0};
     std::atomic<std::uint64_t> hot_tex_uploads_{0};
     std::atomic<bool> pointer_captured_{false};
+    bool track_swap_timing_ = true;
 };
 
 } // namespace
 
+namespace graphics::detail {
+
+std::unique_ptr<IGraphicsBackend> CreateHeadlessGraphicsBackendInternal(
+    std::uint32_t width, std::uint32_t height, bool track_swap_timing) {
+    return std::make_unique<HeadlessGraphicsBackend>(width, height, track_swap_timing);
+}
+
+} // namespace graphics::detail
+
 std::unique_ptr<IGraphicsBackend> CreateHeadlessGraphicsBackend(std::uint32_t width, std::uint32_t height) {
-    return std::make_unique<HeadlessGraphicsBackend>(width, height);
+    return std::make_unique<HeadlessGraphicsBackend>(width, height, true);
 }
 
 } // namespace nemc::thunk

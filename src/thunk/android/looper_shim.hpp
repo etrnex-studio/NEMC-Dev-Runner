@@ -97,23 +97,21 @@ struct LooperRegistry {
     }
 };
 
-inline std::shared_ptr<LooperRegistry>& LooperRegistrySlot(const ThunkTable& thunks, bool create) {
+inline std::shared_ptr<LooperRegistry> LooperRegistrySlot(const ThunkTable& thunks, bool create) {
     static std::mutex reg_mu;
     static std::unordered_map<const ThunkTable*, std::weak_ptr<LooperRegistry>> map;
-    static thread_local std::shared_ptr<LooperRegistry> tls_holder;
     std::lock_guard lk(reg_mu);
     for (auto it = map.begin(); it != map.end();) {
         if (it->second.expired()) it = map.erase(it);
         else ++it;
     }
     if (auto it = map.find(&thunks); it != map.end()) {
-        if (auto sp = it->second.lock()) { tls_holder = sp; return tls_holder; }
+        if (auto sp = it->second.lock()) return sp;
     }
-    if (!create) { tls_holder.reset(); return tls_holder; }
+    if (!create) return nullptr;
     auto sp = std::make_shared<LooperRegistry>();
     map[&thunks] = sp;
-    tls_holder = sp;
-    return tls_holder;
+    return sp;
 }
 
 inline void WakeAllLoopersForTable(const ThunkTable& thunks) noexcept {

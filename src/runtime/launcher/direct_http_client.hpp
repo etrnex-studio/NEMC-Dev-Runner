@@ -9,6 +9,7 @@
 #include "runtime/launcher/local_http_client.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -64,7 +65,7 @@ inline Result<jni::HttpResponseData> ExecuteDirectOsHttpRequest(const jni::HttpR
 
     ScopedWinHttpHandle session(::WinHttpOpen(
         L"NEMC-Dev-Runner/0.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
     if (!session) {
         return Result<jni::HttpResponseData>::Err("WinHttpOpen failed: " + std::to_string(::GetLastError()));
     }
@@ -84,36 +85,126 @@ inline Result<jni::HttpResponseData> ExecuteDirectOsHttpRequest(const jni::HttpR
     if (!raw_req) {
         return Result<jni::HttpResponseData>::Err("WinHttpOpenRequest failed: " + std::to_string(::GetLastError()));
     }
-    // Synchronize WinHttpCloseHandle with parent conn/session teardown so cancel never races parent close.
-    struct WinHttpReqHolder {
-        std::mutex close_mu;
-        HINTERNET handle = nullptr;
-        explicit WinHttpReqHolder(HINTERNET h) noexcept : handle(h) {}
-        void CloseOnce() noexcept {
-            std::lock_guard lk(close_mu);
-            if (handle) {
-                HINTERNET h = handle;
-                handle = nullptr;
-                ::WinHttpCloseHandle(h);
+
+    // Async WinHTTP context: cancel aborter only signals cancel_evt; the owning thread is the sole
+    // caller of WinHttpCloseHandle and waits for HANDLE_CLOSING (refcounted to avoid any callback UAF).
+    struct WinHttpAsyncCtx {
+        std::atomic<std::uint32_t> refs{1};
+        HANDLE op_done_evt = nullptr;
+        HANDLE cancel_evt = nullptr;
+        HANDLE closing_evt = nullptr;
+        std::atomic<DWORD> last_status{0};
+        std::atomic<DWORD> bytes_avail{0};
+        std::atomic<DWORD> bytes_read{0};
+        std::atomic<DWORD> async_error{0};
+        std::vector<std::uint8_t> req_body;
+        std::vector<std::uint8_t> read_chunk;
+
+        WinHttpAsyncCtx() noexcept
+            : op_done_evt(::CreateEventW(nullptr, FALSE, FALSE, nullptr)),
+              cancel_evt(::CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+              closing_evt(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+        ~WinHttpAsyncCtx() noexcept {
+            if (op_done_evt) ::CloseHandle(op_done_evt);
+            if (cancel_evt) ::CloseHandle(cancel_evt);
+            if (closing_evt) ::CloseHandle(closing_evt);
+        }
+        void AddRef() noexcept { refs.fetch_add(1U, std::memory_order_relaxed); }
+        void Release() noexcept { if (refs.fetch_sub(1U, std::memory_order_acq_rel) == 1U) delete this; }
+        [[nodiscard]] bool EventsValid() const noexcept {
+            return op_done_evt != nullptr && cancel_evt != nullptr && closing_evt != nullptr;
+        }
+        static void CALLBACK StatusCallback(HINTERNET, DWORD_PTR dw_ctx, DWORD status,
+                                            LPVOID info, DWORD info_len) noexcept {
+            auto* self = reinterpret_cast<WinHttpAsyncCtx*>(dw_ctx);
+            if (!self) return;
+            switch (status) {
+                case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+                case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+                    self->last_status.store(status, std::memory_order_release);
+                    ::SetEvent(self->op_done_evt);
+                    break;
+                case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
+                    self->bytes_avail.store(
+                        (info && info_len >= sizeof(DWORD)) ? *reinterpret_cast<const DWORD*>(info) : 0U,
+                        std::memory_order_release);
+                    self->last_status.store(status, std::memory_order_release);
+                    ::SetEvent(self->op_done_evt);
+                    break;
+                case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+                    self->bytes_read.store(info_len, std::memory_order_release);
+                    self->last_status.store(status, std::memory_order_release);
+                    ::SetEvent(self->op_done_evt);
+                    break;
+                case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+                    if (info) {
+                        self->async_error.store(
+                            reinterpret_cast<const WINHTTP_ASYNC_RESULT*>(info)->dwError,
+                            std::memory_order_release);
+                    }
+                    self->last_status.store(status, std::memory_order_release);
+                    ::SetEvent(self->op_done_evt);
+                    break;
+                case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+                    ::SetEvent(self->closing_evt);
+                    self->Release();
+                    break;
+                default:
+                    break;
             }
         }
     };
-    auto req_holder = std::make_shared<WinHttpReqHolder>(raw_req);
-    const std::uint64_t abort_id = cancel
-        ? cancel->RegisterAborter([req_holder]() noexcept { req_holder->CloseOnce(); })
-        : 0ULL;
+
+    auto* ctx = new WinHttpAsyncCtx();
     struct ReqCleanup {
         std::shared_ptr<HttpCancelState> c;
         std::uint64_t id = 0;
-        std::shared_ptr<WinHttpReqHolder> holder;
+        HINTERNET req = nullptr;
+        WinHttpAsyncCtx* ctx = nullptr;
+        bool callback_installed = false;
         ~ReqCleanup() {
             if (c && id != 0) c->UnregisterAborter(id);
-            if (holder) holder->CloseOnce();
+            if (req) {
+                ::WinHttpCloseHandle(req);
+                if (callback_installed && ctx) (void)::WaitForSingleObject(ctx->closing_evt, 2000U);
+            }
+            if (ctx) ctx->Release();
         }
-    } req_cleanup{cancel, abort_id, req_holder};
+    } req_cleanup{cancel, 0ULL, raw_req, ctx, false};
+
+    if (!ctx->EventsValid()) {
+        return Result<jni::HttpResponseData>::Err("WinHTTP async event creation failed");
+    }
+    ctx->req_body = spec.body;
+
+    DWORD_PTR ctx_val = reinterpret_cast<DWORD_PTR>(ctx);
+    if (!::WinHttpSetOption(raw_req, WINHTTP_OPTION_CONTEXT_VALUE, &ctx_val, sizeof(ctx_val))) {
+        return Result<jni::HttpResponseData>::Err("WinHttpSetOption failed: " + std::to_string(::GetLastError()));
+    }
+    ctx->AddRef(); // Ref owned by WinHTTP until WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING.
+    if (::WinHttpSetStatusCallback(
+            raw_req, &WinHttpAsyncCtx::StatusCallback,
+            WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0) == WINHTTP_INVALID_STATUS_CALLBACK) {
+        ctx->Release();
+        return Result<jni::HttpResponseData>::Err("WinHttpSetStatusCallback failed: " + std::to_string(::GetLastError()));
+    }
+    req_cleanup.callback_installed = true;
+
+    if (cancel) {
+        ctx->AddRef();
+        std::shared_ptr<WinHttpAsyncCtx> abort_ref(ctx, [](WinHttpAsyncCtx* p) noexcept { if (p) p->Release(); });
+        req_cleanup.id = cancel->RegisterAborter([abort_ref]() noexcept { ::SetEvent(abort_ref->cancel_evt); });
+    }
     if (cancel && cancel->IsCancelled()) {
         return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
     }
+
+    const DWORD wait_ms = static_cast<DWORD>(std::min<std::uint64_t>(static_cast<std::uint64_t>(to) + 5000ULL, 120000ULL));
+    auto wait_op = [&](DWORD expected) noexcept -> bool {
+        HANDLE waits[2] = {ctx->op_done_evt, ctx->cancel_evt};
+        const DWORD w = ::WaitForMultipleObjects(2U, waits, FALSE, wait_ms);
+        return w == WAIT_OBJECT_0 && ctx->last_status.load(std::memory_order_acquire) == expected;
+    };
 
     bool has_ct = false;
     std::string hdrs;
@@ -135,20 +226,30 @@ inline Result<jni::HttpResponseData> ExecuteDirectOsHttpRequest(const jni::HttpR
             raw_req, whdrs.c_str(), static_cast<DWORD>(whdrs.size()), WINHTTP_ADDREQ_FLAG_ADD);
     }
 
-    void* body_ptr = spec.body.empty() ? WINHTTP_NO_REQUEST_DATA
-                                       : const_cast<std::uint8_t*>(spec.body.data());
-    const DWORD body_len = static_cast<DWORD>(spec.body.size());
+    void* body_ptr = ctx->req_body.empty() ? WINHTTP_NO_REQUEST_DATA : ctx->req_body.data();
+    const DWORD body_len = static_cast<DWORD>(ctx->req_body.size());
     if (cancel && cancel->IsCancelled()) {
         return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
     }
-    if (!::WinHttpSendRequest(raw_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, body_ptr, body_len, body_len, 0) ||
-        (cancel && cancel->IsCancelled()) ||
-        !::WinHttpReceiveResponse(raw_req, nullptr)) {
+    ::ResetEvent(ctx->op_done_evt);
+    if (!::WinHttpSendRequest(raw_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, body_ptr, body_len, body_len, ctx_val) ||
+        !wait_op(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE)) {
         if (cancel && cancel->IsCancelled()) {
             return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
         }
+        const DWORD err = ctx->async_error.load(std::memory_order_acquire);
         return Result<jni::HttpResponseData>::Err(
-            "Direct WinHTTP request failed (err=" + std::to_string(::GetLastError()) + "): " + spec.url);
+            "Direct WinHTTP request failed (err=" + std::to_string(err != 0 ? err : ::GetLastError()) + "): " + spec.url);
+    }
+    ::ResetEvent(ctx->op_done_evt);
+    if (!::WinHttpReceiveResponse(raw_req, nullptr) ||
+        !wait_op(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE)) {
+        if (cancel && cancel->IsCancelled()) {
+            return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
+        }
+        const DWORD err = ctx->async_error.load(std::memory_order_acquire);
+        return Result<jni::HttpResponseData>::Err(
+            "Direct WinHTTP response failed (err=" + std::to_string(err != 0 ? err : ::GetLastError()) + "): " + spec.url);
     }
 
     jni::HttpResponseData out{};
@@ -189,24 +290,29 @@ inline Result<jni::HttpResponseData> ExecuteDirectOsHttpRequest(const jni::HttpR
     }
 
     constexpr std::size_t kMaxRespBytes = 64U * 1024U * 1024U;
+    constexpr std::size_t kReadChunkCap = 64U * 1024U;
     while (out.body.size() < kMaxRespBytes) {
         if (cancel && cancel->IsCancelled()) {
             return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
         }
-        DWORD avail = 0;
-        if (!::WinHttpQueryDataAvailable(raw_req, &avail) || avail == 0) break;
-        if (cancel && cancel->IsCancelled()) {
-            return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");
-        }
-        const std::size_t to_read = std::min<std::size_t>(avail, kMaxRespBytes - out.body.size());
-        const std::size_t prev = out.body.size();
-        out.body.resize(prev + to_read);
-        DWORD got = 0;
-        if (!::WinHttpReadData(raw_req, out.body.data() + prev, static_cast<DWORD>(to_read), &got) || got == 0) {
-            out.body.resize(prev);
+        ::ResetEvent(ctx->op_done_evt);
+        if (!::WinHttpQueryDataAvailable(raw_req, nullptr) ||
+            !wait_op(WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE)) {
             break;
         }
-        out.body.resize(prev + got);
+        const DWORD avail = ctx->bytes_avail.load(std::memory_order_acquire);
+        if (avail == 0) break;
+        const std::size_t to_read = std::min<std::size_t>({
+            static_cast<std::size_t>(avail), kMaxRespBytes - out.body.size(), kReadChunkCap});
+        if (ctx->read_chunk.size() < to_read) ctx->read_chunk.resize(to_read);
+        ::ResetEvent(ctx->op_done_evt);
+        if (!::WinHttpReadData(raw_req, ctx->read_chunk.data(), static_cast<DWORD>(to_read), nullptr) ||
+            !wait_op(WINHTTP_CALLBACK_STATUS_READ_COMPLETE)) {
+            break;
+        }
+        const DWORD got = ctx->bytes_read.load(std::memory_order_acquire);
+        if (got == 0) break;
+        out.body.insert(out.body.end(), ctx->read_chunk.data(), ctx->read_chunk.data() + got);
     }
     if (cancel && cancel->IsCancelled()) {
         return Result<jni::HttpResponseData>::Err("Direct HTTP request cancelled by runtime shutdown");

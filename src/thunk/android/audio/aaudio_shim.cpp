@@ -314,6 +314,7 @@ void RegisterStreamShims(ThunkTable& thunks, const std::shared_ptr<AAudioRegistr
                 return;
             }
             std::memset(reg->thunks.arena().HostPtr(buf_va), 0, static_cast<std::size_t>(bytes));
+            stream->PaceBlockingIo(frames, static_cast<std::int64_t>(st.x[3]), &reg->shutdown, reg->thunks.thread_spawner());
         }
         st.x[0] = static_cast<std::uint64_t>(static_cast<std::int64_t>(frames));
     }, false, 4);
@@ -336,6 +337,9 @@ void RegisterStreamShims(ThunkTable& thunks, const std::shared_ptr<AAudioRegistr
         if (bytes > 0 && (buf_va == 0 || !reg->thunks.arena().Contains(buf_va, bytes))) {
             st.x[0] = static_cast<std::uint64_t>(static_cast<std::int64_t>(kAAudioErrorNull));
             return;
+        }
+        if (bytes > 0) {
+            stream->PaceBlockingIo(frames, static_cast<std::int64_t>(st.x[3]), &reg->shutdown, reg->thunks.thread_spawner());
         }
         st.x[0] = static_cast<std::uint64_t>(static_cast<std::int64_t>(frames));
     }, false, 4);

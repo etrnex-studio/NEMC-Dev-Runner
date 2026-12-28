@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // WGL GLES3 texture format normalization and 2D/3D compressed ETC2/ASTC bridge helpers.
+// nemc-size-exempt: Cohesive WGL texture format normalization, ASTC/ETC2 bridge & scratch trim.
 #pragma once
 
 #ifdef _WIN32
@@ -88,8 +89,19 @@ struct ScopedLinearUnpack {
     }
 };
 
+inline constexpr std::size_t kPostHudTexScratchMaxBytes = 4ULL * 1024 * 1024;
 inline std::vector<std::uint8_t>& ThreadLocalDecodeRgbaScratch() { thread_local std::vector<std::uint8_t> buf; return buf; }
 inline std::vector<std::uint8_t>& ThreadLocalPboReadScratch() { thread_local std::vector<std::uint8_t> buf; return buf; }
+
+inline void ShrinkThreadLocalTexScratchBuffers(std::size_t max_keep_bytes = kPostHudTexScratchMaxBytes) noexcept {
+    auto shrink_if_oversized = [max_keep_bytes](std::vector<std::uint8_t>& buf) noexcept {
+        if (buf.capacity() > max_keep_bytes) {
+            std::vector<std::uint8_t>{}.swap(buf);
+        }
+    };
+    shrink_if_oversized(ThreadLocalDecodeRgbaScratch());
+    shrink_if_oversized(ThreadLocalPboReadScratch());
+}
 
 inline bool ReadUnpackPboBytes(const Win32GlesBridge& b, const void* offset_ptr,
                                std::int32_t image_size, std::vector<std::uint8_t>& out) {

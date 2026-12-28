@@ -41,15 +41,15 @@ inline void BridgeReleaseLiveOnCurrentThreadLocked(Win32GlesBridge& b, Win32GpuC
         SecondaryWglRegistry::Instance().ReleaseSecondaryLocked(gpu, cur_tid);
         return;
     }
-    b.DrainDeferredDeletes();
-    b.active_win_tid.store(0, std::memory_order_release);
+    // Drain deferred deletes, harvest compiled shader binaries, and release persistent staging ring
+    // WHILE the primary WGL/ANGLE context is still bound on this thread.
+    b.SetContextBoundLocked(false, b.active_guest_ctx);
     if (gpu.using_angle && gpu.angle.eglMakeCurrent) {
         (void)gpu.angle.eglMakeCurrent(gpu.angle_display, nullptr, nullptr, nullptr);
         if (gpu.angle.eglReleaseThread) (void)gpu.angle.eglReleaseThread();
     } else if (gpu.using_wgl && gpu.wgl.wglMakeCurrent) {
         (void)gpu.wgl.wglMakeCurrent(nullptr, nullptr);
     }
-    b.SetContextBoundLocked(false, b.active_guest_ctx);
 }
 
 inline bool ProbeWglBptcSupport(const Win32GlesForwarder& fwd, bool translate_glsl_es) noexcept {
@@ -105,7 +105,7 @@ inline void BridgeBindLiveOnCurrentThreadLocked(Win32GlesBridge& b, Win32GpuCont
     if (b.active && owner_tid != 0 && owner_tid != cur_tid) {
         // Primary GPU context is already live on another thread; bind a shared secondary context
         // on this calling thread without disturbing primary RenderThread lock-free ownership.
-        if (SecondaryWglRegistry::Instance().BindSecondaryLocked(gpu, hdc, cur_tid)) {
+        if (SecondaryWglRegistry::Instance().BindSecondaryLocked(gpu, hdc, cur_tid, b.secondary_ctx.GetDetachGate())) {
             if (b.secondary_ctx.Register(cur_tid)) {
                 if (b.translate_glsl_es && b.fwd.glDisable) b.fwd.glDisable(0x8DB9U /*GL_FRAMEBUFFER_SRGB*/);
                 if (b.fwd.glActiveTexture) { b.fwd.glActiveTexture(0x84C0U); (void)b.CurrentStateCache().ShouldSetActiveTexture(0x84C0U); }

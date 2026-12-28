@@ -181,6 +181,9 @@ inline Result<jni::HttpResponseData> ExecuteProxiedHttpRequest(const MockProxyCo
 #ifdef _WIN32
     using SockFd = SOCKET;
     constexpr SockFd kInvalidSock = INVALID_SOCKET;
+    auto shutdown_sock_raw = [](SockFd s) noexcept {
+        if (s != INVALID_SOCKET) (void)::shutdown(s, SD_BOTH);
+    };
     auto close_sock_raw = [](SockFd s) noexcept {
         if (s != INVALID_SOCKET) {
             (void)::shutdown(s, SD_BOTH);
@@ -190,6 +193,9 @@ inline Result<jni::HttpResponseData> ExecuteProxiedHttpRequest(const MockProxyCo
 #else
     using SockFd = int;
     constexpr SockFd kInvalidSock = -1;
+    auto shutdown_sock_raw = [](SockFd s) noexcept {
+        if (s >= 0) (void)::shutdown(s, SHUT_RDWR);
+    };
     auto close_sock_raw = [](SockFd s) noexcept {
         if (s >= 0) {
             (void)::shutdown(s, SHUT_RDWR);
@@ -198,30 +204,59 @@ inline Result<jni::HttpResponseData> ExecuteProxiedHttpRequest(const MockProxyCo
     };
 #endif
 
-    auto active_sock = std::make_shared<std::atomic<SockFd>>(kInvalidSock);
-    auto close_active = [&]() noexcept {
-        const SockFd s = active_sock->exchange(kInvalidSock, std::memory_order_acq_rel);
-        close_sock_raw(s);
+    // Cancel aborter only invokes shutdown(SD_BOTH/SHUT_RDWR) under mu (never closesocket) so blocking
+    // I/O unblocks safely without closing/reusing the descriptor out from under the owning thread.
+    struct SockAbortState {
+        static constexpr SockFd Invalid() noexcept {
+#ifdef _WIN32
+            return INVALID_SOCKET;
+#else
+            return -1;
+#endif
+        }
+        std::mutex mu;
+        SockFd sock = Invalid();
+        bool aborted = false;
+        void (*shutdown_fn)(SockFd) noexcept = nullptr;
+        void (*close_fn)(SockFd) noexcept = nullptr;
+
+        void SetActive(SockFd s) noexcept {
+            std::lock_guard lk(mu);
+            sock = s;
+            if (aborted && sock != Invalid() && shutdown_fn) shutdown_fn(sock);
+        }
+        void AbortOnly() noexcept {
+            std::lock_guard lk(mu);
+            aborted = true;
+            if (sock != Invalid() && shutdown_fn) shutdown_fn(sock);
+        }
+        void CloseOwned() noexcept {
+            SockFd to_close = Invalid();
+            {
+                std::lock_guard lk(mu);
+                to_close = sock;
+                sock = Invalid();
+            }
+            if (to_close != Invalid() && close_fn) close_fn(to_close);
+        }
     };
+
+    auto sock_state = std::make_shared<SockAbortState>();
+    sock_state->shutdown_fn = shutdown_sock_raw;
+    sock_state->close_fn = close_sock_raw;
+    auto close_active = [&]() noexcept { sock_state->CloseOwned(); };
     const std::uint64_t abort_id = cancel
-        ? cancel->RegisterAborter([active_sock, close_sock_raw]() noexcept {
-              const SockFd s = active_sock->exchange(kInvalidSock, std::memory_order_acq_rel);
-              close_sock_raw(s);
-          })
+        ? cancel->RegisterAborter([sock_state]() noexcept { sock_state->AbortOnly(); })
         : 0ULL;
     struct AbortGuard {
         std::shared_ptr<HttpCancelState> c;
         std::uint64_t id = 0;
-        std::shared_ptr<std::atomic<SockFd>> sock;
-        void (*close_fn)(SockFd) noexcept = nullptr;
+        std::shared_ptr<SockAbortState> state;
         ~AbortGuard() {
             if (c && id != 0) c->UnregisterAborter(id);
-            if (sock && close_fn) {
-                const SockFd s = sock->exchange(kInvalidSock, std::memory_order_acq_rel);
-                close_fn(s);
-            }
+            if (state) state->CloseOwned();
         }
-    } abort_guard{cancel, abort_id, active_sock, close_sock_raw};
+    } abort_guard{cancel, abort_id, sock_state};
 
     if (cancel && cancel->IsCancelled()) {
         ::freeaddrinfo(addrs);
@@ -244,8 +279,7 @@ inline Result<jni::HttpResponseData> ExecuteProxiedHttpRequest(const MockProxyCo
         ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
-        // seq_cst pairs with CancelAll()'s seq_cst store so StoreLoad reordering cannot miss cancel.
-        active_sock->store(sock, std::memory_order_seq_cst);
+        sock_state->SetActive(sock);
         if (cancel && cancel->IsCancelled()) { close_active(); sock = kInvalidSock; break; }
         if (::connect(sock, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) break;
         close_active();

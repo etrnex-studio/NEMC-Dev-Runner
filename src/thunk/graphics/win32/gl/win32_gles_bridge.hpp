@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Lock-free render-thread Win32 GLES3 handle mapper with state redundancy filter & shader cache.
+// nemc-size-exempt: Cohesive lock-free Win32 GLES3 handle mapper, state cache & context bridge.
 #pragma once
 
 #ifdef _WIN32
@@ -81,6 +82,8 @@ public:
     void SetContextBoundLocked(bool bound, std::uint64_t guest_ctx) noexcept {
         const DWORD cur_tid = CurrentWinTidFast();
         if (bound && fwd.loaded) {
+            const bool already_live = active && active_win_tid.load(std::memory_order_relaxed) == cur_tid;
+            if (already_live) { DrainDeferredDeletes(); shader_cache.HarvestAllReadyAndClear(fwd, shader_counters); }
             active = true; active_guest_ctx = guest_ctx;
             if (needs_default_vao && default_vao == 0 && fwd.glGenVertexArrays && fwd.glBindVertexArray) {
                 fwd.glGenVertexArrays(1, &default_vao);
@@ -89,7 +92,7 @@ public:
             if (!wgl_astc_probed) { wgl_astc_probed = true; ui_font_mip.ProbeCaps(fwd, translate_glsl_es, wgl_supports_etc2, wgl_supports_astc); }
             if (translate_glsl_es && fwd.glDisable) fwd.glDisable(0x8DB9U /*GL_FRAMEBUFFER_SRGB*/);
             shader_cache.ProbeDriver(fwd, translate_glsl_es);
-            buf_streamer.Reset(fwd, false); buf_streamer.ProbeCaps(fwd, translate_glsl_es);
+            buf_streamer.Reset(fwd, already_live); buf_streamer.ProbeCaps(fwd, translate_glsl_es);
             state_cache.Reset(); ui_font_mip.ResetContext(); shader_cache.ClearPendingHarvests(); loc_cache.Clear();
             if (fwd.glActiveTexture) { fwd.glActiveTexture(0x84C0U); (void)state_cache.ShouldSetActiveTexture(0x84C0U); }
             viewport_dirty.store(false, std::memory_order_relaxed);
@@ -322,10 +325,18 @@ public:
         BumpForwarded();
     }
 
+    [[nodiscard]] static constexpr bool IsNonSharedContainerObject(GlObjectKind k) noexcept {
+        return k == GlObjectKind::Framebuffer || k == GlObjectKind::VertexArray || k == GlObjectKind::Query;
+    }
+
     void DeleteObjects(GlObjectKind k, std::int32_t n, const std::uint32_t* guest_ids) {
         if (n <= 0 || !guest_ids) return;
         if (IsPrimaryLiveOnCurrentThreadFast()) { DeleteObjectsLive(k, n, guest_ids); return; }
-        if (IsSecondaryLiveOnCurrentThreadFast()) CurrentStateCache().InvalidateObjects(k, n, guest_ids);
+        if (IsSecondaryLiveOnCurrentThreadFast()) {
+            CurrentStateCache().InvalidateObjects(k, n, guest_ids);
+            // Non-shared container objects (FBO/VAO/Query) are context-local: delete on owning secondary thread.
+            if (IsNonSharedContainerObject(k)) { DeleteObjectsHostOnly(k, n, guest_ids, false); return; }
+        }
         if (fwd.loaded) deferred_deletes_.PushObjects(k, n, guest_ids);
     }
 
@@ -388,13 +399,16 @@ private:
     void DeleteObjectsLive(GlObjectKind k, std::int32_t n, const std::uint32_t* guest_ids) {
         if (k == GlObjectKind::Texture) { ui_font_mip.OnDeleteTextures(n, guest_ids); for (std::int32_t i = 0; i < n; ++i) astc_tex_mode.Erase(guest_ids[i]); }
         state_cache.InvalidateObjects(k, n, guest_ids);
+        DeleteObjectsHostOnly(k, n, guest_ids, true);
+    }
+    void DeleteObjectsHostOnly(GlObjectKind k, std::int32_t n, const std::uint32_t* guest_ids, bool is_primary) {
         auto& tbl = obj_tables_[static_cast<std::size_t>(k)];
         std::uint32_t stack_ids[16]{};
         std::vector<std::uint32_t> heap_ids;
         std::int32_t cnt = 0;
         for (std::int32_t i = 0; i < n; ++i) {
             const std::uint32_t h = tbl.Take(guest_ids[i]);
-            if (k == GlObjectKind::Buffer) buf_streamer.OnDeleteBuffer(guest_ids[i], h);
+            if (is_primary && k == GlObjectKind::Buffer) buf_streamer.OnDeleteBuffer(guest_ids[i], h);
             if (h == 0) continue;
             if (cnt < 16 && heap_ids.empty()) stack_ids[cnt++] = h;
             else { if (heap_ids.empty()) heap_ids.assign(stack_ids, stack_ids + cnt); heap_ids.push_back(h); ++cnt; }

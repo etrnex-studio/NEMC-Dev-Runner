@@ -58,6 +58,7 @@ struct AAudioStreamObj {
 #endif
     std::mutex wait_mu;
     std::condition_variable wait_cv;
+    std::chrono::steady_clock::time_point next_io_deadline{};
 
     AAudioStreamObj() noexcept {
 #ifdef _WIN32
@@ -88,20 +89,74 @@ struct AAudioStreamObj {
     void ResetStop() noexcept {
         stop_requested.store(false, std::memory_order_release);
         callback_stop_requested.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(wait_mu);
+            next_io_deadline = std::chrono::steady_clock::time_point{};
+        }
 #ifdef _WIN32
         if (stop_event) ::ResetEvent(stop_event);
 #endif
     }
 
-    [[nodiscard]] bool WaitForStopMs(std::uint32_t ms) noexcept {
-        if (stop_requested.load(std::memory_order_acquire)) return true;
+    [[nodiscard]] bool WaitForStopMs(std::uint32_t ms,
+                                     const std::atomic<bool>* shutdown_flag = nullptr,
+                                     const IGuestThreadSpawner* sp = nullptr) noexcept {
+        auto is_stopped = [&]() noexcept {
+            return stop_requested.load(std::memory_order_acquire) ||
+                   (shutdown_flag && shutdown_flag->load(std::memory_order_acquire)) ||
+                   (sp && sp->IsStopRequested());
+        };
+        if (is_stopped()) return true;
+        std::uint32_t remaining = ms;
+        while (remaining > 0U && !is_stopped()) {
+            const std::uint32_t slice = std::min<std::uint32_t>(remaining, 25U);
 #ifdef _WIN32
-        if (stop_event) return ::WaitForSingleObject(stop_event, ms) == WAIT_OBJECT_0;
+            if (stop_event) {
+                if (::WaitForSingleObject(stop_event, slice) == WAIT_OBJECT_0) return true;
+            } else {
+                std::unique_lock<std::mutex> lk(wait_mu);
+                if (wait_cv.wait_for(lk, std::chrono::milliseconds(slice), is_stopped)) return true;
+            }
+#else
+            std::unique_lock<std::mutex> lk(wait_mu);
+            if (wait_cv.wait_for(lk, std::chrono::milliseconds(slice), is_stopped)) return true;
 #endif
-        std::unique_lock<std::mutex> lk(wait_mu);
-        return wait_cv.wait_for(lk, std::chrono::milliseconds(ms), [this]() {
-            return stop_requested.load(std::memory_order_acquire);
-        });
+            remaining -= slice;
+        }
+        return is_stopped();
+    }
+
+    void PaceBlockingIo(std::int32_t frames,
+                        std::int64_t timeout_ns,
+                        const std::atomic<bool>* shutdown_flag,
+                        const IGuestThreadSpawner* sp) noexcept {
+        if (frames <= 0 || timeout_ns <= 0) return;
+        const std::int64_t frame_us = std::clamp<std::int64_t>(
+            (static_cast<std::int64_t>(frames) * 1'000'000LL) / std::max(1, sample_rate),
+            1000LL, 250'000LL);
+        const std::int64_t max_us = (timeout_ns >= 250'000'000LL)
+            ? 250'000LL
+            : std::max<std::int64_t>((timeout_ns + 999LL) / 1000LL, 1000LL);
+        const auto dur = std::chrono::microseconds(std::min(frame_us, max_us));
+        const auto now = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point target{};
+        {
+            std::lock_guard<std::mutex> lk(wait_mu);
+            if (next_io_deadline == std::chrono::steady_clock::time_point{} ||
+                now > next_io_deadline + std::chrono::milliseconds(50)) {
+                next_io_deadline = now + dur;
+            } else {
+                next_io_deadline += dur;
+            }
+            target = next_io_deadline;
+        }
+        const auto rem = target - now;
+        if (rem > std::chrono::microseconds::zero()) {
+            const auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(rem).count();
+            const auto wait_ms = static_cast<std::uint32_t>(
+                std::clamp<std::int64_t>((rem_us + 999LL) / 1000LL, 1LL, 250LL));
+            (void)WaitForStopMs(wait_ms, shutdown_flag, sp);
+        }
     }
 };
 
@@ -148,7 +203,12 @@ struct AAudioRegistry {
     }
 
     void RecyclePcmBufferLocked(GuestAddr va) {
-        if (va != 0 && free_pcm_buffers.size() < 8U) free_pcm_buffers.push_back(va);
+        if (va == 0) return;
+        if (free_pcm_buffers.size() < 8U) {
+            free_pcm_buffers.push_back(va);
+        } else {
+            (void)thunks.arena().DecommitRegion(va, kGuestPcmBufferBytes);
+        }
     }
 
     [[nodiscard]] std::shared_ptr<AAudioStreamObj> FindStream(GuestAddr h) {
@@ -336,13 +396,19 @@ struct AAudioRegistry {
                       "NullSink audio stream active (" + std::to_string(stream->sample_rate) + " Hz, " +
                           std::to_string(stream->channel_count) + " ch, burst=" +
                           std::to_string(stream->frames_per_burst) + " frames)");
-            const std::uint32_t period_ms = std::clamp<std::uint32_t>(
-                static_cast<std::uint32_t>((static_cast<std::int64_t>(stream->frames_per_burst) * 1000LL) /
-                                           std::max(1, stream->sample_rate)),
-                4U, 25U);
+            const std::int64_t period_us = std::clamp<std::int64_t>(
+                (static_cast<std::int64_t>(stream->frames_per_burst) * 1'000'000LL) /
+                    std::max(1, stream->sample_rate),
+                4000LL, 200'000LL);
+            const auto period = std::chrono::microseconds(period_us);
+            auto next_tp = std::chrono::steady_clock::now();
             while (!should_stop() && !stream->callback_stop_requested.load(std::memory_order_acquire)) {
                 (void)render_pcm(nullptr, static_cast<std::uint32_t>(stream->frames_per_burst));
-                if (stream->WaitForStopMs(period_ms)) break;
+                const auto now = std::chrono::steady_clock::now();
+                next_tp = (now > next_tp + std::chrono::milliseconds(50)) ? (now + period) : (next_tp + period);
+                const auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(next_tp - now).count();
+                const auto wait_ms = static_cast<std::uint32_t>(std::clamp<std::int64_t>((rem_us + 999LL) / 1000LL, 1LL, 200LL));
+                if (stream->WaitForStopMs(wait_ms, &shutdown, sp)) break;
             }
         }
 

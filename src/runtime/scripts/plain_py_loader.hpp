@@ -62,7 +62,7 @@ inline ResolvedSafaiaTarget ResolveEffectiveSafaiaTarget(LaunchMode launch_mode,
 }
 
 inline void AppendPlainPyLoaderPy(std::ostream& ofs) {
-    ofs << R"py(import imp, json, os, re, sys, traceback
+    ofs << R"py(import imp, json, os, re, sys
 class _DevPlainPyModuleLoader(object):
     def __init__(self, fp, is_pkg, pkg_dir):
         self._fp = fp
@@ -156,40 +156,58 @@ if not any(getattr(_h, '__name__', '') == '_DevPlainPyImporter' for _h in sys.pa
     for _k in list(sys.path_importer_cache.keys()):
         if isinstance(_k, basestring) and os.path.isdir(_k):
             sys.path_importer_cache.pop(_k, None)
+_nemc_iid_cache = {}
 def _nemc_to_utf8_str(_v):
     return _v.encode('utf-8') if isinstance(_v, unicode) else str(_v)
 def _nemc_iid_from_path(p):
     if not isinstance(p, basestring) or not p: return ''
+    _cached = _nemc_iid_cache.get(p)
+    if _cached is not None: return _cached
+    _res = ''
     norm = p.replace('\\', '/')
     if norm.startswith('nemc_plain:'):
-        return _nemc_to_utf8_str(norm[len('nemc_plain:'):].strip())
-    _m = re.search(r'(?:behavior_packs|resource_packs|development_behavior_packs|development_resource_packs)/(\d+)_', norm)
-    if _m: return _nemc_to_utf8_str(_m.group(1))
-    _anchors = ('behavior_packs', 'resource_packs', 'development_behavior_packs', 'development_resource_packs')
-    _clean = norm.rstrip('/')
-    _cur = os.path.dirname(_clean) if (os.path.isfile(_clean) or (not os.path.isdir(_clean) and os.path.dirname(_clean))) else _clean
-    for _ in range(7):
-        if not _cur or _cur == '/' or _cur.endswith(':'): break
-        try:
-            _ej = os.path.join(_cur, 'extra_info.json')
-            if os.path.isfile(_ej):
-                with open(_ej, 'rb') as _f:
-                    _data = json.loads(_f.read().decode('utf-8-sig'))
-                if isinstance(_data, dict):
-                    _iid = _data.get('item_id') or _data.get('iid')
-                    if _iid: return _nemc_to_utf8_str(_iid)
-        except Exception: pass
-        if os.path.basename(_cur.rstrip('/\\')) in _anchors + ('minecraftWorlds',): break
-        _par = os.path.dirname(_cur.rstrip('/\\'))
-        if _par == _cur: break
-        _cur = _par
-    parts = [x for x in norm.split('/') if x]
-    for idx, seg in enumerate(parts):
-        if seg in _anchors and idx + 1 < len(parts): return _nemc_to_utf8_str(parts[idx + 1])
-    return ''
+        _res = _nemc_to_utf8_str(norm[len('nemc_plain:'):].strip())
+    else:
+        _m = re.search(r'(?:behavior_packs|resource_packs|development_behavior_packs|development_resource_packs)/(\d+)_', norm)
+        if _m:
+            _res = _nemc_to_utf8_str(_m.group(1))
+        else:
+            _anchors = ('behavior_packs', 'resource_packs', 'development_behavior_packs', 'development_resource_packs')
+            _clean = norm.rstrip('/')
+            _cur = os.path.dirname(_clean) if (os.path.isfile(_clean) or (not os.path.isdir(_clean) and os.path.dirname(_clean))) else _clean
+            for _ in range(7):
+                if not _cur or _cur == '/' or _cur.endswith(':'): break
+                try:
+                    _ej = os.path.join(_cur, 'extra_info.json')
+                    if os.path.isfile(_ej):
+                        with open(_ej, 'rb') as _f:
+                            _data = json.loads(_f.read().decode('utf-8-sig'))
+                        if isinstance(_data, dict):
+                            _iid = _data.get('item_id') or _data.get('iid')
+                            if _iid:
+                                _res = _nemc_to_utf8_str(_iid)
+                                break
+                except Exception: pass
+                if os.path.basename(_cur.rstrip('/\\')) in _anchors + ('minecraftWorlds',): break
+                _par = os.path.dirname(_cur.rstrip('/\\'))
+                if _par == _cur: break
+                _cur = _par
+            if not _res:
+                parts = [x for x in norm.split('/') if x]
+                for idx, seg in enumerate(parts):
+                    if seg in _anchors and idx + 1 < len(parts):
+                        _res = _nemc_to_utf8_str(parts[idx + 1])
+                        break
+    if len(_nemc_iid_cache) >= 512: _nemc_iid_cache.clear()
+    _nemc_iid_cache[p] = _res
+    return _res
 def _nemc_detect_plain_item_id():
+    _f = None
     try:
-        for _fp, _, _, _ in reversed(traceback.extract_stack()):
+        _f = sys._getframe(1)
+        while _f is not None:
+            _fp = _f.f_code.co_filename
+            _f = _f.f_back
             if not _fp: continue
             _low = (_fp if isinstance(_fp, basestring) else _nemc_to_utf8_str(_fp)).replace('\\', '/').lower()
             if 'vanilla.mcp' in _low or 'generalsettings' in _low or 'mcp_mod_log' in _low or 'nemc_plain_py_loader' in _low:
@@ -197,6 +215,8 @@ def _nemc_detect_plain_item_id():
             _iid = _nemc_iid_from_path(_fp)
             if _iid: return _iid
     except Exception: pass
+    finally:
+        _f = None
     return ''
 def _nemc_ensure_reflection_hooks():
     for _log_mod_name in ('mcp_mod_log', 'common.mcp_mod_log', 'mod.common.mcp_mod_log'):

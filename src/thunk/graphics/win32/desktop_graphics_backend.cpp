@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Implements Win32 desktop IGraphicsBackend lifecycle, EGL 1.5 forwarding & GLES3 pipeline state.
+// nemc-size-exempt: Win32 IGraphicsBackend lifecycle, EGL 1.5 forwarding, GLES3 state & post-HUD trim.
 #include "nemc/thunk/graphics_backend.hpp"
 #include "nemc/common/log.hpp"
 #include "thunk/graphics/astc/astc_cache.hpp"
 #include "thunk/graphics/win32/dispatch/desktop_backend_impl.hpp"
 #include "thunk/graphics/win32/gl/win32_gles_bridge_ext.hpp"
+#include "thunk/graphics/win32/gl/win32_tex_compat.hpp"
 #include "thunk/graphics/win32/win32_gpu_init.hpp"
 
 #include <mutex>
@@ -18,7 +20,7 @@ namespace graphics::detail {
 Win32DesktopGraphicsBackend::Win32DesktopGraphicsBackend(std::uint32_t width,
                                                          std::uint32_t height,
                                                          std::string_view title)
-    : headless_(CreateHeadlessGraphicsBackend(width, height)), title_(title) {
+    : headless_(CreateHeadlessGraphicsBackendInternal(width, height, /*track_swap_timing=*/false)), title_(title) {
     InitWin32DesktopSurfaceAndGpu(win_, gpu_, bridge_, width, height, title_);
 }
 
@@ -85,6 +87,17 @@ bool Win32DesktopGraphicsBackend::IsTextInputActive() const noexcept { return wi
 void Win32DesktopGraphicsBackend::SetLoadingSwapPacing(bool enabled) noexcept { frame_timing_.SetLoadingPacing(enabled); }
 void Win32DesktopGraphicsBackend::SetLobbySwapPacing(bool active, int max_fps) noexcept {
     frame_timing_.SetLobbyPacing(active, max_fps);
+}
+void Win32DesktopGraphicsBackend::NotifyHudScreenReached() noexcept {
+    frame_timing_.NotifyHudReached();
+    pending_hud_render_trim_.store(true, std::memory_order_release);
+    graphics::astc::TrimAstcLruCacheAfterHud();
+    std::filesystem::path recipes_path;
+    try {
+        std::lock_guard lk(bridge_.mu);
+        recipes_path = bridge_.shader_cache.RecipesPath();
+    } catch (...) {}
+    bridge_.shader_cache.TrimAfterHud(recipes_path);
 }
 void Win32DesktopGraphicsBackend::SetUiFontMipmapsEnabled(bool enabled) noexcept { bridge_.ui_font_mip.SetEnabled(enabled); }
 
@@ -205,7 +218,7 @@ bool Win32DesktopGraphicsBackend::EglMakeCurrent(std::uint64_t d, std::uint64_t 
     return true;
 }
 bool Win32DesktopGraphicsBackend::EglReleaseThread() noexcept {
-    {
+    if (bridge_.IsLiveOnCurrentThreadFast()) {
         std::lock_guard lk(bridge_.mu);
         BridgeReleaseLiveOnCurrentThreadLocked(bridge_, gpu_);
     }
@@ -219,6 +232,10 @@ std::uint64_t Win32DesktopGraphicsBackend::EglGetCurrentSurface(std::int32_t rd)
 bool Win32DesktopGraphicsBackend::EglSwapBuffers(std::uint64_t d, std::uint64_t s) {
     if (!headless_->EglSwapBuffers(d, s)) return false;
     if (bridge_.IsPrimaryLiveOnCurrentThreadFast() && win_.open.load(std::memory_order_acquire)) {
+        if (pending_hud_render_trim_.load(std::memory_order_relaxed) &&
+            pending_hud_render_trim_.exchange(false, std::memory_order_acq_rel)) {
+            ShrinkThreadLocalTexScratchBuffers();
+        }
         bridge_.OnSwapBuffersLive();
         frame_capture_.CaptureFromActiveGlContext(
             win_.width.load(std::memory_order_relaxed),

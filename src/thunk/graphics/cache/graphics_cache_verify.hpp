@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Cross-platform cache, BC7, deferred-status & ASTC 3-state lock verification helpers.
+// nemc-size-exempt: Cohesive cross-platform graphics cache, BC7 & post-HUD trim verification helpers.
 #pragma once
 
 #include "nemc/thunk/graphics_backend.hpp"
@@ -349,9 +350,16 @@ inline bool VerifyFrameIntervalSpikeTelemetry() {
     sc.Reset();
     { ScopedSpikeTimer t(sc.astc_bc7_ns); }
     ++sc.inline_bc7_encodes;
+    ++sc.shader_misses;
+    ++sc.mipmap_gens;
     if (sc.inline_bc7_encodes != 1U) return false;
-    sc.Reset();
-    return sc.astc_bc7_ns == 0ULL && sc.inline_bc7_encodes == 0U;
+    // A pre-HUD / wrapped tracker (post_hud_active_ == false) MUST NOT wipe TLS spike counters.
+    FrameIntervalTracker pre_hud_tracker;
+    pre_hud_tracker.RecordSwap();
+    if (sc.inline_bc7_encodes != 1U || sc.shader_misses != 1U || sc.mipmap_gens != 1U) return false;
+    // A post-HUD tracker's RecordSwap() reads and resets TLS spike counters cleanly.
+    tracker.RecordSwap();
+    return sc.astc_bc7_ns == 0ULL && sc.inline_bc7_encodes == 0U && sc.shader_misses == 0U && sc.mipmap_gens == 0U;
 }
 
 inline bool VerifyShaderBinaryCachePreloadSkipStat(const std::filesystem::path& cache_dir) {
@@ -386,7 +394,34 @@ inline bool VerifyShaderBinaryCachePreloadSkipStat(const std::filesystem::path& 
     if (reader.Load(k3, fmt, out)) return false; // skipped NTFS stat because preload covered full cache
     if (reader.DiskFallbackReads() != 0ULL) return false;
 
-    // Also verify ShaderRecipeCache async checkpoint writes dirty recipes without blocking RenderThread.
+    // Post-HUD ClearRamCache() evicts RAM copies and re-enables clean disk fallback for all keys.
+    reader.ClearRamCache();
+    if (reader.RamCachedCount() != 0U || reader.RamCachedBytes() != 0U || reader.IsPreloadComplete()) return false;
+    out.clear(); fmt = 0;
+    if (!reader.Load(k1, fmt, out) || fmt != 0x92A0U || out != blob) return false;
+    out.clear(); fmt = 0;
+    if (!reader.Load(k2, fmt, out) || fmt != 0x92A0U || out != blob) return false;
+    out.clear(); fmt = 0;
+    if (!reader.HasKey(k3) || !reader.Load(k3, fmt, out) || fmt != 0x92A0U || out != blob) return false;
+    if (reader.DiskFallbackReads() < 3ULL) return false;
+
+    // Post-HUD burst Store(..., wait_if_full=false) exceeding kMaxQueuedWrites must NEVER leak dropped entries in RAM.
+    {
+        ShaderBinaryCache burst;
+        burst.SetCacheDir(cache_dir / "burst_noleak");
+        burst.ClearRamCache();
+        for (std::size_t i = 0; i < ShaderBinaryCache::kMaxQueuedWrites + 64U; ++i) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            std::string bk(32, 'a');
+            for (int d = 0; d < 8; ++d) bk[static_cast<std::size_t>(24 + d)] = kHex[(i >> ((7 - d) * 4)) & 0xFU];
+            (void)burst.Store(bk, 0x92A0U, blob.data(), blob.size(), /*wait_if_full=*/false);
+        }
+        burst.Flush();
+        if (burst.RamCachedCount() != 0U || burst.RamCachedBytes() != 0U) return false;
+        burst.Shutdown();
+    }
+
+    // Verify ShaderRecipeCache async checkpoint + post-HUD TrimAfterHud() string release & merge-on-save.
     const auto rpath = cache_dir / "shader_recipes_async.bin";
     ShaderRecipeCache rcache;
     (void)rcache.Record({{0x8B31U, "void main(){gl_Position=vec4(0.0);}"}}, {{0U, "aPos"}});
@@ -394,8 +429,72 @@ inline bool VerifyShaderBinaryCachePreloadSkipStat(const std::filesystem::path& 
     rcache.RequestAsyncCheckpoint(rpath);
     rcache.ShutdownAsync();
     if (rcache.IsDirty()) return false;
+    rcache.TrimAfterHud(rpath);
+    if (rcache.Count() != 0U || rcache.KnownKeyCount() != 1U || rcache.IsDirty()) return false;
+    // Duplicate of already-saved recipe must be ignored without marking dirty.
+    if (rcache.Record({{0x8B31U, "void main(){gl_Position=vec4(0.0);}"}}, {{0U, "aPos"}}) || rcache.IsDirty()) {
+        return false;
+    }
+    // Late post-HUD new recipe must merge with the previously persisted recipe file (zero loss).
+    if (!rcache.Record({{0x8B31U, "void main(){gl_Position=vec4(1.0);}"}}, {{0U, "aPos"}}) || !rcache.IsDirty()) {
+        return false;
+    }
+    if (!rcache.SaveToFile(rpath, true) || rcache.IsDirty() || rcache.Count() != 0U) return false;
     ShaderRecipeCache rverify;
-    return rverify.LoadFromFile(rpath) && rverify.Count() == 1U;
+    if (!rverify.LoadFromFile(rpath) || rverify.Count() != 2U) return false;
+    // If on-disk file cannot be read during merge-on-save, SaveToFile must refuse to overwrite it.
+    if (!rcache.Record({{0x8B31U, "void main(){gl_Position=vec4(2.0);}"}}, {{0U, "aPos"}})) return false;
+    const auto bad_rpath = cache_dir / "shader_recipes_corrupt.bin";
+    if (!nemc::AtomicWriteFile(bad_rpath, "CORRUPT_HEADER").ok()) return false;
+    if (rcache.SaveToFile(bad_rpath, true) || !rcache.IsDirty() || rcache.Count() != 1U) return false;
+
+    // Verify AstcRgbaLruCache::TrimAfterHud() drops RGBA8 and caps retained BC7 to <= 24 MiB.
+    {
+        static_assert(astc::AstcRgbaLruCache::kPostHudMaxBytes == 24ULL * 1024 * 1024);
+        astc::AstcRgbaLruCache lru;
+        auto rgba_blob = std::make_shared<std::vector<std::uint8_t>>(2ULL * 1024 * 1024, 0x11U);
+        lru.Put(astc::AstcCacheKey{1ULL, 1ULL, 0x93B0U, 512, 512, 4096}, rgba_blob, 0x8058U, false);
+        for (std::uint64_t i = 0; i < 14ULL; ++i) {
+            auto bc7_blob = std::make_shared<std::vector<std::uint8_t>>(2ULL * 1024 * 1024, static_cast<std::uint8_t>(i));
+            lru.Put(astc::AstcCacheKey{100ULL + i, 200ULL + i, 0x93B0U, 512, 512, 4096}, bc7_blob, 0x8E8CU, true);
+        }
+        if (lru.CurrentBytes() <= astc::AstcRgbaLruCache::kPostHudMaxBytes) return false;
+        lru.TrimAfterHud();
+        if (lru.MaxBytes() != astc::AstcRgbaLruCache::kPostHudMaxBytes ||
+            lru.CurrentBytes() > astc::AstcRgbaLruCache::kPostHudMaxBytes) {
+            return false;
+        }
+        if (lru.Get(astc::AstcCacheKey{1ULL, 1ULL, 0x93B0U, 512, 512, 4096}) != nullptr) return false;
+    }
+
+#ifdef _WIN32
+    // Verify Win32ShaderBinaryBridge::TrimAfterHud() keeps preloaded binary RAM cache warm while trimming recipes.
+    {
+        Win32ShaderBinaryBridge bridge;
+        bridge.SetCacheDir(cache_dir);
+        bridge.PreloadBinariesSync();
+        if (bridge.DiskCache()->RamCachedCount() == 0U) return false;
+        bridge.TrimAfterHud(bridge.RecipesPath());
+        if (bridge.DiskCache()->RamCachedCount() == 0U || !bridge.DiskCache()->IsPreloadComplete()) return false;
+        bridge.Shutdown();
+    }
+    // Verify RenderThread scratch buffers > 4 MiB shrink cleanly while <= 4 MiB stay intact.
+    {
+        auto& dec = ThreadLocalDecodeRgbaScratch();
+        auto& pbo = ThreadLocalPboReadScratch();
+        dec.reserve(kPostHudTexScratchMaxBytes + 1024ULL * 1024ULL);
+        pbo.reserve(kPostHudTexScratchMaxBytes + 512ULL * 1024ULL);
+        ShrinkThreadLocalTexScratchBuffers();
+        if (dec.capacity() > kPostHudTexScratchMaxBytes || pbo.capacity() > kPostHudTexScratchMaxBytes) return false;
+        dec.reserve(1024ULL * 1024ULL);
+        pbo.reserve(1024ULL * 1024ULL);
+        ShrinkThreadLocalTexScratchBuffers();
+        if (dec.capacity() < 1024ULL * 1024ULL || pbo.capacity() < 1024ULL * 1024ULL) return false;
+        std::vector<std::uint8_t>{}.swap(dec);
+        std::vector<std::uint8_t>{}.swap(pbo);
+    }
+#endif
+    return true;
 }
 
 } // namespace nemc::thunk::graphics::detail

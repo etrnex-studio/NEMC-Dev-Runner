@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -23,9 +24,30 @@ class Win32SecondaryContextTable {
 public:
     static constexpr std::size_t kMaxSecondarySlots = 16;
 
-    Win32SecondaryContextTable() = default;
+    // Lifetime-safe weak-reference gate letting exiting secondary threads unregister their TID
+    // without touching a destroyed Win32SecondaryContextTable.
+    struct DetachGate {
+        std::mutex mu;
+        Win32SecondaryContextTable* table = nullptr;
+        explicit DetachGate(Win32SecondaryContextTable* t) noexcept : table(t) {}
+        void UnregisterIfAlive(DWORD tid) noexcept {
+            std::lock_guard lk(mu);
+            if (table) (void)table->Unregister(tid);
+        }
+        void Detach() noexcept {
+            std::lock_guard lk(mu);
+            table = nullptr;
+        }
+    };
+
+    Win32SecondaryContextTable() : gate_(std::make_shared<DetachGate>(this)) {}
+    ~Win32SecondaryContextTable() {
+        if (gate_) gate_->Detach();
+    }
     Win32SecondaryContextTable(const Win32SecondaryContextTable&) = delete;
     Win32SecondaryContextTable& operator=(const Win32SecondaryContextTable&) = delete;
+
+    [[nodiscard]] std::weak_ptr<DetachGate> GetDetachGate() const noexcept { return gate_; }
 
     [[nodiscard]] bool HasAnyBound() const noexcept {
         return bound_count_.load(std::memory_order_acquire) != 0U;
@@ -109,6 +131,7 @@ private:
     std::atomic<std::uint32_t> bound_count_{0};
     std::array<Slot, kMaxSecondarySlots> slots_;
     mutable std::mutex mu_;
+    std::shared_ptr<DetachGate> gate_;
 };
 
 // Thread-safe guest->host GLsync handle table shared between primary and secondary contexts.

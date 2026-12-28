@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -93,9 +94,13 @@ public:
     }
 
     void RecordSwap() noexcept {
-        auto& tls_counters = RenderFrameSpikeCounters::Current();
-        const RenderFrameSpikeCounters snap = tls_counters;
-        tls_counters.Reset();
+        RenderFrameSpikeCounters snap{};
+        const bool post_hud = post_hud_active_.load(std::memory_order_acquire);
+        if (post_hud) {
+            auto& tls_counters = RenderFrameSpikeCounters::Current();
+            snap = tls_counters;
+            tls_counters.Reset();
+        }
 
         const std::int64_t pace_us = ResolvePaceIntervalUs();
         if (pace_us > 0) {
@@ -130,7 +135,7 @@ public:
             prev_swap_ = now;
             has_prev_ = true;
         }
-        if (has_delta) RecordSwapIntervalUs(us, &snap);
+        if (has_delta) RecordSwapIntervalUs(us, post_hud ? &snap : nullptr);
     }
 
     void FillStats(GraphicsStats& out) const noexcept {
@@ -260,5 +265,9 @@ private:
     std::array<std::uint64_t, kHistBuckets> post_hud_hist_{};
     std::array<std::uint64_t, kHistBuckets> post_hud_bucket_max_us_{};
 };
+
+// Internal factory allowing Win32DesktopGraphicsBackend to suppress redundant swap-timing work in its wrapped headless fallback.
+[[nodiscard]] std::unique_ptr<IGraphicsBackend> CreateHeadlessGraphicsBackendInternal(
+    std::uint32_t width, std::uint32_t height, bool track_swap_timing);
 
 } // namespace nemc::thunk::graphics::detail

@@ -98,7 +98,7 @@ struct AssetManagerState {
         return fallback;
     }
 
-    static constexpr std::uint64_t kPoolBytes = 16ULL * 1024 * 1024;
+    static constexpr std::uint64_t kPoolBytes = 8ULL * 1024 * 1024;
 
     GuestAddr scratch_base = 0;
     std::uint64_t scratch_size = 0;

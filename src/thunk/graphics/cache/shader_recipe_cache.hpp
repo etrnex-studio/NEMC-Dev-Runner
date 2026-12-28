@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Generic runtime GLSL shader recipe store (shader_recipes.bin) deduplicated by content hash.
 // Covers all 3D, OreUI, Cocos & mod shaders automatically and survives GPU driver updates.
+// nemc-size-exempt: Cohesive GLSL shader recipe store with stage dedup, async checkpoint & post-HUD trim.
 #pragma once
 
 #include "nemc/common/atomic_file.hpp"
@@ -53,11 +54,29 @@ public:
 
     void Clear() {
         std::lock_guard lk(mu_);
-        recipes_.clear();
+        std::vector<ShaderRecipeEntry>{}.swap(recipes_);
         seen_keys_.clear();
         dirty_ = false;
+        pruned_saved_recipes_ = false;
         ++record_gen_;
         dirty_flag_.store(false, std::memory_order_release);
+    }
+
+    // Persists any dirty recipes to disk and releases in-memory GLSL source strings post-HUD.
+    // Keeps seen_keys_ so already-saved recipes are not re-recorded; late new recipes merge on SaveToFile().
+    void TrimAfterHud(const std::filesystem::path& path) {
+        ShutdownAsync();
+        if (!path.empty() && IsDirty()) {
+            (void)SaveToFile(path, true);
+        }
+        std::lock_guard save_lk(save_mu_);
+        std::lock_guard lk(mu_);
+        if (!dirty_ || path.empty()) {
+            if (!recipes_.empty() && !path.empty()) {
+                pruned_saved_recipes_ = true;
+            }
+            std::vector<ShaderRecipeEntry>{}.swap(recipes_);
+        }
     }
 
     [[nodiscard]] bool IsDirty() const noexcept { return dirty_flag_.load(std::memory_order_acquire); }
@@ -96,6 +115,11 @@ public:
         return recipes_.size();
     }
 
+    [[nodiscard]] std::size_t KnownKeyCount() const noexcept {
+        std::lock_guard lk(mu_);
+        return seen_keys_.size();
+    }
+
     [[nodiscard]] bool Record(std::vector<ShaderRecipeStage> stages,
                               std::vector<std::pair<std::uint32_t, std::string>> attribs) {
         if (stages.empty()) return false;
@@ -112,7 +136,7 @@ public:
         const RecipeKey rk{h1, h2};
 
         std::lock_guard lk(mu_);
-        if (recipes_.size() >= kMaxRecipes || seen_keys_.find(rk) != seen_keys_.end()) return false;
+        if (seen_keys_.size() >= kMaxRecipes || seen_keys_.find(rk) != seen_keys_.end()) return false;
         seen_keys_.insert(rk);
         recipes_.push_back(ShaderRecipeEntry{h1, h2, std::move(stages), std::move(attribs)});
         dirty_ = true;
@@ -127,101 +151,51 @@ public:
     }
 
     [[nodiscard]] bool LoadFromFile(const std::filesystem::path& path) {
-        std::error_code ec;
-        const auto fsz = std::filesystem::file_size(path, ec);
-        if (ec || fsz < sizeof(Header) || fsz > kMaxFileBytes) return false;
-
-        std::ifstream in(path, std::ios::binary);
-        if (!in) return false;
-        std::vector<std::uint8_t> raw(static_cast<std::size_t>(fsz));
-        in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
-        if (in.gcount() != static_cast<std::streamsize>(raw.size())) return false;
-
-        Header hdr{};
-        std::memcpy(&hdr, raw.data(), sizeof(hdr));
-        if (std::memcmp(hdr.magic, kMagic, sizeof(kMagic)) != 0 ||
-            hdr.version != kFormatVersion ||
-            hdr.recipe_count > kMaxRecipes ||
-            hdr.stage_count > kMaxRecipes * 4U) {
-            return false;
-        }
-        const std::uint8_t* body = raw.data() + sizeof(hdr);
-        const std::size_t body_len = raw.size() - sizeof(hdr);
-        if (ComputeCrc32(body, body_len) != hdr.crc32) return false;
-
-        std::size_t off = 0;
-        auto read_u32 = [&](std::uint32_t& out) noexcept -> bool {
-            if (off + 4 > body_len) return false;
-            std::memcpy(&out, body + off, 4);
-            off += 4;
-            return true;
-        };
-        auto read_u64 = [&](std::uint64_t& out) noexcept -> bool {
-            if (off + 8 > body_len) return false;
-            std::memcpy(&out, body + off, 8);
-            off += 8;
-            return true;
-        };
-        auto read_str = [&](std::string& out, std::size_t max_len) -> bool {
-            std::uint32_t len = 0;
-            if (!read_u32(len) || len > max_len || off + len > body_len) return false;
-            out.assign(reinterpret_cast<const char*>(body + off), len);
-            off += len;
-            return true;
-        };
-
-        std::vector<ShaderRecipeStage> stage_table;
-        stage_table.reserve(hdr.stage_count);
-        for (std::uint32_t i = 0; i < hdr.stage_count; ++i) {
-            ShaderRecipeStage st;
-            if (!read_u32(st.shader_type) || !read_str(st.source, kMaxStageBytes) || st.source.empty()) return false;
-            stage_table.push_back(std::move(st));
-        }
-
         std::vector<ShaderRecipeEntry> loaded;
         std::unordered_set<RecipeKey, RecipeKeyHash> keys;
-        loaded.reserve(hdr.recipe_count);
-        for (std::uint32_t i = 0; i < hdr.recipe_count; ++i) {
-            ShaderRecipeEntry ent;
-            std::uint32_t st_n = 0, attr_n = 0;
-            if (!read_u64(ent.hash1) || !read_u64(ent.hash2) || !read_u32(st_n) || st_n == 0 || st_n > 8U) return false;
-            ent.stages.reserve(st_n);
-            for (std::uint32_t s = 0; s < st_n; ++s) {
-                std::uint32_t idx = 0;
-                if (!read_u32(idx) || idx >= stage_table.size()) return false;
-                ent.stages.push_back(stage_table[idx]);
-            }
-            if (!read_u32(attr_n) || attr_n > 64U) return false;
-            ent.attribs.reserve(attr_n);
-            for (std::uint32_t a = 0; a < attr_n; ++a) {
-                std::uint32_t loc = 0;
-                std::string name;
-                if (!read_u32(loc) || !read_str(name, 256U)) return false;
-                ent.attribs.emplace_back(loc, std::move(name));
-            }
-            const RecipeKey rk{ent.hash1, ent.hash2};
-            if (keys.insert(rk).second) loaded.push_back(std::move(ent));
-        }
-        if (off != body_len) return false;
+        if (!ReadEntriesFromFile(path, loaded, keys)) return false;
 
         std::lock_guard lk(mu_);
         recipes_ = std::move(loaded);
         seen_keys_ = std::move(keys);
         dirty_ = false;
+        pruned_saved_recipes_ = false;
         ++record_gen_;
         dirty_flag_.store(false, std::memory_order_release);
         return true;
     }
 
     [[nodiscard]] bool SaveToFile(const std::filesystem::path& path, bool only_if_dirty = true) {
+        std::lock_guard save_lk(save_mu_);
         std::vector<ShaderRecipeEntry> snap;
         std::uint64_t snap_gen = 0;
+        bool merge_from_disk = false;
         {
             std::lock_guard lk(mu_);
             if (only_if_dirty && !dirty_) return true;
             if (recipes_.empty()) return true;
             snap = recipes_;
             snap_gen = record_gen_;
+            merge_from_disk = pruned_saved_recipes_;
+        }
+        if (merge_from_disk) {
+            std::error_code exist_ec;
+            const bool exists = std::filesystem::exists(path, exist_ec);
+            if (exist_ec) return false;
+            if (exists) {
+                std::vector<ShaderRecipeEntry> base_entries;
+                std::unordered_set<RecipeKey, RecipeKeyHash> base_keys;
+                if (!ReadEntriesFromFile(path, base_entries, base_keys)) {
+                    return false;
+                }
+                for (auto& ent : snap) {
+                    if (base_entries.size() >= kMaxRecipes) break;
+                    if (base_keys.insert(RecipeKey{ent.hash1, ent.hash2}).second) {
+                        base_entries.push_back(std::move(ent));
+                    }
+                }
+                snap = std::move(base_entries);
+            }
         }
 
         // Deduplicate shader stages across programs to keep shader_recipes.bin compact (~300 KB).
@@ -306,11 +280,108 @@ public:
         if (record_gen_ == snap_gen) {
             dirty_ = false;
             dirty_flag_.store(false, std::memory_order_release);
+            if (pruned_saved_recipes_) {
+                std::vector<ShaderRecipeEntry>{}.swap(recipes_);
+            }
         }
         return true;
     }
 
 private:
+    struct RecipeKey {
+        std::uint64_t h1 = 0;
+        std::uint64_t h2 = 0;
+        bool operator==(const RecipeKey& o) const noexcept { return h1 == o.h1 && h2 == o.h2; }
+    };
+    struct RecipeKeyHash {
+        [[nodiscard]] std::size_t operator()(const RecipeKey& k) const noexcept {
+            const std::uint64_t h = k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ULL);
+            return static_cast<std::size_t>(h ^ (h >> 33));
+        }
+    };
+
+    [[nodiscard]] static bool ReadEntriesFromFile(
+        const std::filesystem::path& path,
+        std::vector<ShaderRecipeEntry>& out_loaded,
+        std::unordered_set<RecipeKey, RecipeKeyHash>& out_keys) {
+        std::error_code ec;
+        const auto fsz = std::filesystem::file_size(path, ec);
+        if (ec || fsz < sizeof(Header) || fsz > kMaxFileBytes) return false;
+
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return false;
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(fsz));
+        in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        if (in.gcount() != static_cast<std::streamsize>(raw.size())) return false;
+
+        Header hdr{};
+        std::memcpy(&hdr, raw.data(), sizeof(hdr));
+        if (std::memcmp(hdr.magic, kMagic, sizeof(kMagic)) != 0 ||
+            hdr.version != kFormatVersion ||
+            hdr.recipe_count > kMaxRecipes ||
+            hdr.stage_count > kMaxRecipes * 4U) {
+            return false;
+        }
+        const std::uint8_t* body = raw.data() + sizeof(hdr);
+        const std::size_t body_len = raw.size() - sizeof(hdr);
+        if (ComputeCrc32(body, body_len) != hdr.crc32) return false;
+
+        std::size_t off = 0;
+        auto read_u32 = [&](std::uint32_t& out) noexcept -> bool {
+            if (off + 4 > body_len) return false;
+            std::memcpy(&out, body + off, 4);
+            off += 4;
+            return true;
+        };
+        auto read_u64 = [&](std::uint64_t& out) noexcept -> bool {
+            if (off + 8 > body_len) return false;
+            std::memcpy(&out, body + off, 8);
+            off += 8;
+            return true;
+        };
+        auto read_str = [&](std::string& out, std::size_t max_len) -> bool {
+            std::uint32_t len = 0;
+            if (!read_u32(len) || len > max_len || off + len > body_len) return false;
+            out.assign(reinterpret_cast<const char*>(body + off), len);
+            off += len;
+            return true;
+        };
+
+        std::vector<ShaderRecipeStage> stage_table;
+        stage_table.reserve(hdr.stage_count);
+        for (std::uint32_t i = 0; i < hdr.stage_count; ++i) {
+            ShaderRecipeStage st;
+            if (!read_u32(st.shader_type) || !read_str(st.source, kMaxStageBytes) || st.source.empty()) return false;
+            stage_table.push_back(std::move(st));
+        }
+
+        out_loaded.clear();
+        out_keys.clear();
+        out_loaded.reserve(hdr.recipe_count);
+        for (std::uint32_t i = 0; i < hdr.recipe_count; ++i) {
+            ShaderRecipeEntry ent;
+            std::uint32_t st_n = 0, attr_n = 0;
+            if (!read_u64(ent.hash1) || !read_u64(ent.hash2) || !read_u32(st_n) || st_n == 0 || st_n > 8U) return false;
+            ent.stages.reserve(st_n);
+            for (std::uint32_t s = 0; s < st_n; ++s) {
+                std::uint32_t idx = 0;
+                if (!read_u32(idx) || idx >= stage_table.size()) return false;
+                ent.stages.push_back(stage_table[idx]);
+            }
+            if (!read_u32(attr_n) || attr_n > 64U) return false;
+            ent.attribs.reserve(attr_n);
+            for (std::uint32_t a = 0; a < attr_n; ++a) {
+                std::uint32_t loc = 0;
+                std::string name;
+                if (!read_u32(loc) || !read_str(name, 256U)) return false;
+                ent.attribs.emplace_back(loc, std::move(name));
+            }
+            const RecipeKey rk{ent.hash1, ent.hash2};
+            if (out_keys.insert(rk).second) out_loaded.push_back(std::move(ent));
+        }
+        return off == body_len;
+    }
+
     void CheckpointWorkerMain() noexcept {
         (void)nemc::ApplyCurrentThreadQos(nemc::ThreadQosTier::BackgroundUtility);
         while (true) {
@@ -338,18 +409,6 @@ private:
         std::uint32_t crc32 = 0;
     };
     static_assert(sizeof(Header) == 24);
-
-    struct RecipeKey {
-        std::uint64_t h1 = 0;
-        std::uint64_t h2 = 0;
-        bool operator==(const RecipeKey& o) const noexcept { return h1 == o.h1 && h2 == o.h2; }
-    };
-    struct RecipeKeyHash {
-        [[nodiscard]] std::size_t operator()(const RecipeKey& k) const noexcept {
-            const std::uint64_t h = k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ULL);
-            return static_cast<std::size_t>(h ^ (h >> 33));
-        }
-    };
 
     static std::uint64_t HashStage(const ShaderRecipeStage& st) noexcept {
         std::uint64_t h = 0xCBF29CE484222325ULL ^ (static_cast<std::uint64_t>(st.shader_type) << 32);
@@ -405,9 +464,11 @@ private:
     }
 
     mutable std::mutex mu_;
+    std::mutex save_mu_;
     std::vector<ShaderRecipeEntry> recipes_;
     std::unordered_set<RecipeKey, RecipeKeyHash> seen_keys_;
     bool dirty_ = false;
+    bool pruned_saved_recipes_ = false;
     std::uint64_t record_gen_ = 0;
     std::atomic<bool> dirty_flag_{false};
     std::atomic<std::uint64_t> tmp_seq_{0};

@@ -127,6 +127,7 @@ inline void FinalizeRunTelemetry(
         cpu->RequestStopAllThreads();
     }
     if (thunks) {
+        thunk::StopAllAndroidAudio(*thunks);
         thunk::WakeAllAndroidLoopers(*thunks);
         thunk::WakeAllBionicSync(*thunks);
         summary.asset_stats = thunk::GetAssetManagerStats(*thunks);

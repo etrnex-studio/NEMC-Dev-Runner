@@ -132,11 +132,7 @@ public:
         }
 
         if (!wasapi_active_.load(std::memory_order_acquire)) {
-            const std::uint32_t wait_ms = std::clamp<std::uint32_t>(
-                static_cast<std::uint32_t>((static_cast<std::int64_t>(frame_count) * 1000LL) /
-                                           std::max(1, sample_rate_)),
-                2U, 30U);
-            (void)WaitForStopMs(wait_ms);
+            PaceSilentWrite(frame_count);
             return;
         }
 
@@ -181,11 +177,54 @@ private:
 
     [[nodiscard]] bool WaitForStopMs(std::uint32_t ms) noexcept {
         if (ShouldStop()) return true;
+        std::uint32_t remaining = ms;
+        while (remaining > 0U && !ShouldStop()) {
+            const std::uint32_t slice = std::min<std::uint32_t>(remaining, 25U);
 #ifdef _WIN32
-        if (stop_event_) return ::WaitForSingleObject(stop_event_, ms) == WAIT_OBJECT_0;
+            if (stop_event_) {
+                if (::WaitForSingleObject(stop_event_, slice) == WAIT_OBJECT_0) return true;
+            } else {
+                std::unique_lock<std::mutex> lk(ring_mu_);
+                if (ring_cv_.wait_for(lk, std::chrono::milliseconds(slice), [this]() { return ShouldStop(); })) {
+                    return true;
+                }
+            }
+#else
+            std::unique_lock<std::mutex> lk(ring_mu_);
+            if (ring_cv_.wait_for(lk, std::chrono::milliseconds(slice), [this]() { return ShouldStop(); })) {
+                return true;
+            }
 #endif
-        std::unique_lock<std::mutex> lk(ring_mu_);
-        return ring_cv_.wait_for(lk, std::chrono::milliseconds(ms), [this]() { return ShouldStop(); });
+            remaining -= slice;
+        }
+        return ShouldStop();
+    }
+
+    void PaceSilentWrite(std::uint32_t frame_count) noexcept {
+        if (ShouldStop()) return;
+        const std::int64_t frame_us = std::clamp<std::int64_t>(
+            (static_cast<std::int64_t>(frame_count) * 1'000'000LL) / std::max(1, sample_rate_),
+            1000LL, 250'000LL);
+        const auto now = std::chrono::steady_clock::now();
+        const auto dur = std::chrono::microseconds(frame_us);
+        std::chrono::steady_clock::time_point target{};
+        {
+            std::lock_guard<std::mutex> lk(ring_mu_);
+            if (next_silent_deadline_ == std::chrono::steady_clock::time_point{} ||
+                now > next_silent_deadline_ + std::chrono::milliseconds(50)) {
+                next_silent_deadline_ = now + dur;
+            } else {
+                next_silent_deadline_ += dur;
+            }
+            target = next_silent_deadline_;
+        }
+        const auto rem = target - now;
+        if (rem > std::chrono::microseconds::zero()) {
+            const auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(rem).count();
+            const auto wait_ms = static_cast<std::uint32_t>(
+                std::clamp<std::int64_t>((rem_us + 999LL) / 1000LL, 1LL, 250LL));
+            (void)WaitForStopMs(wait_ms);
+        }
     }
 
     void StartWasapiThread() {
@@ -298,6 +337,7 @@ private:
     std::size_t ring_read_ = 0;
     std::size_t ring_write_ = 0;
     std::size_t ring_count_ = 0;
+    std::chrono::steady_clock::time_point next_silent_deadline_{};
 
     std::mutex thread_mu_;
     std::thread worker_;

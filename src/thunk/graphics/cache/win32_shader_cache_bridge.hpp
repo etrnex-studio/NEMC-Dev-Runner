@@ -63,7 +63,23 @@ public:
     [[nodiscard]] std::size_t PendingHarvestCount() const noexcept { return harvest_queue_.Size(); }
 
     [[nodiscard]] ShaderBinaryCache* DiskCache() noexcept { return &disk_cache_; }
+    [[nodiscard]] std::filesystem::path RecipesPath() const { return recipes_path_; }
     [[nodiscard]] std::vector<ShaderRecipeEntry> SnapshotRecipes() const { return recipe_cache_.Snapshot(); }
+
+    void TrimAfterHud(const std::filesystem::path& recipes_path) noexcept {
+        const std::size_t bin_bytes = disk_cache_.RamCachedBytes();
+        const std::size_t recipe_cnt = recipe_cache_.Count();
+        // Keep preloaded shader binaries warm in RAM (~8.6 MiB) so post-HUD UI opens never pay
+        // synchronous ifstream + CRC32 reads on RenderThread; only trim verbose recipe strings.
+        try {
+            recipe_cache_.TrimAfterHud(recipes_path);
+        } catch (...) {}
+        if (recipe_cnt > 0) {
+            log::Info("DesktopGfx", "Trimmed post-HUD shader recipe cache (recipes=" +
+                                        std::to_string(recipe_cnt) + ", kept binaries=" +
+                                        std::to_string(bin_bytes / (1024 * 1024)) + " MiB)");
+        }
+    }
     [[nodiscard]] const std::string& DriverFingerprint() const noexcept { return driver_fingerprint_; }
     [[nodiscard]] bool IsDriverProbed() const noexcept { return driver_probed_; }
     [[nodiscard]] bool IsProgramBinarySupported() const noexcept { return program_binary_supported_; }

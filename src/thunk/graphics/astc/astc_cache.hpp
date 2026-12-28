@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Bounded row-parallel ASTC worker pool (max 4), 64 MiB RGBA8/BC7 RAM LRU, and async disk cache.
+// Bounded row-parallel ASTC worker pool (max 4), 64 MiB boot / 24 MiB post-HUD RGBA8/BC7 RAM LRU & async disk cache.
 // All worker threads join deterministically on Shutdown() / destruction (zero detached threads).
 #pragma once
 
@@ -95,6 +95,7 @@ struct AstcCachedEntry {
 class AstcRgbaLruCache {
 public:
     static constexpr std::size_t kDefaultMaxBytes = 64ULL * 1024 * 1024;
+    static constexpr std::size_t kPostHudMaxBytes = 24ULL * 1024 * 1024;
     static constexpr std::size_t kMaxSingleEntryBytes = 16ULL * 1024 * 1024;
 
     void Clear() noexcept {
@@ -102,6 +103,40 @@ public:
         map_.clear();
         lru_.clear();
         current_bytes_ = 0;
+    }
+
+    void SetMaxBytes(std::size_t max_bytes) noexcept {
+        std::lock_guard lk(mu_);
+        max_bytes_ = max_bytes;
+        EvictLocked(0);
+    }
+
+    void ShrinkTo(std::size_t max_bytes) noexcept {
+        std::lock_guard lk(mu_);
+        max_bytes_ = std::min(max_bytes_, max_bytes);
+        EvictLocked(0);
+        if (lru_.empty()) {
+            std::unordered_map<AstcCacheKey, std::list<Node>::iterator, AstcCacheKeyHash>{}.swap(map_);
+        }
+    }
+
+    // Evicts uncompressed RGBA8 entries and trims retained BC7 RAM LRU to kPostHudMaxBytes (24 MiB).
+    void TrimAfterHud() noexcept {
+        std::lock_guard lk(mu_);
+        for (auto it = lru_.begin(); it != lru_.end(); ) {
+            if (!it->entry.is_bc7) {
+                current_bytes_ -= it->bytes;
+                map_.erase(it->key);
+                it = lru_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        max_bytes_ = std::min(max_bytes_, kPostHudMaxBytes);
+        EvictLocked(0);
+        if (lru_.empty()) {
+            std::unordered_map<AstcCacheKey, std::list<Node>::iterator, AstcCacheKeyHash>{}.swap(map_);
+        }
     }
 
     // Evicts only uncompressed RGBA8 entries so compact 4:1 BC7 entries stay resident across HUD.
@@ -121,6 +156,11 @@ public:
     [[nodiscard]] std::size_t CurrentBytes() const noexcept {
         std::lock_guard lk(mu_);
         return current_bytes_;
+    }
+
+    [[nodiscard]] std::size_t MaxBytes() const noexcept {
+        std::lock_guard lk(mu_);
+        return max_bytes_;
     }
 
     [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> Get(const AstcCacheKey& key) noexcept {
@@ -322,12 +362,18 @@ inline AstcDecodeRuntime& GlobalAstcRuntime() {
 }
 
 inline void SetAstcDiskCacheDir(const std::filesystem::path& dir) {
-    GlobalAstcRuntime().disk_cache.SetCacheDir(dir);
+    auto& rt = GlobalAstcRuntime();
+    rt.cache.SetMaxBytes(AstcRgbaLruCache::kDefaultMaxBytes);
+    rt.disk_cache.SetCacheDir(dir);
 }
 
 inline void ClearAstcRgbaLruCache() noexcept {
-    // Retain 64 MiB BC7 entries across HUD while releasing bulky RGBA8 entries.
+    // Retain bounded BC7 entries across HUD while releasing bulky RGBA8 entries.
     GlobalAstcRuntime().cache.ClearRgbaOnly();
+}
+
+inline void TrimAstcLruCacheAfterHud() noexcept {
+    GlobalAstcRuntime().cache.TrimAfterHud();
 }
 
 inline void ShutdownAstcDecodeRuntime() noexcept {

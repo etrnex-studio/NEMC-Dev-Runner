@@ -227,6 +227,8 @@ def _read_json_file(path):
 def _resolve_saved_packs(world_dir, json_name, pack_subdir, pack_roots=None):
     if not world_dir: return None
     data = _read_json_file(os.path.join(world_dir, json_name))
+    if (not isinstance(data, list) or not data) and json_name.startswith('netease_'):
+        data = _read_json_file(os.path.join(world_dir, json_name[len('netease_'):]))
     if not isinstance(data, list) or not data: return None
     want_ids = []
     for item in data:
@@ -240,21 +242,25 @@ def _resolve_saved_packs(world_dir, json_name, pack_subdir, pack_roots=None):
     roots = list(pack_roots) if pack_roots is not None else list(cand_pack_roots)
     w_base = os.path.dirname(os.path.dirname(world_dir))
     if w_base and w_base not in roots: roots.insert(0, w_base)
+    subdirs = [pack_subdir]
+    if not pack_subdir.startswith('development_'):
+        subdirs.append('development_' + pack_subdir)
     uuid_to_dir = {}
     for root in roots:
-        pdir = os.path.join(root, pack_subdir)
-        if not os.path.isdir(pdir): continue
-        try: entries = sorted(os.listdir(pdir))
-        except Exception: continue
-        for entry in entries:
-            mf = _read_json_file(os.path.join(pdir, entry, 'manifest.json'))
-            if not isinstance(mf, dict): continue
-            hdr = mf.get('header')
-            uid = hdr.get('uuid') if isinstance(hdr, dict) else None
-            if uid:
-                try: uid_l = uid.strip().lower()
-                except Exception: uid_l = ''
-                if uid_l and uid_l not in uuid_to_dir: uuid_to_dir[uid_l] = entry
+        for sub in subdirs:
+            pdir = os.path.join(root, sub)
+            if not os.path.isdir(pdir): continue
+            try: entries = sorted(os.listdir(pdir))
+            except Exception: continue
+            for entry in entries:
+                mf = _read_json_file(os.path.join(pdir, entry, 'manifest.json'))
+                if not isinstance(mf, dict): continue
+                hdr = mf.get('header')
+                uid = hdr.get('uuid') if isinstance(hdr, dict) else None
+                if uid:
+                    try: uid_l = uid.strip().lower()
+                    except Exception: uid_l = ''
+                    if uid_l and uid_l not in uuid_to_dir: uuid_to_dir[uid_l] = entry
     resolved = []
     for pid in want_ids:
         folder = uuid_to_dir.get(pid)
