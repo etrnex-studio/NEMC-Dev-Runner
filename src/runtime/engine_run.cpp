@@ -6,6 +6,7 @@
 #include "nemc/common/input_event.hpp"
 #include "nemc/common/log.hpp"
 #include "nemc/runtime/input_context.hpp"
+#include "nemc/thunk/bionic_shim.hpp"
 #include "runtime/cocos_lifecycle.hpp"
 #include "runtime/run_helpers.hpp"
 #include "runtime/world_progress.hpp"
@@ -104,7 +105,7 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
     const auto run_fs_start = std::filesystem::file_time_type::clock::now();
     std::uint64_t js_cb_handle = 0;
 
-    constexpr int kLoadingSwapPacingFps = 30; // 33 ms swap pacing during boot/loading to free cores for chunk workers.
+    constexpr int kLoadingSwapPacingFps = 240; // 4.2 ms swap pacing during boot/loading (avoids 30 FPS boot floor while capping empty-frame spin).
     int active_swap_cap_fps = 0;
     if (cpu_) cpu_->SetLoadingPhase(true);
     if (graphics_) {
@@ -116,6 +117,7 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
         graphics_->SetLobbySwapPacing(active_swap_cap_fps > 0, active_swap_cap_fps);
     }
     const auto finalize_telemetry = [&]() {
+        JoinHudCleanupThread();
         detail::FinalizeRunTelemetry(
             summary, graphics_.get(), cpu_.get(), thunks_.get(), asset_store_.get(), jvm_.get(),
             lobby_bridge_.get(),
@@ -312,14 +314,28 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
         if (summary.reached_hud_screen && !hud_jit_notified) {
             hud_jit_notified = true;
             if (cpu_) cpu_->NotifyHudScreenReached();
-            if (graphics_) graphics_->NotifyHudScreenReached();
-            if (asset_store_) asset_store_->TrimAfterHud();
-            thunk::ClearAstcRgbaLruCache();
             if (graphics_ && active_swap_cap_fps != 0) {
                 graphics_->SetLobbySwapPacing(false, 0);
                 active_swap_cap_fps = 0;
             }
             last_prewarm_tp = std::chrono::steady_clock::now();
+            // Offload heavy one-shot post-HUD cleanup (shader recipes/ASTC/APK LRU/Bionic heap)
+            // to a bounded EcoQoS background thread joined before teardown/ResetState().
+            JoinHudCleanupThread();
+            auto run_post_hud_cleanup = [gfx = graphics_.get(), store = asset_store_.get(),
+                                         th = thunks_.get()]() noexcept {
+                (void)ApplyCurrentThreadQos(ThreadQosTier::BackgroundUtility);
+                try {
+                    if (gfx) gfx->NotifyHudScreenReached();
+                    if (store) store->TrimAfterHud();
+                    if (th) thunk::TrimBionicHeapAfterHud(*th);
+                } catch (...) {}
+            };
+            try {
+                hud_cleanup_thread_ = std::thread(run_post_hud_cleanup);
+            } catch (...) {
+                run_post_hud_cleanup();
+            }
         }
         if (hud_jit_notified && cpu_) {
             const auto now_tp = std::chrono::steady_clock::now();
@@ -386,6 +402,7 @@ Result<RunSummary> RuntimeEngine::Run(const EngineOptions& opts) {
                     if (lobby_bridge_) lobby_bridge_->RequestShutdown();
                     if (cpu_) cpu_->RequestStopAllThreads();
                     if (thunks_) {
+                        thunk::StopAllAndroidAudio(*thunks_);
                         thunk::WakeAllAndroidLoopers(*thunks_);
                         thunk::WakeAllBionicSync(*thunks_);
                     }

@@ -52,6 +52,15 @@ public:
     void SetLoadingPhase(bool loading) noexcept override;
     [[nodiscard]] bool IsLoadingPhase() const noexcept;
     [[nodiscard]] std::uint32_t AdaptiveDirectIrSlotCount() const noexcept;
+    [[nodiscard]] std::uint32_t DeferredPrimaryDirectIrCount() const noexcept;
+    [[nodiscard]] bool IsThreadUsingDirectIr(std::uint64_t thread_handle) const noexcept;
+    [[nodiscard]] bool IsRenderDirectIrPrewarmReady() const noexcept;
+    [[nodiscard]] std::uint64_t RenderDirectIrPrewarmHandoffCount() const noexcept;
+    void ShrinkSharedCodeCache(std::size_t target_bytes) noexcept;
+    [[nodiscard]] std::size_t MainSlotCacheUsedBytes() const noexcept;
+    [[nodiscard]] std::size_t MainSlotCacheCapacityBytes() const noexcept;
+    [[nodiscard]] std::size_t ThreadSlotCacheUsedBytes(std::uint64_t thread_handle) const noexcept;
+    [[nodiscard]] std::size_t ThreadSlotCacheCapacityBytes(std::uint64_t thread_handle) const noexcept;
     void NotifyHudScreenReached() noexcept override;
     void TickIdlePrewarm(std::uint64_t budget_us) noexcept override;
     [[nodiscard]] std::uint64_t DirectIrPostHudReoptCount() const noexcept override;

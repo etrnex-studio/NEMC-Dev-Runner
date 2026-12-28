@@ -2,6 +2,7 @@
 // Private L3 Dynarmic A64 UserCallbacks implementation backed by FastmemArena.
 // Enforces W^X/committed bounds checks, atomic exclusive CAS, V0-V31 sync, HLT thunks, and SVC.
 #pragma once
+// nemc-size-exempt: Cohesive FastmemCallbacks interface and adaptive Direct-IR promotion policy helpers.
 
 #include "nemc/common/host_thread_qos.hpp"
 
@@ -21,7 +22,8 @@ inline constexpr std::uint64_t kAdaptiveCompiledBlocksThreshold = 1024ULL;
 inline constexpr std::uint64_t kAdaptiveCpuSampleIntervalMs = 100ULL;
 inline constexpr std::uint64_t kAdaptiveCpuUtilThresholdPermille = 350ULL; // >= 35% real OS CPU
 inline constexpr std::uint32_t kAdaptiveActiveSamplesThreshold = 5U;       // 5 x 100ms = 500ms sustained
-inline constexpr std::uint64_t kAdaptivePromoteStaggerMs = 400ULL;
+inline constexpr std::uint64_t kAdaptivePromoteStaggerMs = 600ULL;
+inline constexpr std::uint64_t kPostHudAdaptiveCooldownMs = 1500ULL;
 
 [[nodiscard]] constexpr std::uint32_t ComputeAdaptiveDirectIrCap(std::uint32_t physical_cores) noexcept {
     if (physical_cores >= kMaxAdaptiveDirectIrThreadsCeiling) return kMaxAdaptiveDirectIrThreadsCeiling;
@@ -50,6 +52,15 @@ inline constexpr std::uint64_t kAdaptivePromoteStaggerMs = 400ULL;
     std::uint64_t stagger_ms = kAdaptivePromoteStaggerMs) noexcept {
     const std::uint64_t prev = last_promo_ms.load(std::memory_order_acquire);
     return prev == 0ULL || now_ms < prev || (now_ms - prev) >= stagger_ms;
+}
+
+[[nodiscard]] inline bool IsPostHudAdaptiveCooldownElapsed(
+    const std::atomic<std::uint64_t>* hud_reached_ms,
+    std::uint64_t now_ms,
+    std::uint64_t cooldown_ms = kPostHudAdaptiveCooldownMs) noexcept {
+    if (!hud_reached_ms) return true;
+    const std::uint64_t hud = hud_reached_ms->load(std::memory_order_acquire);
+    return hud == 0ULL || now_ms < hud || (now_ms - hud) >= cooldown_ms;
 }
 
 [[nodiscard]] inline bool IsComputeWorkerThreadName(std::string_view name) noexcept {
@@ -196,7 +207,9 @@ public:
                              std::atomic<bool>* swap_self_driven = nullptr,
                              const std::atomic<bool>* loading_phase_flag = nullptr,
                              const std::atomic<bool>* background_utility_flag = nullptr,
-                             std::atomic<std::uint64_t>* last_adaptive_promote_ms = nullptr) noexcept {
+                             std::atomic<std::uint64_t>* last_adaptive_promote_ms = nullptr,
+                             std::atomic<bool>* deferred_primary_flag = nullptr,
+                             const std::atomic<std::uint64_t>* hud_reached_ms = nullptr) noexcept {
         external_promote_ = external_promote; adaptive_budget_ = adaptive_budget;
         adaptive_slot_flag_ = adaptive_slot_flag; external_reopt_ = external_reopt;
         idle_drip_flag_ = idle_drip_flag; post_hud_flag_ = post_hud_flag;
@@ -206,8 +219,53 @@ public:
         swap_self_driven_ = swap_self_driven; loading_phase_flag_ = loading_phase_flag;
         background_utility_flag_ = background_utility_flag;
         last_adaptive_promote_ms_ = last_adaptive_promote_ms;
+        deferred_primary_flag_ = deferred_primary_flag;
+        hud_reached_ms_ = hud_reached_ms;
+    }
+    void SetPrewarmTotal(std::size_t prewarm_total) noexcept {
+        prewarm_total_ = (prewarm_cursor_ && prewarm_cursor_->load(std::memory_order_relaxed) >= prewarm_total)
+                             ? 0U : prewarm_total;
     }
     void DisableIdleDrip() noexcept { prewarm_total_ = 0U; }
+    void TransferCallStateFrom(FastmemCallbacks& other) noexcept {
+        other.icache_coalescer_.Flush(other.code_invalidation_sink_);
+        guest_tid_ = other.guest_tid_;
+        ticks_remaining_ = other.ticks_remaining_;
+        ticks_executed_ = other.ticks_executed_;
+        thunk_calls_ = other.thunk_calls_;
+        svc_calls_ = other.svc_calls_;
+        tick_check_counter_ = other.tick_check_counter_;
+        has_deadline_ = other.has_deadline_;
+        deadline_ = other.deadline_;
+        returned_cleanly_ = other.returned_cleanly_;
+        exited_via_svc_ = other.exited_via_svc_;
+        thread_exited_ = other.thread_exited_;
+        thread_exit_retval_ = other.thread_exit_retval_;
+        svc_exit_code_ = other.svc_exit_code_;
+        last_fault_va_ = other.last_fault_va_;
+        fault_message_ = std::move(other.fault_message_);
+        last_trapped_symbol_ = std::move(other.last_trapped_symbol_);
+        cancelled_.store(other.cancelled_.load(std::memory_order_acquire), std::memory_order_release);
+        timed_out_.store(other.timed_out_.load(std::memory_order_acquire), std::memory_order_release);
+        promote_direct_ir_.store(false, std::memory_order_release);
+        external_promote_ = other.external_promote_;
+        external_reopt_ = other.external_reopt_;
+        idle_drip_flag_ = other.idle_drip_flag_;
+        post_hud_flag_ = other.post_hud_flag_;
+        prewarm_cursor_ = other.prewarm_cursor_;
+        prewarm_total_ = other.prewarm_total_;
+        swap_self_driven_ = other.swap_self_driven_;
+        last_idle_drip_ = other.last_idle_drip_;
+        adaptive_budget_ = other.adaptive_budget_;
+        adaptive_slot_flag_ = other.adaptive_slot_flag_;
+        loading_phase_flag_ = other.loading_phase_flag_;
+        background_utility_flag_ = other.background_utility_flag_;
+        last_adaptive_promote_ms_ = other.last_adaptive_promote_ms_;
+        deferred_primary_flag_ = other.deferred_primary_flag_;
+        hud_reached_ms_ = other.hud_reached_ms_;
+        icache_coalescer_.Reset();
+        other.BindThreadPromotion(nullptr, nullptr, nullptr, nullptr);
+    }
     [[nodiscard]] bool ConsumePromoteDirectIr() noexcept {
         return promote_direct_ir_.exchange(false, std::memory_order_acq_rel);
     }
@@ -307,6 +365,7 @@ private:
             return;
         }
         if (!adaptive_budget_ || !adaptive_slot_flag_) return;
+        if (deferred_primary_flag_ && deferred_primary_flag_->load(std::memory_order_acquire)) return;
         if (background_utility_flag_ && background_utility_flag_->load(std::memory_order_relaxed)) return;
         const bool in_loading = loading_phase_flag_ && loading_phase_flag_->load(std::memory_order_acquire);
         if (in_loading || adaptive_slot_flag_->load(std::memory_order_acquire)) return;
@@ -321,6 +380,7 @@ private:
         }
         const auto now_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
+        if (!IsPostHudAdaptiveCooldownElapsed(hud_reached_ms_, now_ms)) return;
         if (last_adaptive_promote_ms_ && !IsAdaptivePromoteStaggerReady(*last_adaptive_promote_ms_, now_ms)) return;
         if (TryClaimAdaptiveDirectIrSlot(*adaptive_budget_, *adaptive_slot_flag_, loading_phase_flag_, max_adaptive)) {
             if (last_adaptive_promote_ms_) last_adaptive_promote_ms_->store(now_ms, std::memory_order_release);
@@ -418,6 +478,8 @@ private:
     const std::atomic<bool>* loading_phase_flag_ = nullptr;
     const std::atomic<bool>* background_utility_flag_ = nullptr;
     std::atomic<std::uint64_t>* last_adaptive_promote_ms_ = nullptr;
+    std::atomic<bool>* deferred_primary_flag_ = nullptr;
+    const std::atomic<std::uint64_t>* hud_reached_ms_ = nullptr;
     std::atomic<bool> cancelled_{false};
     std::atomic<bool> timed_out_{false};
     std::uint64_t thread_exit_retval_ = 0;

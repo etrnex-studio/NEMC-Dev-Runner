@@ -123,7 +123,7 @@ Result<std::vector<ZipEntryInfo>> ParseZipCentralDirectory(const std::filesystem
     }
 
     std::vector<ZipEntryInfo> entries;
-    entries.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(total_entries, 100000ULL)));
+    entries.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(total_entries, 200000ULL)));
 
     std::size_t pos = 0;
     while (pos + 46 <= cd.size()) {

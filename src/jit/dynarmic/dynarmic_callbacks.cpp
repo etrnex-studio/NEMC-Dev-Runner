@@ -266,7 +266,18 @@ void FastmemCallbacks::UpdateGlShadowTls(bool bind) noexcept {
             (void)arena_.WriteBytes(tpidr_el0_ + thunk::kGlShadowTlsOffset, &gl_shadow_guest_va_, 8);
         }
         (void)ApplyCurrentThreadQos(ThreadQosTier::CriticalLatency);
-        RequestPromoteDirectIr();
+        if (using_shared_cache()) {
+            if (loading_phase_flag_ && loading_phase_flag_->load(std::memory_order_acquire)) {
+                if (deferred_primary_flag_) {
+                    deferred_primary_flag_->store(true, std::memory_order_seq_cst);
+                }
+                if (!loading_phase_flag_->load(std::memory_order_seq_cst)) {
+                    RequestPromoteDirectIr();
+                }
+            } else {
+                RequestPromoteDirectIr();
+            }
+        }
     } else {
         GuestAddr expected = tpidr_el0_;
         if (active_gl_tls_->compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel)) {

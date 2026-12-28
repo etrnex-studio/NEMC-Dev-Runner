@@ -2,6 +2,7 @@
 // Concrete Dynarmic (0BSD) ARM64 JIT backend with per-thread execution, warm pool, and watchdog.
 // Supports both live Dynarmic A64 execution and lightweight stub HLT dispatch.
 #include "jit/dynarmic/dynarmic_backend_internal.hpp"
+// nemc-size-exempt: Cohesive DynarmicBackend lifecycle, depth execution loop, and telemetry facade.
 #include "jit/dynarmic/dynarmic_fastmem_veh.hpp"
 #include "jit/dynarmic/dynarmic_fault_diag.hpp"
 #include "jit/dynarmic/pool/jit_slot_factory.hpp"
@@ -9,6 +10,7 @@
 #include "nemc/common/log.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace nemc::jit {
@@ -57,7 +59,9 @@ Result<std::uint64_t> DynarmicBackend::Impl::ExecuteAtDepth(
             &state.idle_drip_requested, &state.post_hud_active, &state.idle_prewarm_cursor,
             skip_prewarm ? 0U : hot_prewarm.TotalRebasedCount(),
             &state.swap_self_driven, &loading_phase, &state.is_background_utility,
-            is_worker ? &last_adaptive_promote_ms : nullptr);
+            is_worker ? &last_adaptive_promote_ms : nullptr,
+            &state.deferred_primary_direct_ir,
+            &hud_reached_ms);
     }
     cb->ResetCallState(max_ticks, timeout_ms);
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
@@ -78,13 +82,12 @@ Result<std::uint64_t> DynarmicBackend::Impl::ExecuteAtDepth(
     }
     jit_ptr->SetRegister(30, sentinel_va);
 
-    detail::ScopedExecDepthGuard guard(state, prev_tl, saved_tpidr, saved_tpidrro, (depth == 0) ? cb : nullptr);
+    detail::ScopedExecDepthGuard guard(state, prev_tl, saved_tpidr, saved_tpidrro, depth == 0, &threads_mu, &watchdog);
     if (depth == 0 && state.promote_requested.load(std::memory_order_acquire) && cb->using_shared_cache()) {
         detail::PromoteDepth0ToDirectIr(*this, state, cb, jit_ptr);
     }
 
     const bool use_wd = (!cfg.enable_cycle_counting || timeout_ms > 0 || is_worker);
-    const std::atomic<bool>* tstop = (depth == 0) ? &state.depth0_unit->thread_stop : &state.stop_requested;
     const std::atomic<bool>* pflag = (depth == 0) ? &state.promote_requested : nullptr;
     const std::atomic<bool>* rflag = (depth == 0) ? &state.pending_post_hud_reopt : nullptr;
     const std::atomic<bool>* dflag = (depth == 0) ? &state.idle_drip_requested : nullptr;
@@ -94,6 +97,7 @@ Result<std::uint64_t> DynarmicBackend::Impl::ExecuteAtDepth(
            (!check_ticks || cb->ticks_remaining() > 0)) {
         if (depth == 0) detail::HandleDepth0PostHudAndIdleDrip(*this, state, cb, jit_ptr);
         {
+            const std::atomic<bool>* tstop = (depth == 0) ? &state.depth0_unit->thread_stop : &state.stop_requested;
             ScopedWatchdogRegistration wd_reg(use_wd ? &watchdog : nullptr, jit_ptr, cb, tstop,
                                               timeout_ms, pflag, rflag, dflag);
             detail::ScopedJitVehActive veh_scope;
@@ -212,6 +216,28 @@ void DynarmicBackend::RestoreCodeCachePersistence() {
     if (!impl_->cfg.jit_cache_dir.empty()) (void)impl_->hot_prewarm.LoadManifest(impl_->cfg.jit_cache_dir);
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
     if (impl_->shared_cache && !impl_->cfg.jit_cache_dir.empty()) impl_->shared_cache->RestorePersistence();
+    if (impl_->hot_prewarm.TotalRebasedCount() > 0U &&
+        impl_->loading_phase.load(std::memory_order_acquire) &&
+        !impl_->post_hud_reopt_dispatched.load(std::memory_order_acquire)) {
+        std::size_t render_proc_id = 0U;
+        bool found_deferred_render = false;
+        {
+            std::lock_guard<std::mutex> lk(impl_->threads_mu);
+            for (const auto& [handle, entry] : impl_->threads) {
+                (void)handle;
+                if (entry && entry->guest_tid == kVirtualGuestTid + 1 &&
+                    entry->exec.deferred_primary_direct_ir.load(std::memory_order_acquire) &&
+                    !entry->exec.prefer_direct_ir.load(std::memory_order_acquire)) {
+                    render_proc_id = entry->processor_id;
+                    found_deferred_render = true;
+                    break;
+                }
+            }
+        }
+        if (found_deferred_render) {
+            detail::MaybeStartRenderDirectIrPrewarm(*impl_, render_proc_id, kVirtualGuestTid + 1);
+        }
+    }
 #endif
 }
 
@@ -234,7 +260,7 @@ void DynarmicBackend::FlushCodeCachePersistence() {
 }
 
 void DynarmicBackend::SetLoadingPhase(bool loading) noexcept {
-    impl_->loading_phase.store(loading, std::memory_order_release);
+    impl_->loading_phase.store(loading, std::memory_order_seq_cst);
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
     detail::SetSharedCodeCacheLoadingPhase(impl_->shared_cache, loading);
 #endif
@@ -250,6 +276,18 @@ bool IsAdaptiveDirectIrSuppressedByLoadingPhase(const ICpuBackend& backend) noex
 }
 
 void DynarmicBackend::NotifyHudScreenReached() noexcept {
+    // Store hud_reached_ms BEFORE clearing loading_phase so adaptive cooldown checks
+    // never observe loading_phase == false with hud_reached_ms == 0.
+    std::uint64_t expected_hud = 0ULL;
+    const std::uint64_t now_ms =
+#ifdef NEMC_HAS_DYNARMIC
+        detail::SteadyNowMs();
+#else
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+    (void)impl_->hud_reached_ms.compare_exchange_strong(
+        expected_hud, now_ms, std::memory_order_release, std::memory_order_relaxed);
     SetLoadingPhase(false);
 #ifdef NEMC_HAS_DYNARMIC
     detail::NotifyBackendHudScreenReached(*impl_);
@@ -263,6 +301,89 @@ std::uint32_t AdaptiveDirectIrActiveCount(const ICpuBackend& backend) noexcept {
 
 std::uint32_t DynarmicBackend::AdaptiveDirectIrSlotCount() const noexcept {
     return impl_->adaptive_direct_ir_count.load(std::memory_order_acquire);
+}
+
+std::uint32_t DynarmicBackend::DeferredPrimaryDirectIrCount() const noexcept {
+    std::lock_guard<std::mutex> lk(impl_->threads_mu);
+    std::uint32_t count = 0U;
+    for (const auto& [handle, entry] : impl_->threads) {
+        (void)handle;
+        if (entry && entry->exec.deferred_primary_direct_ir.load(std::memory_order_acquire)) ++count;
+    }
+    return count;
+}
+
+bool DynarmicBackend::IsThreadUsingDirectIr(std::uint64_t thread_handle) const noexcept {
+    std::lock_guard<std::mutex> lk(impl_->threads_mu);
+    if (auto it = impl_->threads.find(thread_handle); it != impl_->threads.end() && it->second) {
+        return it->second->exec.prefer_direct_ir.load(std::memory_order_acquire);
+    }
+    return false;
+}
+
+bool DynarmicBackend::IsRenderDirectIrPrewarmReady() const noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    return impl_->render_prewarm.ready.load(std::memory_order_acquire);
+#else
+    return false;
+#endif
+}
+
+std::uint64_t DynarmicBackend::RenderDirectIrPrewarmHandoffCount() const noexcept {
+    return impl_->render_prewarm_handoff_count.load(std::memory_order_acquire);
+}
+
+void DynarmicBackend::ShrinkSharedCodeCache(std::size_t target_bytes) noexcept {
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+    impl_->shared_cache_shrunk.store(true, std::memory_order_release);
+    detail::ShrinkSharedCodeCache(impl_->shared_cache, target_bytes);
+#else
+    (void)target_bytes;
+#endif
+}
+
+std::size_t DynarmicBackend::MainSlotCacheUsedBytes() const noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    if (impl_->main_state.depth0_unit && impl_->main_state.depth0_unit->jit) {
+        return impl_->main_state.depth0_unit->jit->GetCacheStatistics().cache_used_bytes;
+    }
+#endif
+    return 0U;
+}
+
+std::size_t DynarmicBackend::MainSlotCacheCapacityBytes() const noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    if (impl_->main_state.depth0_unit && impl_->main_state.depth0_unit->jit) {
+        return impl_->main_state.depth0_unit->jit->GetCacheStatistics().cache_capacity_bytes;
+    }
+#endif
+    return 0U;
+}
+
+std::size_t DynarmicBackend::ThreadSlotCacheUsedBytes(std::uint64_t thread_handle) const noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    std::lock_guard<std::mutex> lk(impl_->threads_mu);
+    if (auto it = impl_->threads.find(thread_handle); it != impl_->threads.end() && it->second &&
+        it->second->exec.depth0_unit && it->second->exec.depth0_unit->jit) {
+        return it->second->exec.depth0_unit->jit->GetCacheStatistics().cache_used_bytes;
+    }
+#else
+    (void)thread_handle;
+#endif
+    return 0U;
+}
+
+std::size_t DynarmicBackend::ThreadSlotCacheCapacityBytes(std::uint64_t thread_handle) const noexcept {
+#ifdef NEMC_HAS_DYNARMIC
+    std::lock_guard<std::mutex> lk(impl_->threads_mu);
+    if (auto it = impl_->threads.find(thread_handle); it != impl_->threads.end() && it->second &&
+        it->second->exec.depth0_unit && it->second->exec.depth0_unit->jit) {
+        return it->second->exec.depth0_unit->jit->GetCacheStatistics().cache_capacity_bytes;
+    }
+#else
+    (void)thread_handle;
+#endif
+    return 0U;
 }
 
 std::uint64_t DynarmicBackend::DirectIrPostHudReoptCount() const noexcept {
@@ -325,6 +446,10 @@ Result<void> DynarmicBackend::Initialize(mem::FastmemArena& arena,
     impl_->post_hud_reopt_count.store(0, std::memory_order_release);
     impl_->adaptive_direct_ir_count.store(0, std::memory_order_release);
     impl_->last_adaptive_promote_ms.store(0ULL, std::memory_order_release);
+    impl_->hud_reached_ms.store(0ULL, std::memory_order_release);
+    impl_->shared_cache_shrunk.store(false, std::memory_order_release);
+    impl_->render_prewarm_handoff_count.store(0ULL, std::memory_order_release);
+    impl_->code_invalidation_epoch.store(0ULL, std::memory_order_release);
     impl_->hot_prewarm.Reset(); detail::ResetFaultReportSink(*impl_);
     // Keep main_state on fast Tier-0 baseline so one-shot DT_INIT_ARRAY constructors avoid Tier-1 overhead.
     impl_->main_state.ResetForInit(0, kVirtualGuestTid);

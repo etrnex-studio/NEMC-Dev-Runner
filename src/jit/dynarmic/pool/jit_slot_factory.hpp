@@ -2,11 +2,14 @@
 // Private L3 helpers for creating bounded Dynarmic JIT slots and promoting depth-0 slots to Direct-IR.
 // Shared between dynarmic_backend.cpp and dynarmic_threads.cpp to keep each TU concise and cycle-free.
 #pragma once
+// nemc-size-exempt: Cohesive JIT slot factory, background RenderThread Direct-IR prewarmer, and post-HUD promotion helpers.
 
 #ifdef NEMC_HAS_DYNARMIC
 
 #include "jit/dynarmic/dynarmic_backend_internal.hpp"
 #include "jit/dynarmic/dynarmic_fastmem_veh.hpp"
+#include "jit/dynarmic/pool/shared_jit_cache.hpp"
+#include "nemc/common/host_thread_qos.hpp"
 #include "nemc/common/log.hpp"
 
 #include <atomic>
@@ -66,7 +69,8 @@ inline void InitBoundedJitSlot(ImplT& impl,
                                std::size_t depth,
                                bool is_worker,
                                bool direct_ir,
-                               bool adaptive_direct_ir = false) {
+                               bool adaptive_direct_ir = false,
+                               bool is_render_thread = false) {
     callbacks = std::make_unique<FastmemCallbacks>(
         *impl.arena, *impl.thunks, *impl.syscalls, impl.sentinel_va, tpidr_el0, tpidrro_el0,
         guest_tid, &impl.global_stop, thread_stop, &impl.symbolizer, impl.cfg.trace_thunks,
@@ -78,22 +82,28 @@ inline void InitBoundedJitSlot(ImplT& impl,
             slot_cfg.code_cache_bytes, kAdaptiveDirectIrCodeCacheBytes);
         slot_cfg.worker_code_cache_bytes = std::min<std::uint64_t>(
             slot_cfg.worker_code_cache_bytes, kAdaptiveDirectIrCodeCacheBytes);
+    } else if (direct_ir && is_render_thread) {
+        slot_cfg.code_cache_bytes = std::max<std::uint64_t>(
+            slot_cfg.code_cache_bytes, impl.cfg.render_code_cache_bytes);
+        slot_cfg.worker_code_cache_bytes = std::max<std::uint64_t>(
+            slot_cfg.worker_code_cache_bytes, impl.cfg.render_code_cache_bytes);
     }
     Dynarmic::A64::UserConfig uc = BuildDynarmicUserConfig(
         slot_cfg, callbacks.get(), processor_id, impl.monitor.get(),
         &tpidr_el0, &tpidrro_el0, depth, (depth == 0 && direct_ir) ? false : is_worker
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
         // Direct-IR slots stay 100% detached from SharedCodeCache (no warm lookup or seeding).
+        // Keep Burst-Guard enabled for adaptive Direct-IR slots too so mid-UI promotions never stall.
         , (!direct_ir) ? impl.shared_cache : std::shared_ptr<Dynarmic::A64::SharedCodeCache>{}
         , direct_ir
-        , !adaptive_direct_ir
+        , true
 #endif
     );
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
-    // Cap per-worker private Tier-0 ring (lazily committed per 1 MiB segment) when SharedCodeCache is active.
-    if (is_worker && !direct_ir && impl.shared_cache != nullptr) {
-        const std::size_t cap = (depth == 0) ? kSharedCacheWorkerCodeBytes : kSharedCacheNestedCodeBytes;
-        if (uc.code_cache_size > cap) uc.code_cache_size = cap;
+    // Size per-thread private Tier-0 ring (lazily committed per 1 MiB segment) when SharedCodeCache is active.
+    // Assign directly because BuildDynarmicUserConfig defaults depth-0 to 16 MiB.
+    if (!direct_ir && impl.shared_cache != nullptr) {
+        uc.code_cache_size = (depth == 0) ? kSharedCacheWorkerCodeBytes : kSharedCacheNestedCodeBytes;
     }
 #endif
     jit = std::make_unique<Dynarmic::A64::Jit>(uc);
@@ -103,51 +113,341 @@ inline void InitBoundedJitSlot(ImplT& impl,
 #endif
 }
 
+inline constexpr std::size_t kRenderBgPrewarmMaxLocations = 2048U;
+inline constexpr std::uint64_t kRenderBgPrewarmWallBudgetMs = 250ULL;
+inline constexpr std::uint64_t kRenderBgPrewarmSliceUs = 2000ULL;
+
+template <typename ImplT>
+inline void MaybeStartRenderDirectIrPrewarm(ImplT& impl,
+                                            std::size_t processor_id,
+                                            std::uint64_t guest_tid) noexcept {
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+    if (!impl.shared_cache || impl.global_stop.load(std::memory_order_acquire) ||
+        !impl.loading_phase.load(std::memory_order_acquire) ||
+        impl.post_hud_reopt_dispatched.load(std::memory_order_acquire) ||
+        impl.hot_prewarm.TotalRebasedCount() == 0U) {
+        return;
+    }
+    if (impl.render_prewarm.started.exchange(true, std::memory_order_acq_rel)) return;
+    try {
+        std::lock_guard<std::mutex> lk(impl.render_prewarm.mu);
+        if (impl.render_prewarm.worker.joinable()) {
+            impl.render_prewarm.started.store(false, std::memory_order_release);
+            return;
+        }
+        impl.render_prewarm.target_processor_id = processor_id;
+        impl.render_prewarm.target_guest_tid = guest_tid;
+        impl.render_prewarm.prewarm_cursor = 0U;
+        impl.render_prewarm.prewarmed_blocks = 0U;
+        impl.render_prewarm.invalidate_all_pending = false;
+        impl.render_prewarm.pending_invalidations.clear();
+        impl.render_prewarm.staged_unit.reset();
+        impl.render_prewarm.ready.store(false, std::memory_order_release);
+        impl.render_prewarm.handoff_requested.store(false, std::memory_order_release);
+        impl.render_prewarm.discard_requested.store(false, std::memory_order_release);
+        impl.render_prewarm.running.store(true, std::memory_order_release);
+        impl.render_prewarm.worker = std::thread([&impl, processor_id, guest_tid]() noexcept {
+            (void)ApplyCurrentThreadQos(ThreadQosTier::NormalWorker);
+            struct RunningReset {
+                std::mutex& mu;
+                std::atomic<bool>& flag;
+                std::condition_variable& cv;
+                ~RunningReset() noexcept {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        flag.store(false, std::memory_order_release);
+                    }
+                    cv.notify_all();
+                }
+            } running_guard{impl.render_prewarm.mu, impl.render_prewarm.running, impl.render_prewarm.done_cv};
+
+            const auto should_discard = [&]() noexcept {
+                return impl.render_prewarm.discard_requested.load(std::memory_order_acquire) ||
+                       impl.global_stop.load(std::memory_order_acquire);
+            };
+            if (should_discard()) return;
+
+            std::unique_ptr<PooledJitUnit> unit;
+            const auto started_at = std::chrono::steady_clock::now();
+            std::atomic<std::size_t> cursor{0U};
+            try {
+                unit = impl.CreatePooledUnit(processor_id, /*is_worker=*/false,
+                                             /*direct_ir=*/true, /*adaptive_direct_ir=*/false,
+                                             /*is_render_thread=*/true);
+                if (!unit || !unit->jit || !unit->callbacks) return;
+                unit->callbacks->SetGuestTid(guest_tid);
+                unit->callbacks->SetUsingSharedCache(false);
+                if (should_discard()) { unit.reset(); return; }
+
+                const std::size_t target_count = std::min<std::size_t>(
+                    impl.hot_prewarm.TotalRebasedCount(), kRenderBgPrewarmMaxLocations);
+                while (cursor.load(std::memory_order_relaxed) < target_count) {
+                    if (should_discard()) { unit.reset(); return; }
+                    if (impl.render_prewarm.handoff_requested.load(std::memory_order_acquire)) break;
+                    const auto elapsed_ms = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - started_at).count());
+                    if (elapsed_ms >= kRenderBgPrewarmWallBudgetMs) break;
+                    const std::size_t before = cursor.load(std::memory_order_relaxed);
+                    (void)impl.hot_prewarm.DrainSlice(*unit->jit, cursor, kRenderBgPrewarmSliceUs);
+                    if (cursor.load(std::memory_order_relaxed) == before) break;
+                }
+                if (should_discard()) { unit.reset(); return; }
+
+                std::uint64_t prewarmed = 0ULL;
+                const auto total_ms = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - started_at).count());
+                {
+                    std::lock_guard<std::mutex> pub_lk(impl.render_prewarm.mu);
+                    if (should_discard()) {
+                        // Destroy outside lock below.
+                    } else {
+                        if (impl.render_prewarm.invalidate_all_pending) {
+                            unit->jit->ClearCache();
+                        } else {
+                            for (const auto& [addr, len] : impl.render_prewarm.pending_invalidations) {
+                                unit->jit->InvalidateCacheRange(addr, len);
+                            }
+                        }
+                        impl.render_prewarm.pending_invalidations.clear();
+                        impl.render_prewarm.invalidate_all_pending = false;
+                        prewarmed = unit->jit->GetDirectTierStats().prewarmed_blocks;
+                        impl.render_prewarm.prewarm_cursor = cursor.load(std::memory_order_acquire);
+                        impl.render_prewarm.prewarmed_blocks = prewarmed;
+                        impl.render_prewarm.staged_unit = std::move(unit);
+                        impl.render_prewarm.ready.store(true, std::memory_order_release);
+                    }
+                }
+                if (unit) {
+                    unit.reset();
+                } else {
+                    log::Info("JIT", "Background Direct-IR prewarm ready for TID=" + std::to_string(guest_tid) +
+                                         " (" + std::to_string(prewarmed) + " blocks in " +
+                                         std::to_string(total_ms) + " ms)");
+                }
+            } catch (const std::exception& e) {
+                unit.reset();
+                log::Warn("JIT", std::string("Background Direct-IR prewarm aborted: ") + e.what());
+            } catch (...) {
+                unit.reset();
+            }
+        });
+    } catch (...) {
+        impl.render_prewarm.running.store(false, std::memory_order_release);
+        impl.render_prewarm.started.store(false, std::memory_order_release);
+    }
+#else
+    (void)impl; (void)processor_id; (void)guest_tid;
+#endif
+}
+
+template <typename ImplT>
+inline void StopAndDiscardRenderDirectIrPrewarm(ImplT& impl) noexcept {
+    impl.render_prewarm.discard_requested.store(true, std::memory_order_release);
+    impl.render_prewarm.handoff_requested.store(true, std::memory_order_release);
+    std::unique_ptr<PooledJitUnit> discarded;
+    {
+        std::unique_lock<std::mutex> lk(impl.render_prewarm.mu);
+        if (impl.render_prewarm.worker.joinable()) {
+            std::thread to_join = std::move(impl.render_prewarm.worker);
+            lk.unlock();
+            to_join.join();
+            lk.lock();
+        }
+        impl.render_prewarm.done_cv.wait(lk, [&]() noexcept {
+            return !impl.render_prewarm.running.load(std::memory_order_acquire);
+        });
+        discarded = std::move(impl.render_prewarm.staged_unit);
+        impl.render_prewarm.pending_invalidations.clear();
+        impl.render_prewarm.invalidate_all_pending = false;
+        impl.render_prewarm.target_processor_id = 0U;
+        impl.render_prewarm.target_guest_tid = 0U;
+        impl.render_prewarm.prewarm_cursor = 0U;
+        impl.render_prewarm.prewarmed_blocks = 0U;
+        impl.render_prewarm.ready.store(false, std::memory_order_release);
+        impl.render_prewarm.started.store(false, std::memory_order_release);
+    }
+    discarded.reset();
+}
+
+template <typename ImplT>
+inline std::unique_ptr<PooledJitUnit> TryTakePrewarmedRenderUnit(ImplT& impl,
+                                                                 std::size_t processor_id,
+                                                                 std::uint64_t guest_tid,
+                                                                 std::size_t& out_cursor,
+                                                                 std::uint64_t& out_prewarmed,
+                                                                 std::uint64_t& out_invalidation_epoch) noexcept {
+    out_cursor = 0U;
+    out_prewarmed = 0ULL;
+    out_invalidation_epoch = 0ULL;
+    if (!impl.render_prewarm.started.load(std::memory_order_acquire)) return nullptr;
+    impl.render_prewarm.handoff_requested.store(true, std::memory_order_release);
+    std::unique_lock<std::mutex> lk(impl.render_prewarm.mu);
+    if (impl.render_prewarm.worker.joinable()) {
+        std::thread to_join = std::move(impl.render_prewarm.worker);
+        lk.unlock();
+        to_join.join();
+        lk.lock();
+    }
+    impl.render_prewarm.done_cv.wait(lk, [&]() noexcept {
+        return !impl.render_prewarm.running.load(std::memory_order_acquire);
+    });
+    if (impl.render_prewarm.discard_requested.load(std::memory_order_acquire) ||
+        impl.global_stop.load(std::memory_order_acquire) ||
+        !impl.render_prewarm.staged_unit ||
+        impl.render_prewarm.target_processor_id != processor_id ||
+        impl.render_prewarm.target_guest_tid != guest_tid) {
+        return nullptr;
+    }
+    out_invalidation_epoch = impl.code_invalidation_epoch.load(std::memory_order_seq_cst);
+    out_cursor = impl.render_prewarm.prewarm_cursor;
+    out_prewarmed = impl.render_prewarm.prewarmed_blocks;
+    impl.render_prewarm.ready.store(false, std::memory_order_release);
+    return std::move(impl.render_prewarm.staged_unit);
+}
+
+inline void PublishLiveTierStats(ThreadExecState& state, const Dynarmic::A64::Jit* jit_ptr) noexcept;
+
 template <typename ImplT>
 inline void PromoteDepth0ToDirectIr(ImplT& impl,
                                     ThreadExecState& state,
-                                    FastmemCallbacks* cb,
+                                    FastmemCallbacks*& cb,
                                     Dynarmic::A64::Jit*& jit_ptr) {
     if (!state.depth0_unit || !cb) return;
     const bool is_server = state.is_server_thread.load(std::memory_order_relaxed);
     const bool is_adaptive = state.adaptive_direct_ir_slot.load(std::memory_order_relaxed);
-    CpuBackendConfig slot_cfg = impl.cfg;
-    if (is_adaptive) {
-        slot_cfg.code_cache_bytes = std::min<std::uint64_t>(
-            slot_cfg.code_cache_bytes, kAdaptiveDirectIrCodeCacheBytes);
-        slot_cfg.worker_code_cache_bytes = std::min<std::uint64_t>(
-            slot_cfg.worker_code_cache_bytes, kAdaptiveDirectIrCodeCacheBytes);
+    const bool was_deferred_primary =
+        state.deferred_primary_direct_ir.exchange(false, std::memory_order_acq_rel);
+
+    std::size_t bg_cursor = 0U;
+    std::uint64_t bg_prewarmed = 0ULL;
+    std::uint64_t bg_inv_epoch = 0ULL;
+    std::unique_ptr<PooledJitUnit> prewarmed_unit;
+    if (!is_server && !is_adaptive) {
+        prewarmed_unit = TryTakePrewarmedRenderUnit(
+            impl, state.processor_id, state.guest_tid, bg_cursor, bg_prewarmed, bg_inv_epoch);
     }
-    SwapSlotToDirectIrJit(state.depth0_unit->jit, cb, slot_cfg, state.processor_id, impl.monitor.get(),
-                          &state.depth0_unit->tpidr_el0, &state.depth0_unit->tpidrro_el0, 0, &impl.threads_mu,
-                          !is_adaptive);
-    jit_ptr = state.depth0_unit->jit.get();
-    cb->BindJit(jit_ptr);
-    cb->SetUsingSharedCache(false);
-    if (is_server || is_adaptive) cb->DisableIdleDrip();
+
     bool post_hud = false;
-    {
-        // Synchronize with NotifyBackendHudScreenReached() under threads_mu so concurrent HUD
-        // transitions cannot leave a promoted worker with post_hud_active == false.
-        std::lock_guard<std::mutex> lk(impl.threads_mu);
-        state.prefer_direct_ir.store(true, std::memory_order_release);
-        post_hud = impl.post_hud_reopt_dispatched.load(std::memory_order_acquire);
-        state.post_hud_active.store(post_hud, std::memory_order_release);
-        state.pending_post_hud_reopt.store(false, std::memory_order_release);
+    bool used_prewarmed_handoff = false;
+    if (prewarmed_unit && prewarmed_unit->jit && prewarmed_unit->callbacks) {
+        auto* old_jit = state.depth0_unit->jit.get();
+        const auto regs = old_jit->GetRegisters();
+        const auto vecs = old_jit->GetVectors();
+        const auto sp = old_jit->GetSP(), pc = old_jit->GetPC();
+        const auto fpcr = old_jit->GetFpcr(), fpsr = old_jit->GetFpsr(), pstate = old_jit->GetPstate();
+
+        prewarmed_unit->tpidr_el0 = state.depth0_unit->tpidr_el0;
+        prewarmed_unit->tpidrro_el0 = state.depth0_unit->tpidrro_el0;
+        prewarmed_unit->thread_stop.store(
+            state.depth0_unit->thread_stop.load(std::memory_order_acquire), std::memory_order_release);
+        prewarmed_unit->callbacks->TransferCallStateFrom(*cb);
+        auto* new_jit = prewarmed_unit->jit.get();
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+        new_jit->ResetCallRegisters();
+#else
+        new_jit->Reset();
+#endif
+        new_jit->ClearExclusiveState();
+        new_jit->ClearHalt(static_cast<Dynarmic::HaltReason>(
+            ~static_cast<std::uint32_t>(Dynarmic::HaltReason::CacheInvalidation)));
+        new_jit->SetRegisters(regs);
+        new_jit->SetVectors(vecs);
+        new_jit->SetSP(sp);
+        new_jit->SetPC(pc);
+        new_jit->SetFpcr(fpcr);
+        new_jit->SetFpsr(fpsr);
+        new_jit->SetPstate(pstate);
+        prewarmed_unit->callbacks->BindJit(new_jit);
+        prewarmed_unit->callbacks->SetUsingSharedCache(false);
+
+        std::unique_ptr<PooledJitUnit> retired_unit;
+        {
+            std::lock_guard<std::mutex> lk(impl.threads_mu);
+            retired_unit = std::move(state.depth0_unit);
+            state.depth0_unit = std::move(prewarmed_unit);
+            cb = state.depth0_unit->callbacks.get();
+            jit_ptr = state.depth0_unit->jit.get();
+            // Close the TOCTOU window: if any code invalidation occurred after taking
+            // staged_unit under render_prewarm.mu and before installing under threads_mu,
+            // invalidate the handed-off cache cleanly.
+            if (impl.code_invalidation_epoch.load(std::memory_order_seq_cst) != bg_inv_epoch) {
+                jit_ptr->ClearCache();
+            }
+            state.idle_prewarm_cursor.store(bg_cursor, std::memory_order_release);
+            state.prefer_direct_ir.store(true, std::memory_order_release);
+            post_hud = impl.post_hud_reopt_dispatched.load(std::memory_order_acquire);
+            state.post_hud_active.store(post_hud, std::memory_order_release);
+            state.pending_post_hud_reopt.store(false, std::memory_order_release);
+        }
+        // Immediately destroy & MEM_RELEASE RenderThread's old SharedCodeCache Tier-0 slot outside threads_mu.
+        retired_unit.reset();
+        used_prewarmed_handoff = true;
+        impl.render_prewarm_handoff_count.fetch_add(1U, std::memory_order_acq_rel);
+    } else {
+        const bool is_render =
+            (impl.cfg.gl_shadow_guest_va != 0 && state.guest_tid == kVirtualGuestTid + 1) &&
+            !is_server && !is_adaptive;
+        CpuBackendConfig slot_cfg = impl.cfg;
+        if (is_adaptive) {
+            slot_cfg.code_cache_bytes = std::min<std::uint64_t>(
+                slot_cfg.code_cache_bytes, kAdaptiveDirectIrCodeCacheBytes);
+            slot_cfg.worker_code_cache_bytes = std::min<std::uint64_t>(
+                slot_cfg.worker_code_cache_bytes, kAdaptiveDirectIrCodeCacheBytes);
+        } else if (is_render) {
+            slot_cfg.code_cache_bytes = std::max<std::uint64_t>(
+                slot_cfg.code_cache_bytes, impl.cfg.render_code_cache_bytes);
+            slot_cfg.worker_code_cache_bytes = std::max<std::uint64_t>(
+                slot_cfg.worker_code_cache_bytes, impl.cfg.render_code_cache_bytes);
+        }
+        SwapSlotToDirectIrJit(state.depth0_unit->jit, cb, slot_cfg, state.processor_id, impl.monitor.get(),
+                              &state.depth0_unit->tpidr_el0, &state.depth0_unit->tpidrro_el0, 0, &impl.threads_mu,
+                              true);
+        jit_ptr = state.depth0_unit->jit.get();
+        cb->BindJit(jit_ptr);
+        cb->SetUsingSharedCache(false);
+        {
+            // Synchronize with NotifyBackendHudScreenReached() under threads_mu so concurrent HUD
+            // transitions cannot leave a promoted worker with post_hud_active == false.
+            std::lock_guard<std::mutex> lk(impl.threads_mu);
+            state.prefer_direct_ir.store(true, std::memory_order_release);
+            post_hud = impl.post_hud_reopt_dispatched.load(std::memory_order_acquire);
+            state.post_hud_active.store(post_hud, std::memory_order_release);
+            state.pending_post_hud_reopt.store(false, std::memory_order_release);
+        }
     }
+
     if (post_hud) {
         state.post_hud_start_ms.store(SteadyNowMs(), std::memory_order_release);
+        if (was_deferred_primary) impl.post_hud_reopt_count.fetch_add(1U, std::memory_order_acq_rel);
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+        if (!is_server && !is_adaptive && !used_prewarmed_handoff &&
+            impl.hot_prewarm.TotalRebasedCount() > 0U) {
+            (void)impl.hot_prewarm.DrainSlice(*jit_ptr, state.idle_prewarm_cursor, 5000ULL);
+        }
+#endif
     }
+    if (is_server || is_adaptive) cb->DisableIdleDrip();
+    else cb->SetPrewarmTotal(impl.hot_prewarm.TotalRebasedCount());
     state.has_pending_burst_promotions.store(false, std::memory_order_release);
     state.last_worker_drip_ms.store(0ULL, std::memory_order_relaxed);
     state.promote_requested.store(false, std::memory_order_release);
+    PublishLiveTierStats(state, jit_ptr);
     log::Info("JIT", "Promoted TID=" + std::to_string(state.guest_tid) + " to Direct-Linked Tier-1 IR" +
-                         (is_adaptive ? " (adaptive, 32MiB)" : ""));
+                         (used_prewarmed_handoff
+                              ? (" (pre-warmed handoff, " + std::to_string(bg_prewarmed) + " blocks)")
+                              : (is_adaptive ? " (adaptive, 32MiB)"
+                                             : (was_deferred_primary ? " (deferred post-HUD primary)" : ""))));
 }
 
 template <typename ImplT>
 inline void NotifyBackendHudScreenReached(ImplT& impl) noexcept {
+    std::uint64_t expected_hud = 0ULL;
+    (void)impl.hud_reached_ms.compare_exchange_strong(
+        expected_hud, SteadyNowMs(), std::memory_order_release, std::memory_order_relaxed);
     if (impl.post_hud_reopt_dispatched.exchange(true, std::memory_order_acq_rel)) return;
+    impl.render_prewarm.handoff_requested.store(true, std::memory_order_release);
     bool woke_any = false;
     if (!impl.cfg.enable_shared_code_cache ||
         impl.main_state.prefer_direct_ir.load(std::memory_order_acquire)) {
@@ -159,9 +459,21 @@ inline void NotifyBackendHudScreenReached(ImplT& impl) noexcept {
         std::lock_guard<std::mutex> lk(impl.threads_mu);
         for (auto& [handle, entry] : impl.threads) {
             (void)handle;
+            const bool is_direct = entry->exec.prefer_direct_ir.load(std::memory_order_acquire);
+            const bool is_deferred = entry->exec.deferred_primary_direct_ir.load(std::memory_order_seq_cst);
+            if (is_deferred && !is_direct) {
+                entry->exec.promote_requested.store(true, std::memory_order_release);
+                if (entry->exec.depth0_unit && entry->exec.depth0_unit->callbacks &&
+                    entry->exec.depth0_unit->jit &&
+                    entry->exec.depth0_unit->callbacks->using_shared_cache()) {
+                    entry->exec.depth0_unit->callbacks->MarkPromoteDirectIrByWatchdog();
+                    entry->exec.depth0_unit->jit->HaltExecution(Dynarmic::HaltReason::UserDefined3);
+                }
+                woke_any = true;
+                continue;
+            }
             const bool is_render =
                 (impl.cfg.gl_shadow_guest_va != 0 && entry->guest_tid == kVirtualGuestTid + 1);
-            const bool is_direct = entry->exec.prefer_direct_ir.load(std::memory_order_acquire);
             const bool is_no_shared_direct = !impl.cfg.enable_shared_code_cache;
             if (is_render || is_direct || is_no_shared_direct) {
                 entry->exec.pending_post_hud_reopt.store(true, std::memory_order_release);
@@ -188,11 +500,46 @@ inline void PublishLiveTierStats(ThreadExecState& state, const Dynarmic::A64::Ji
 #endif
 }
 
+inline void ReleaseIdleNestedSlotsOnOwningThread(ThreadExecState& state,
+                                                 std::mutex* threads_mu,
+                                                 JitWatchdog* watchdog = nullptr) noexcept {
+    if (state.active_depth > 1U) return;
+    if (!state.trim_nested_slots_requested.exchange(false, std::memory_order_acq_rel)) return;
+    // Keep nested_slots[1] warm on main_state and RenderThread so the next InvokeGuestCallback
+    // never cold-constructs a Dynarmic::A64::Jit during UI/input handling; trim nested_slots[2..7].
+    const bool keep_depth1 =
+        (state.guest_tid == kVirtualGuestTid) || (state.guest_tid == kVirtualGuestTid + 1);
+    const std::size_t start_depth = keep_depth1 ? 2U : 1U;
+    std::array<ThreadExecState::JitSlot, kMaxNestingDepth> retiring{};
+    if (threads_mu) {
+        std::lock_guard<std::mutex> lk(*threads_mu);
+        for (std::size_t d = start_depth; d < kMaxNestingDepth; ++d) {
+            retiring[d].jit = std::move(state.nested_slots[d].jit);
+            retiring[d].callbacks = std::move(state.nested_slots[d].callbacks);
+        }
+    } else {
+        for (std::size_t d = start_depth; d < kMaxNestingDepth; ++d) {
+            retiring[d].jit = std::move(state.nested_slots[d].jit);
+            retiring[d].callbacks = std::move(state.nested_slots[d].callbacks);
+        }
+    }
+    for (auto& s : retiring) {
+        if (!s.jit && !s.callbacks) continue;
+        if (watchdog) {
+            watchdog->EnqueueDeferredSlot(std::move(s.jit), std::move(s.callbacks));
+        } else {
+            s.jit.reset();
+            s.callbacks.reset();
+        }
+    }
+}
+
 template <typename ImplT>
 inline void HandleDepth0PostHudAndIdleDrip(ImplT& impl,
                                            ThreadExecState& state,
                                            FastmemCallbacks* cb,
                                            Dynarmic::A64::Jit* jit_ptr) {
+    ReleaseIdleNestedSlotsOnOwningThread(state, &impl.threads_mu, &impl.watchdog);
     if (!cb || !jit_ptr || cb->using_shared_cache()) return;
     if (state.pending_post_hud_reopt.exchange(false, std::memory_order_acq_rel)) {
         jit_ptr->ClearHalt(Dynarmic::HaltReason::UserDefined4);
@@ -264,13 +611,41 @@ inline void TickBackendIdlePrewarm(ImplT& impl, std::uint64_t budget_us) noexcep
     }
     const std::uint64_t now_ms = SteadyNowMs();
     const bool in_loading = impl.loading_phase.load(std::memory_order_acquire);
+    const std::uint64_t hud_ms = impl.hud_reached_ms.load(std::memory_order_acquire);
+    if (!in_loading && hud_ms != 0ULL && now_ms >= hud_ms &&
+        (now_ms - hud_ms) >= kPostHudSharedCacheShrinkGraceMs &&
+        !impl.shared_cache_shrunk.exchange(true, std::memory_order_acq_rel)) {
+        if (impl.shared_cache && impl.cfg.shared_code_cache_bytes > kPostHudSharedCacheTargetBytes) {
+            ShrinkSharedCodeCache(impl.shared_cache, kPostHudSharedCacheTargetBytes);
+        }
+        impl.main_state.trim_nested_slots_requested.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(impl.threads_mu);
+            for (auto& [handle, entry] : impl.threads) {
+                (void)handle;
+                if (entry) entry->exec.trim_nested_slots_requested.store(true, std::memory_order_release);
+            }
+        }
+        ReleaseIdleNestedSlotsOnOwningThread(*cur, &impl.threads_mu, &impl.watchdog);
+    }
     const std::uint32_t max_adaptive = ResolveAdaptiveDirectIrCap();
     bool woke_worker = false;
     bool promoted_this_tick = false;
+    constexpr std::size_t kMaxCpuSamplesPerTick = 12U;
+    std::vector<std::shared_ptr<ManagedGuestThread>> cpu_candidates;
     {
         std::lock_guard<std::mutex> lk(impl.threads_mu);
+        const bool can_sample_adaptive =
+            !in_loading && (impl.adaptive_direct_ir_count.load(std::memory_order_relaxed) < max_adaptive);
+        if (can_sample_adaptive) {
+            cpu_candidates.reserve(std::min<std::size_t>(impl.threads.size(), kMaxCpuSamplesPerTick));
+        }
+        std::size_t idx = 0U;
+        const std::size_t total_threads = impl.threads.size();
+        const std::size_t start_idx = (total_threads > 0U) ? (impl.adaptive_sample_cursor % total_threads) : 0U;
         for (auto& [handle, entry] : impl.threads) {
             (void)handle;
+            const std::size_t cur_idx = idx++;
             if (!entry->exec.depth0_unit || !entry->exec.depth0_unit->callbacks) continue;
             if (entry->exec.prefer_direct_ir.load(std::memory_order_acquire)) {
                 if (!entry->exec.post_hud_active.load(std::memory_order_acquire)) continue;
@@ -294,50 +669,103 @@ inline void TickBackendIdlePrewarm(ImplT& impl, std::uint64_t budget_us) noexcep
                 woke_worker = true;
                 continue;
             }
-            if (in_loading || entry->exec.promote_requested.load(std::memory_order_relaxed) ||
+            if (!can_sample_adaptive || entry->exec.promote_requested.load(std::memory_order_relaxed) ||
+                entry->exec.deferred_primary_direct_ir.load(std::memory_order_acquire) ||
+                entry->exec.is_server_thread.load(std::memory_order_relaxed) ||
                 entry->exec.is_background_utility.load(std::memory_order_relaxed) ||
                 !entry->exec.depth0_unit->callbacks->using_shared_cache() ||
                 !entry->worker.joinable()) {
                 continue;
             }
-            if (impl.adaptive_direct_ir_count.load(std::memory_order_relaxed) >= max_adaptive) continue;
             const std::uint64_t prev_ms = entry->exec.last_cpu_sample_ms.load(std::memory_order_relaxed);
-            std::uint32_t samples = entry->exec.post_hud_active_samples.load(std::memory_order_relaxed);
-            if (prev_ms == 0ULL || now_ms < prev_ms) {
-                std::uint64_t cpu_us = 0ULL;
-                if (QueryNativeThreadCpuUs(entry->worker.native_handle(), cpu_us)) {
-                    entry->exec.last_cpu_sample_ms.store(now_ms, std::memory_order_relaxed);
-                    entry->exec.last_thread_cpu_us.store(cpu_us, std::memory_order_relaxed);
-                    entry->exec.post_hud_active_samples.store(0U, std::memory_order_relaxed);
-                }
-                continue;
+            const bool sample_due = (prev_ms == 0ULL || now_ms < prev_ms || (now_ms - prev_ms) >= kAdaptiveCpuSampleIntervalMs);
+            const std::uint32_t cur_samples = entry->exec.post_hud_active_samples.load(std::memory_order_relaxed);
+            if (!sample_due && cur_samples < kAdaptiveActiveSamplesThreshold) continue;
+            // Stagger sampling across ticks (at most kMaxCpuSamplesPerTick threads per tick)
+            // and execute OS GetThreadTimes() outside threads_mu on Windows via owned query_handle.
+#ifdef _WIN32
+            if (!entry->query_handle) continue;
+            const std::size_t rel_idx = (cur_idx >= start_idx) ? (cur_idx - start_idx) : (total_threads - start_idx + cur_idx);
+            if (cpu_candidates.size() < kMaxCpuSamplesPerTick ||
+                (rel_idx < kMaxCpuSamplesPerTick && cpu_candidates.size() < kMaxCpuSamplesPerTick * 2U)) {
+                cpu_candidates.push_back(entry);
             }
-            if ((now_ms - prev_ms) >= kAdaptiveCpuSampleIntervalMs) {
+#else
+            if (sample_due && cpu_candidates.size() < kMaxCpuSamplesPerTick) {
                 std::uint64_t cpu_us = 0ULL;
                 if (QueryNativeThreadCpuUs(entry->worker.native_handle(), cpu_us)) {
-                    const std::uint64_t wall_ms = now_ms - prev_ms;
-                    const std::uint64_t prev_cpu =
-                        entry->exec.last_thread_cpu_us.exchange(cpu_us, std::memory_order_relaxed);
-                    entry->exec.last_cpu_sample_ms.store(now_ms, std::memory_order_relaxed);
-                    const std::uint64_t cpu_delta_us = (cpu_us >= prev_cpu) ? (cpu_us - prev_cpu) : 0ULL;
-                    if (cpu_delta_us >= wall_ms * kAdaptiveCpuUtilThresholdPermille) {
-                        samples = entry->exec.post_hud_active_samples.fetch_add(1U, std::memory_order_relaxed) + 1U;
-                    } else {
-                        samples = 0U;
+                    if (prev_ms == 0ULL || now_ms < prev_ms) {
+                        entry->exec.last_cpu_sample_ms.store(now_ms, std::memory_order_relaxed);
+                        entry->exec.last_thread_cpu_us.store(cpu_us, std::memory_order_relaxed);
                         entry->exec.post_hud_active_samples.store(0U, std::memory_order_relaxed);
+                    } else {
+                        const std::uint64_t wall_ms = now_ms - prev_ms;
+                        const std::uint64_t prev_cpu =
+                            entry->exec.last_thread_cpu_us.exchange(cpu_us, std::memory_order_relaxed);
+                        entry->exec.last_cpu_sample_ms.store(now_ms, std::memory_order_relaxed);
+                        const std::uint64_t cpu_delta_us = (cpu_us >= prev_cpu) ? (cpu_us - prev_cpu) : 0ULL;
+                        if (cpu_delta_us >= wall_ms * kAdaptiveCpuUtilThresholdPermille) {
+                            (void)entry->exec.post_hud_active_samples.fetch_add(1U, std::memory_order_relaxed);
+                        } else {
+                            entry->exec.post_hud_active_samples.store(0U, std::memory_order_relaxed);
+                        }
                     }
                 }
+                cpu_candidates.push_back(entry);
+            } else if (cur_samples >= kAdaptiveActiveSamplesThreshold) {
+                cpu_candidates.push_back(entry);
             }
-            if (!promoted_this_tick && samples >= kAdaptiveActiveSamplesThreshold &&
-                IsAdaptivePromoteStaggerReady(impl.last_adaptive_promote_ms, now_ms) &&
-                TryClaimAdaptiveDirectIrSlot(impl.adaptive_direct_ir_count,
-                                             entry->exec.adaptive_direct_ir_slot,
-                                             &impl.loading_phase, max_adaptive)) {
-                impl.last_adaptive_promote_ms.store(now_ms, std::memory_order_release);
-                entry->exec.promote_requested.store(true, std::memory_order_release);
-                promoted_this_tick = true;
-                woke_worker = true;
+#endif
+        }
+        if (total_threads > 0U && !cpu_candidates.empty()) {
+            impl.adaptive_sample_cursor = (start_idx + cpu_candidates.size()) % total_threads;
+        }
+    }
+    for (const auto& entry : cpu_candidates) {
+        if (impl.adaptive_direct_ir_count.load(std::memory_order_relaxed) >= max_adaptive) break;
+        if (entry->exec.prefer_direct_ir.load(std::memory_order_acquire) ||
+            entry->exec.promote_requested.load(std::memory_order_relaxed)) {
+            continue;
+        }
+        std::uint32_t samples = entry->exec.post_hud_active_samples.load(std::memory_order_relaxed);
+#ifdef _WIN32
+        const std::uint64_t prev_ms = entry->exec.last_cpu_sample_ms.load(std::memory_order_relaxed);
+        if (prev_ms == 0ULL || now_ms < prev_ms) {
+            std::uint64_t cpu_us = 0ULL;
+            if (QueryNativeThreadCpuUs(entry->query_handle, cpu_us)) {
+                entry->exec.last_cpu_sample_ms.store(now_ms, std::memory_order_relaxed);
+                entry->exec.last_thread_cpu_us.store(cpu_us, std::memory_order_relaxed);
+                entry->exec.post_hud_active_samples.store(0U, std::memory_order_relaxed);
             }
+            continue;
+        }
+        if ((now_ms - prev_ms) >= kAdaptiveCpuSampleIntervalMs) {
+            std::uint64_t cpu_us = 0ULL;
+            if (QueryNativeThreadCpuUs(entry->query_handle, cpu_us)) {
+                const std::uint64_t wall_ms = now_ms - prev_ms;
+                const std::uint64_t prev_cpu =
+                    entry->exec.last_thread_cpu_us.exchange(cpu_us, std::memory_order_relaxed);
+                entry->exec.last_cpu_sample_ms.store(now_ms, std::memory_order_relaxed);
+                const std::uint64_t cpu_delta_us = (cpu_us >= prev_cpu) ? (cpu_us - prev_cpu) : 0ULL;
+                if (cpu_delta_us >= wall_ms * kAdaptiveCpuUtilThresholdPermille) {
+                    samples = entry->exec.post_hud_active_samples.fetch_add(1U, std::memory_order_relaxed) + 1U;
+                } else {
+                    samples = 0U;
+                    entry->exec.post_hud_active_samples.store(0U, std::memory_order_relaxed);
+                }
+            }
+        }
+#endif
+        if (!promoted_this_tick && samples >= kAdaptiveActiveSamplesThreshold &&
+            IsPostHudAdaptiveCooldownElapsed(&impl.hud_reached_ms, now_ms) &&
+            IsAdaptivePromoteStaggerReady(impl.last_adaptive_promote_ms, now_ms) &&
+            TryClaimAdaptiveDirectIrSlot(impl.adaptive_direct_ir_count,
+                                         entry->exec.adaptive_direct_ir_slot,
+                                         &impl.loading_phase, max_adaptive)) {
+            impl.last_adaptive_promote_ms.store(now_ms, std::memory_order_release);
+            entry->exec.promote_requested.store(true, std::memory_order_release);
+            promoted_this_tick = true;
+            woke_worker = true;
         }
     }
     if (woke_worker) impl.watchdog.Wake();
@@ -385,17 +813,28 @@ struct ScopedExecDepthGuard {
     ThreadExecState* prev_tl = nullptr;
     std::uint64_t saved_tpidr = 0;
     std::uint64_t saved_tpidrro = 0;
-    FastmemCallbacks* depth0_cb = nullptr;
+    bool unbind_depth0 = false;
+    std::mutex* threads_mu = nullptr;
+    JitWatchdog* watchdog = nullptr;
 
     ScopedExecDepthGuard(ThreadExecState& st, ThreadExecState* prev,
-                         std::uint64_t tpidr, std::uint64_t tpidrro, FastmemCallbacks* cb) noexcept
-        : state(st), prev_tl(prev), saved_tpidr(tpidr), saved_tpidrro(tpidrro), depth0_cb(cb) {
+                         std::uint64_t tpidr, std::uint64_t tpidrro, bool is_depth0,
+                         std::mutex* mu = nullptr, JitWatchdog* wd = nullptr) noexcept
+        : state(st), prev_tl(prev), saved_tpidr(tpidr), saved_tpidrro(tpidrro),
+          unbind_depth0(is_depth0), threads_mu(mu), watchdog(wd) {
         ++state.active_depth;
     }
 
     ~ScopedExecDepthGuard() noexcept {
-        if (depth0_cb) depth0_cb->BindThreadPromotion(nullptr, nullptr, nullptr, nullptr);
+        if (unbind_depth0) {
+            if (auto* cur_cb = state.ActiveCallbacks(0)) {
+                cur_cb->BindThreadPromotion(nullptr, nullptr, nullptr, nullptr);
+            }
+        }
         --state.active_depth;
+        if (state.active_depth == 0U) {
+            ReleaseIdleNestedSlotsOnOwningThread(state, threads_mu, watchdog);
+        }
         state.tpidr_el0 = saved_tpidr;
         state.tpidrro_el0 = saved_tpidrro;
         CurrentThreadExecState() = prev_tl;

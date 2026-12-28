@@ -39,6 +39,7 @@ struct CpuBackendConfig {
     ExecutionPolicy policy = ExecutionPolicy::Auto;
     std::uint64_t code_cache_bytes = 64ULL * 1024 * 1024;
     std::uint64_t worker_code_cache_bytes = 64ULL * 1024 * 1024;
+    std::uint64_t render_code_cache_bytes = 128ULL * 1024 * 1024;
     std::uint64_t nested_code_cache_bytes = 8ULL * 1024 * 1024;
     std::size_t warm_jit_pool_capacity = 32;
     std::uint64_t max_ticks_per_call = 5'000'000ULL;
@@ -53,14 +54,14 @@ struct CpuBackendConfig {
     bool enable_llsc_lock_fusion = true;
     bool trace_thunks = false;
     bool enable_shared_code_cache = true;
-    std::uint64_t shared_code_cache_bytes = 384ULL * 1024 * 1024;
+    std::uint64_t shared_code_cache_bytes = 512ULL * 1024 * 1024;
     std::uint64_t shared_region_bytes = 8ULL * 1024 * 1024;
     std::size_t shared_max_blocks = 1048576U;
     std::size_t shared_worker_count = 0; // 0 = auto (3 boot-unthrottled workers -> EcoQoS post-HUD)
     std::filesystem::path jit_cache_dir;
     std::filesystem::path crash_report_dir; // Optional override for last_crash_report.txt (defaults to cache_dir)
     GuestAddr gl_shadow_guest_va = 0; // Optional 4 KiB GlShadowState page bound to RenderThread TLS+0x180
-    const thunk::IGraphicsBackend* graphics_backend = nullptr; // Optional primary live GL context probe
+    thunk::IGraphicsBackend* graphics_backend = nullptr; // Optional primary live GL context probe & thread-exit release
 };
 
 struct SharedJitCacheStats {

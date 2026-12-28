@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Sharded thread-safe bounded LRU cache for inflated APK assets (4 shards, 256 MiB boot / 128 MiB post-HUD, <= 16 MiB/entry).
+// Sharded thread-safe bounded LRU cache for inflated APK assets (4 shards, 192 MiB boot / 24 MiB post-HUD, <= 16 MiB/entry).
 #pragma once
 
 #include <array>
@@ -17,7 +17,7 @@ namespace nemc::byob::detail {
 class AssetLruCache {
 public:
     static constexpr std::size_t kShardCount = 4;
-    static constexpr std::size_t kDefaultMaxBytes = 256ULL * 1024 * 1024;
+    static constexpr std::size_t kDefaultMaxBytes = 192ULL * 1024 * 1024;
     static constexpr std::size_t kDefaultMaxEntryBytes = 16ULL * 1024 * 1024;
 
     explicit AssetLruCache(std::size_t max_bytes = kDefaultMaxBytes,
@@ -42,8 +42,11 @@ public:
     }
 
     void Clear() noexcept {
+        max_bytes_.store(kDefaultMaxBytes, std::memory_order_relaxed);
+        const std::size_t per_shard = kDefaultMaxBytes / kShardCount;
         for (auto& s : shards_) {
             std::lock_guard lk(s.mu);
+            s.max_bytes = per_shard;
             s.map.clear();
             s.lru.clear();
             s.current_bytes = 0;

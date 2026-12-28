@@ -127,6 +127,14 @@ public:
         const std::size_t total = total_rebased_.load(std::memory_order_acquire);
         const std::size_t cur = cursor.load(std::memory_order_acquire);
         if (cur >= total) return 0U;
+        // Cap background prewarm and post-HUD idle-drip at 50% of Direct-IR code_cache_bytes
+        // so live UI & gameplay never overflow the code cache into a full ClearCache().
+        const auto before_stats = jit.GetCacheStatistics();
+        if (before_stats.cache_capacity_bytes > 0U &&
+            before_stats.cache_used_bytes * 2U >= before_stats.cache_capacity_bytes) {
+            cursor.store(total, std::memory_order_release);
+            return 0U;
+        }
         std::vector<std::uint64_t> batch;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -139,7 +147,13 @@ public:
                          rebased_locations_.begin() + static_cast<std::ptrdiff_t>(cur + count));
         }
         const std::size_t consumed = jit.PrewarmHotBlocks(batch, budget_us);
-        cursor.store(cur + consumed, std::memory_order_release);
+        const auto after_stats = jit.GetCacheStatistics();
+        if (after_stats.cache_capacity_bytes > 0U &&
+            after_stats.cache_used_bytes * 2U >= after_stats.cache_capacity_bytes) {
+            cursor.store(total, std::memory_order_release);
+        } else {
+            cursor.store(cur + consumed, std::memory_order_release);
+        }
         return consumed;
     }
 #endif
@@ -150,12 +164,15 @@ public:
         if (manifest_saved_ || fingerprint_ == 0ULL || images_.empty()) return 0U;
         std::vector<DirectHotPcEntry> combined;
         combined.reserve(loaded_entries_.size() + harvested_entries_.size());
-        // Decay carry-over weights or replace stale manifest when fresh real-heat harvest is rich.
-        if (harvested_entries_.size() < 256U) {
-            for (auto e : loaded_entries_) {
-                e.hit_count = std::max<std::uint32_t>(e.hit_count / 2U, 1U);
-                combined.push_back(e);
-            }
+        // Carry over prior manifest entries with decayed weight so un-drained or prewarmed
+        // warm-session blocks are never wiped out; freshly proven hot blocks still rank above them.
+        const std::uint32_t carry_cap = (harvested_entries_.size() < 256U) ? UINT32_MAX : 64U;
+        for (auto e : loaded_entries_) {
+            const std::uint32_t decayed = (harvested_entries_.size() < 256U)
+                ? std::max<std::uint32_t>(e.hit_count / 2U, 1U)
+                : std::min<std::uint32_t>(std::max<std::uint32_t>(e.hit_count / 4U, 1U), carry_cap);
+            e.hit_count = decayed;
+            combined.push_back(e);
         }
         combined.insert(combined.end(), harvested_entries_.begin(), harvested_entries_.end());
         if (combined.empty()) return 0U;

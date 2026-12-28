@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+// ELF64 image metadata structures, zero-copy parser overloads, and read-only RAII file mapping.
 #pragma once
 
 #include "nemc/common/types.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -114,6 +117,44 @@ struct Elf64Image {
     std::vector<std::uint8_t> raw_bytes;
 };
 
+// Move-only RAII read-only memory mapping for streaming large ELF64 files without heap copies.
+class MappedBinaryFile {
+public:
+    MappedBinaryFile() noexcept = default;
+    ~MappedBinaryFile() noexcept;
+
+    MappedBinaryFile(const MappedBinaryFile&) = delete;
+    MappedBinaryFile& operator=(const MappedBinaryFile&) = delete;
+    MappedBinaryFile(MappedBinaryFile&& other) noexcept;
+    MappedBinaryFile& operator=(MappedBinaryFile&& other) noexcept;
+
+    [[nodiscard]] static Result<MappedBinaryFile> Open(const std::filesystem::path& path);
+    void Close() noexcept;
+
+    [[nodiscard]] const std::uint8_t* data() const noexcept { return data_; }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
+    [[nodiscard]] bool is_open() const noexcept { return is_open_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return is_open_; }
+
+private:
+    const std::uint8_t* data_ = nullptr;
+    std::size_t size_ = 0;
+    bool is_open_ = false;
+#ifdef _WIN32
+    void* os_file_handle_ = nullptr;
+    void* os_map_handle_ = nullptr;
+#else
+    int posix_fd_ = -1;
+#endif
+};
+
+// Parses ELF64 metadata directly from a borrowed read-only byte span (leaves raw_bytes empty).
+[[nodiscard]] Result<Elf64Image> ParseElf64(const std::string& filename,
+                                            const std::uint8_t* data,
+                                            std::size_t size);
+
+// Parses ELF64 metadata from an owned byte buffer and retains bytes in Elf64Image::raw_bytes.
 [[nodiscard]] Result<Elf64Image> ParseElf64(const std::string& filename,
                                             std::vector<std::uint8_t> bytes);
 

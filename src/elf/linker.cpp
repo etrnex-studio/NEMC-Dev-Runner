@@ -1,36 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Implements topological ELF64 loading, RELA/RELR/COPY relocations, W^X hardening, and dl hooks.
+// nemc-size-exempt: cohesive ELF64 linker, interned symbol pool, W^X mapping, and dlopen/dlsym/dladdr hooks
 #include "nemc/elf/linker.hpp"
 #include "nemc/common/atomic_file.hpp"
+#include "elf/linker_preload.hpp"
 #include "elf/linker_reloc.hpp"
-#include "elf/linker_symtab.hpp"
 #include "nemc/common/log.hpp"
 #include "nemc/thunk/bionic_shim.hpp"
 
 #include <algorithm>
 #include <cstring>
-#include <fstream>
-#include <functional>
 #include <sstream>
-#include <unordered_set>
 
 namespace nemc::elf {
 
 namespace {
-
-bool ReadBinaryFile(const std::filesystem::path& p, std::vector<std::uint8_t>& out) {
-    std::ifstream f(p, std::ios::binary | std::ios::ate);
-    if (!f) return false;
-    const auto sz = f.tellg();
-    if (sz < 0) return false;
-    out.resize(static_cast<std::size_t>(sz));
-    f.seekg(0, std::ios::beg);
-    if (sz > 0) {
-        f.read(reinterpret_cast<char*>(out.data()), sz);
-        if (!f) return false;
-    }
-    return true;
-}
 
 bool IsSystemThunkLibrary(std::string_view name) noexcept {
     static constexpr std::string_view kSysLibs[] = {
@@ -64,11 +48,14 @@ bool IsVerifiedMinecraftHashOverride(std::string_view name) noexcept {
 
 GuestAddr FindModuleScopedOverride(const thunk::ThunkTable& thunks,
                                    std::string_view owner_soname,
-                                   const std::string& sym_name) noexcept {
+                                   const std::string& sym_name,
+                                   bool enable_native_interpose) noexcept {
     if (owner_soname == "libc++_shared.so") {
         return thunks.FindScopedOverride("libc++_shared.so", sym_name);
     }
-    if (owner_soname == "libminecraftpe.so" && IsVerifiedMinecraftHashOverride(sym_name)) {
+    if (enable_native_interpose &&
+        owner_soname == "libminecraftpe.so" &&
+        IsVerifiedMinecraftHashOverride(sym_name)) {
         const GuestAddr stub = thunks.FindStubAddr(sym_name);
         if (stub == 0) return 0;
         const auto* desc = thunks.LookupByStubAddr(stub);
@@ -102,18 +89,17 @@ Linker::Linker(mem::FastmemArena& arena, thunk::ThunkTable& thunks)
         return IsSystemThunkLibrary(base) ? 0xD100FFFFULL : 0ULL;
     };
     hooks.dlsym_fn = [this](GuestAddr handle, std::string_view sym_name) -> GuestAddr {
-        const std::string key(sym_name);
         // Handle-scoped lookup when caller passed a specific loaded module handle.
         if (handle >= 0xD1000001ULL && handle < 0xD1000001ULL + modules_.size()) {
             const std::size_t idx = static_cast<std::size_t>(handle - 0xD1000001ULL);
             const auto& m = modules_[idx];
             if (auto it = module_exports_.find(m.soname); it != module_exports_.end()) {
-                if (auto sit = it->second.find(key); sit != it->second.end()) return sit->second;
+                if (auto sit = it->second.find(sym_name); sit != it->second.end()) return sit->second;
             }
             return 0;
         }
-        if (const GuestAddr exp = FindExportedSymbol(key); exp != 0) return exp;
-        return thunks_.FindStubAddr(key);
+        if (const GuestAddr exp = FindExportedSymbol(sym_name); exp != 0) return exp;
+        return thunks_.FindStubAddr(std::string(sym_name));
     };
     hooks.dladdr_fn = [this](GuestAddr addr, thunk::DlSymbolInfo& out) -> bool {
         for (std::size_t i = 0; i < modules_.size(); ++i) {
@@ -122,7 +108,7 @@ Linker::Linker(mem::FastmemArena& arena, thunk::ThunkTable& thunks)
                 out.module_name = m.soname;
                 out.module_base = m.base_addr;
                 ResolvedSymbol sym{};
-                detail::LookupSymbolInModule(module_symbols_[i], addr, sym);
+                LookupInternedSymbol(module_symbols_[i], addr, sym);
                 if (!sym.symbol_name.empty()) {
                     out.symbol_name = sym.symbol_name;
                     out.symbol_addr = addr - sym.symbol_offset;
@@ -154,7 +140,30 @@ Linker::~Linker() {
     thunk::SetDynamicLinkerHooks(thunks_, {});
 }
 
-GuestAddr Linker::FindExportedSymbol(const std::string& name) const noexcept {
+void Linker::SetNativeInterposeEnabled(bool enabled) noexcept {
+    native_interpose_enabled_ = enabled;
+}
+
+void Linker::LookupInternedSymbol(const std::vector<InternedSymbolEntry>& syms,
+                                  GuestAddr va,
+                                  ResolvedSymbol& out) {
+    if (syms.empty()) return;
+    auto it = std::upper_bound(
+        syms.begin(), syms.end(), va,
+        [](GuestAddr target, const InternedSymbolEntry& entry) noexcept { return target < entry.addr; });
+    if (it == syms.begin()) return;
+    --it;
+    const std::uint64_t off = va - it->addr;
+    // Match exact sized range when st_size > 0, or bounded proximity for unsized export labels.
+    constexpr std::uint64_t kUnsizedSymbolMaxOffset = 0x4000ULL;
+    const bool in_range = (it->size > 0) ? (off < it->size) : (off < kUnsizedSymbolMaxOffset);
+    if (in_range) {
+        out.symbol_name.assign(it->name.data(), it->name.size());
+        out.symbol_offset = off;
+    }
+}
+
+GuestAddr Linker::FindExportedSymbol(std::string_view name) const noexcept {
     if (auto it = global_exports_.find(name); it != global_exports_.end()) return it->second;
     if (auto it = weak_exports_.find(name); it != weak_exports_.end()) return it->second;
     return 0;
@@ -169,7 +178,7 @@ ResolvedSymbol Linker::ResolveAddressSymbol(GuestAddr va) const {
             out.found = true;
             out.module_name = m.soname;
             out.rva = va - m.load_bias;
-            detail::LookupSymbolInModule(module_symbols_[i], va, out);
+            LookupInternedSymbol(module_symbols_[i], va, out);
             return out;
         }
     }
@@ -183,53 +192,28 @@ ResolvedSymbol Linker::ResolveAddressSymbol(GuestAddr va) const {
     return out;
 }
 
-Result<LinkReport> Linker::LoadWithDependencies(
+Result<PreloadedElfClosure> Linker::PreloadWithDependencies(
     const std::filesystem::path& lib_dir,
     const std::string& root_lib_name) {
-    std::unordered_map<std::string, Elf64Image> parsed;
-    std::unordered_set<std::string> visiting;
-    std::unordered_set<std::string> visited;
-    std::vector<std::string> topo_order;
-    std::string parse_err;
+    return detail::PreloadElfClosureParallel(lib_dir, root_lib_name);
+}
 
-    std::function<bool(const std::string&)> dfs = [&](const std::string& name) -> bool {
-        if (visited.contains(name) || visiting.contains(name)) return true;
-        const std::filesystem::path candidate = lib_dir / name;
-        std::error_code ec;
-        if (!std::filesystem::exists(candidate, ec) || ec) return true;
-        visiting.insert(name);
-
-        std::vector<std::uint8_t> raw;
-        if (!ReadBinaryFile(candidate, raw)) {
-            parse_err = "Failed to read ELF file: " + HostPathToUtf8(candidate);
-            return false;
-        }
-        auto img_res = ParseElf64(name, std::move(raw));
-        if (!img_res) {
-            parse_err = img_res.error();
-            return false;
-        }
-        const auto deps = img_res.value().dt_needed;
-        parsed.emplace(name, std::move(img_res.value()));
-        for (const auto& dep : deps) {
-            if (!dfs(dep)) return false;
-        }
-        visiting.erase(name);
-        visited.insert(name);
-        topo_order.push_back(name);
-        return true;
-    };
-
-    if (!dfs(root_lib_name)) return Result<LinkReport>::Err(parse_err);
-    if (!parsed.contains(root_lib_name)) {
-        return Result<LinkReport>::Err("Root library not found in cache: " + HostPathToUtf8(lib_dir / root_lib_name));
-    }
-
+Result<LinkReport> Linker::LoadPreloaded(PreloadedElfClosure&& preloaded) {
     LinkReport report{};
-    for (const auto& name : topo_order) {
-        auto it = parsed.find(name);
-        auto mod_res = MapAndRelocate(it->second);
-        parsed.erase(it); // Drop raw_bytes/relas immediately after mapping to cut boot RSS peak.
+    for (const auto& name : preloaded.topo_order) {
+        auto it = preloaded.images.find(name);
+        if (it == preloaded.images.end()) {
+            return Result<LinkReport>::Err("Preloaded ELF closure missing module: " + name);
+        }
+        auto mit = preloaded.mapped_files.find(name);
+        MappedBinaryFile* mapped_ptr =
+            (mit != preloaded.mapped_files.end() && mit->second.is_open()) ? &mit->second : nullptr;
+        const std::uint8_t* raw_data = mapped_ptr ? mapped_ptr->data() : it->second.raw_bytes.data();
+        const std::size_t raw_size = mapped_ptr ? mapped_ptr->size() : it->second.raw_bytes.size();
+
+        auto mod_res = MapAndRelocate(it->second, raw_data, raw_size, mapped_ptr);
+        if (mit != preloaded.mapped_files.end()) preloaded.mapped_files.erase(mit);
+        preloaded.images.erase(it); // Drop parsed dynsyms/relas immediately after mapping.
         if (!mod_res) return Result<LinkReport>::Err("Failed loading " + name + ": " + mod_res.error());
         const auto& m = mod_res.value();
         report.total_mapped_bytes      += m.mapped_size;
@@ -241,8 +225,16 @@ Result<LinkReport> Linker::LoadWithDependencies(
     return Result<LinkReport>::Ok(std::move(report));
 }
 
+Result<LinkReport> Linker::LoadWithDependencies(
+    const std::filesystem::path& lib_dir,
+    const std::string& root_lib_name) {
+    auto preloaded = PreloadWithDependencies(lib_dir, root_lib_name);
+    if (!preloaded) return Result<LinkReport>::Err(preloaded.error());
+    return LoadPreloaded(std::move(preloaded.value()));
+}
+
 Result<LoadedModule> Linker::LoadImage(const Elf64Image& image) {
-    return MapAndRelocate(image);
+    return MapAndRelocate(image, image.raw_bytes.data(), image.raw_bytes.size(), nullptr);
 }
 
 Result<GuestAddr> Linker::ResolveSymbol(const DynSymbol& sym,
@@ -259,9 +251,9 @@ Result<GuestAddr> Linker::ResolveSymbol(const DynSymbol& sym,
             "libminecraftpe.so",
         };
         for (const std::string_view owner : kScopedOwners) {
-            const GuestAddr ov = FindModuleScopedOverride(thunks_, owner, sym.name);
+            const GuestAddr ov = FindModuleScopedOverride(thunks_, owner, sym.name, native_interpose_enabled_);
             if (ov == 0) continue;
-            const auto mit = module_exports_.find(std::string(owner));
+            const auto mit = module_exports_.find(owner);
             if (mit == module_exports_.end()) continue;
             const auto sit = mit->second.find(sym.name);
             if (sit != mit->second.end() && sit->second == resolved_addr) return ov;
@@ -292,7 +284,10 @@ Result<GuestAddr> Linker::ResolveSymbol(const DynSymbol& sym,
     return Result<GuestAddr>::Ok(thunks_.GetOrCreateUnresolvedTrap(sym.name));
 }
 
-Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img) {
+Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img,
+                                            const std::uint8_t* raw_data,
+                                            std::size_t raw_size,
+                                            MappedBinaryFile* mapped_file) {
     const std::uint64_t span = img.max_vaddr - img.min_vaddr;
     const std::uint64_t align = std::max<std::uint64_t>(img.min_pt_load_align, kPageSize64K);
 
@@ -310,10 +305,10 @@ Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img) {
             return Result<LoadedModule>::Err("PT_LOAD segment outside allocated region");
         }
         if (ph.filesz > 0) {
-            if (ph.offset + ph.filesz > img.raw_bytes.size()) {
+            if (!raw_data || ph.offset > raw_size || ph.filesz > raw_size - ph.offset) {
                 return Result<LoadedModule>::Err("PT_LOAD file range truncated");
             }
-            std::memcpy(dst, img.raw_bytes.data() + ph.offset, static_cast<std::size_t>(ph.filesz));
+            std::memcpy(dst, raw_data + ph.offset, static_cast<std::size_t>(ph.filesz));
         }
         if (ph.memsz > ph.filesz) {
             std::memset(dst + ph.filesz, 0, static_cast<std::size_t>(ph.memsz - ph.filesz));
@@ -327,10 +322,14 @@ Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img) {
     mod.base_addr   = base_addr;
     mod.mapped_size = AlignUp(span, kPageSize16K);
     mod.phnum       = static_cast<std::uint16_t>(img.phdrs.size());
-    if (img.raw_bytes.size() >= 40) {
+    if (raw_data && raw_size >= 40U) {
         std::uint64_t e_phoff = 0;
-        std::memcpy(&e_phoff, img.raw_bytes.data() + 32, 8);
+        std::memcpy(&e_phoff, raw_data + 32, 8);
         mod.phdr_addr = base_addr + e_phoff;
+    }
+    if (mapped_file) {
+        // Release the read-only file mapping immediately once PT_LOAD bytes are in FastmemArena.
+        mapped_file->Close();
     }
     if (img.has_eh_frame) {
         mod.eh_frame_addr = load_bias + img.eh_frame_vaddr;
@@ -338,18 +337,68 @@ Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img) {
     }
     if (img.init_vaddr != 0) mod.init_addr = load_bias + img.init_vaddr;
 
+    std::size_t pool_bytes = 0;
+    std::size_t global_count = 0;
+    std::size_t weak_count = 0;
+    std::size_t sym_index_count = 0;
+    for (const auto& sym : img.dynsyms) {
+        if (sym.IsUndefined() || sym.name.empty()) continue;
+        const bool is_global = (sym.bind == kStbGlobal);
+        const bool is_weak = (sym.bind == kStbWeak);
+        const bool is_indexed = (sym.value != 0);
+        if (!is_global && !is_weak && !is_indexed) continue;
+        pool_bytes += sym.name.size() + 1U;
+        if (is_global) ++global_count;
+        else if (is_weak) ++weak_count;
+        if (is_indexed) ++sym_index_count;
+    }
+
+    char* pool_base = nullptr;
+    if (pool_bytes > 0U) {
+        std::unique_ptr<char[]> pool(new char[pool_bytes]);
+        pool_base = pool.get();
+        // Register slab ownership BEFORE inserting any string_view into export maps so error paths stay valid.
+        symbol_string_pools_.push_back(std::move(pool));
+    }
+
+    if (global_count > 0U) global_exports_.reserve(global_exports_.size() + global_count);
+    if (weak_count > 0U) weak_exports_.reserve(weak_exports_.size() + weak_count);
+    auto& mod_exports = module_exports_[mod.soname];
+    if (global_count + weak_count > 0U) {
+        mod_exports.reserve(mod_exports.size() + global_count + weak_count);
+    }
+    std::vector<InternedSymbolEntry> sym_entries;
+    sym_entries.reserve(sym_index_count);
+
+    std::size_t pool_cursor = 0;
     for (const auto& sym : img.dynsyms) {
         if (sym.IsUndefined() || sym.name.empty()) continue;
         const GuestAddr addr = load_bias + sym.value;
-        if (sym.bind == kStbGlobal) {
-            global_exports_.try_emplace(sym.name, addr);
-            module_exports_[mod.soname].try_emplace(sym.name, addr);
-        } else if (sym.bind == kStbWeak) {
-            weak_exports_.try_emplace(sym.name, addr);
-            module_exports_[mod.soname].try_emplace(sym.name, addr);
+        const bool is_global = (sym.bind == kStbGlobal);
+        const bool is_weak = (sym.bind == kStbWeak);
+        const bool is_indexed = (sym.value != 0);
+
+        std::string_view name_view = sym.name;
+        if (is_global || is_weak || is_indexed) {
+            char* dst_str = pool_base + pool_cursor;
+            std::memcpy(dst_str, sym.name.data(), sym.name.size());
+            dst_str[sym.name.size()] = '\0';
+            name_view = std::string_view(dst_str, sym.name.size());
+            pool_cursor += sym.name.size() + 1U;
         }
-        if (sym.name == "JNI_OnLoad") mod.jni_onload_addr = addr;
-        else if (sym.name.rfind("Java_", 0) == 0) mod.java_exports.push_back(sym.name);
+
+        if (is_global) {
+            global_exports_.try_emplace(name_view, addr);
+            mod_exports.try_emplace(name_view, addr);
+        } else if (is_weak) {
+            weak_exports_.try_emplace(name_view, addr);
+            mod_exports.try_emplace(name_view, addr);
+        }
+        if (is_indexed) {
+            sym_entries.push_back(InternedSymbolEntry{addr, sym.size, name_view});
+        }
+        if (name_view == "JNI_OnLoad") mod.jni_onload_addr = addr;
+        else if (name_view.starts_with("Java_")) mod.java_exports.emplace_back(name_view);
     }
 
     auto resolve_cb = [&](const DynSymbol& sym, bool& is_thunked, bool& is_weak_zero) {
@@ -377,13 +426,13 @@ Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img) {
         }
     }
 
-    if (mod.soname == "libminecraftpe.so") {
+    if (native_interpose_enabled_ && mod.soname == "libminecraftpe.so") {
         constexpr std::uint8_t kSttFunc = 2U;
         std::uint64_t patched_hashes = 0;
         for (const auto& sym : img.dynsyms) {
             if (sym.IsUndefined() || sym.name.empty() || sym.type != kSttFunc || sym.size < 8ULL) continue;
             if (sym.bind != kStbGlobal && sym.bind != kStbWeak) continue;
-            const GuestAddr stub = FindModuleScopedOverride(thunks_, mod.soname, sym.name);
+            const GuestAddr stub = FindModuleScopedOverride(thunks_, mod.soname, sym.name, native_interpose_enabled_);
             if (stub == 0) continue;
             const auto* desc = thunks_.LookupByStubAddr(stub);
             if (!desc || desc->is_trap || desc->id == 0) continue;
@@ -402,6 +451,9 @@ Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img) {
             log::Info("Linker", "Interposed " + std::to_string(patched_hashes) +
                                     " native x64 hash prologues in " + mod.soname);
         }
+    } else if (!native_interpose_enabled_ && mod.soname == "libminecraftpe.so") {
+        log::Info("Linker", "Native x64 interposition disabled (--no-native-interpose); "
+                            "skipping hash prologue patching in " + mod.soname);
     }
 
     for (const auto& ph : img.phdrs) {
@@ -427,8 +479,13 @@ Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img) {
         << ", unresolved_strong=" << mod.unresolved_strong_symbols.size() << ")";
     log::Info("Linker", oss.str());
 
+    std::sort(sym_entries.begin(), sym_entries.end(),
+              [](const InternedSymbolEntry& a, const InternedSymbolEntry& b) noexcept {
+                  if (a.addr != b.addr) return a.addr < b.addr;
+                  return a.size > b.size;
+              });
     modules_.push_back(mod);
-    module_symbols_.push_back(detail::BuildSortedSymbolIndex(img, load_bias));
+    module_symbols_.push_back(std::move(sym_entries));
     return Result<LoadedModule>::Ok(std::move(mod));
 }
 

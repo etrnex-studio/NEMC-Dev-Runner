@@ -121,6 +121,7 @@ nemc-dev-runner [run] <dev.apk> [参数...]
 | `--jit-cache <dir>` | `<cache>/jit_cache/v3` | 自定义共享 JIT 磁盘缓存目录 |
 | `--no-shared-jit` | 关闭 | 关闭多核共享 JIT 代码缓存，回退为每线程独立 JIT |
 | `--no-fastmem` | 关闭 | 关闭 0 偏移 Fastmem 直访，改为安全回调访存（仅排查问题时使用） |
+| `--no-native-interpose` | 关闭 | 禁用宿主原生 x64 插桩（跳过 `libminecraftpe.so` 哈希函数作用域覆盖与 8 字节序言补丁），一键回退至 100% 未修改 Guest ARM64 执行用于排障 |
 | `--cycle-counting` | 关闭 | 在 `run` 模式下开启 JIT 周期计数 |
 | `--py-eval <expr>` | 空 | 引擎就绪后通过内嵌 Python 2.7 执行一段表达式 |
 | `--py-script <file.py>` | 空 | 引擎就绪后执行本地 Python 脚本文件 |
@@ -134,7 +135,7 @@ nemc-dev-runner [run] <dev.apk> [参数...]
 | 命令 | 说明 |
 | ---- | ---- |
 | `nemc-dev-runner inspect <dev.apk> [--debug]` | 只读检查 APK 结构、合规闸门与核心 `.so` 闭包 |
-| `nemc-dev-runner load <dev.apk> [--cache\|--data-dir\|--profile\|--ephemeral\|--no-jit-cache\|--debug]` | 仅执行拆包、内存映射、重定位与符号绑定干跑检查 |
+| `nemc-dev-runner load <dev.apk> [--cache\|--data-dir\|--profile\|--ephemeral\|--no-jit-cache\|--no-native-interpose\|--debug]` | 仅执行拆包、内存映射、重定位与符号绑定干跑检查 |
 | `nemc-dev-runner boot-probe <dev.apk> [同 load + --trace-thunks --no-fastmem]` | 探测各模块 `DT_INIT_ARRAY` 与 `JNI_OnLoad` 启动链路 |
 | `nemc-dev-runner --help` / `-h` | 打印命令行帮助信息 |
 

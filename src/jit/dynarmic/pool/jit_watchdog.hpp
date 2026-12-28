@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -50,11 +51,43 @@ public:
         if (to_join.joinable()) {
             to_join.join();
         }
+        DrainDeferredSlots();
     }
 
     // Immediately wakes the watchdog (e.g. on RequestStopAllThreads) to halt active JIT threads.
     void Wake() noexcept {
         cv_.notify_all();
+    }
+
+    // Offloads retired nested JIT slot teardown (VirtualFree + RtlDeleteFunctionTable)
+    // off hot execution threads such as RenderThread onto this background thread.
+    void EnqueueDeferredSlot(std::unique_ptr<Dynarmic::A64::Jit> jit,
+                             std::unique_ptr<FastmemCallbacks> callbacks) noexcept {
+        if (!jit && !callbacks) return;
+        try {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!exiting_ && worker_.joinable()) {
+                    deferred_slots_.push_back(DeferredSlot{std::move(jit), std::move(callbacks)});
+                    cv_.notify_one();
+                    return;
+                }
+            }
+        } catch (...) {}
+        jit.reset();
+        callbacks.reset();
+    }
+
+    void DrainDeferredSlots() noexcept {
+        std::vector<DeferredSlot> batch;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            batch.swap(deferred_slots_);
+        }
+        for (auto& s : batch) {
+            s.jit.reset();
+            s.callbacks.reset();
+        }
     }
 
     [[nodiscard]] std::uint64_t Register(Dynarmic::A64::Jit* jit,
@@ -109,12 +142,17 @@ private:
         std::chrono::steady_clock::time_point deadline{};
     };
 
+    struct DeferredSlot {
+        std::unique_ptr<Dynarmic::A64::Jit> jit;
+        std::unique_ptr<FastmemCallbacks> callbacks;
+    };
+
     void RunLoop() {
         (void)ApplyCurrentThreadQos(ThreadQosTier::BackgroundUtility);
         std::unique_lock<std::mutex> lk(mu_);
         while (!exiting_) {
-            if (entries_.empty()) {
-                cv_.wait(lk, [this]() { return exiting_ || !entries_.empty(); });
+            if (entries_.empty() && deferred_slots_.empty()) {
+                cv_.wait(lk, [this]() { return exiting_ || !entries_.empty() || !deferred_slots_.empty(); });
                 if (exiting_) break;
             } else {
                 (void)cv_.wait_for(lk, std::chrono::milliseconds(25));
@@ -143,6 +181,16 @@ private:
                     e.jit->HaltExecution(Dynarmic::HaltReason::UserDefined4);
                 }
             }
+            // Destroy at most one retired nested slot per 25 ms tick outside mu_ so
+            // VirtualFree / RtlDeleteFunctionTable never burst against RenderThread.
+            if (!deferred_slots_.empty()) {
+                DeferredSlot victim = std::move(deferred_slots_.back());
+                deferred_slots_.pop_back();
+                lk.unlock();
+                victim.jit.reset();
+                victim.callbacks.reset();
+                lk.lock();
+            }
         }
     }
 
@@ -153,6 +201,7 @@ private:
     const std::atomic<bool>* global_stop_ = nullptr;
     std::uint64_t next_token_ = 1;
     std::vector<Entry> entries_;
+    std::vector<DeferredSlot> deferred_slots_;
 };
 
 class ScopedWatchdogRegistration {

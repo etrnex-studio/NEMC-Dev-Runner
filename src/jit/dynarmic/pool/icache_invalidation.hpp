@@ -108,6 +108,7 @@ inline void InvalidateBackendCodeRange(ImplT& impl, GuestAddr addr, std::size_t 
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
         if (impl.shared_cache) impl.shared_cache->InvalidateRange(aligned_start, aligned_len);
 #endif
+        impl.render_prewarm.Invalidate(aligned_start, aligned_len, false, &impl.code_invalidation_epoch);
         {
             std::lock_guard<std::mutex> lk(impl.threads_mu);
             auto invalidate_state = [&](auto& st) {
@@ -136,6 +137,7 @@ inline void InvalidateBackendAllCode(ImplT& impl) noexcept {
 #ifdef NEMC_HAS_SHARED_CODE_CACHE
         if (impl.shared_cache) impl.shared_cache->Clear();
 #endif
+        impl.render_prewarm.Invalidate(0ULL, 0U, true, &impl.code_invalidation_epoch);
         {
             std::lock_guard<std::mutex> lk(impl.threads_mu);
             auto clear_state = [&](auto& st) {

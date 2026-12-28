@@ -26,13 +26,6 @@
 
 namespace nemc::jit::detail {
 
-#ifdef NEMC_HAS_SHARED_CODE_CACHE
-inline std::size_t RoundDownPow2(std::size_t v) noexcept {
-    std::size_t p = 1;
-    while ((p << 1) != 0 && (p << 1) <= v) p <<= 1;
-    return p;
-}
-
 inline std::size_t ComputeAutoSharedCacheWorkers(std::size_t capacity_bytes,
                                                  std::size_t region_size,
                                                  std::size_t hardware_threads) noexcept {
@@ -40,11 +33,20 @@ inline std::size_t ComputeAutoSharedCacheWorkers(std::size_t capacity_bytes,
     const std::size_t max_workers_for_cap =
         (region_slots > 1U) ? (region_slots - 1U) : std::size_t{1};
     // Keep compact <=64 MiB caches at 3 workers so live/retired regions retain >=5 slots;
-    // Dynarmic SharedCodeCache enforces worker_count <= 4.
-    const std::size_t cap_ceiling = (capacity_bytes <= 64U * 1024U * 1024U) ? std::size_t{3} : std::size_t{4};
-    const std::size_t scaled = std::clamp<std::size_t>(
-        std::max<std::size_t>(1U, hardware_threads) / 2U, std::size_t{3}, cap_ceiling);
+    // larger caches scale up to clamp(hw_threads >= 4 ? hw_threads - 2 : 2, 3, 8) workers.
+    if (capacity_bytes <= 64U * 1024U * 1024U) {
+        return std::min(std::size_t{3}, max_workers_for_cap);
+    }
+    const std::size_t desired = (hardware_threads >= 4U) ? (hardware_threads - 2U) : std::size_t{2};
+    const std::size_t scaled = std::clamp<std::size_t>(desired, std::size_t{3}, std::size_t{8});
     return std::min(scaled, max_workers_for_cap);
+}
+
+#ifdef NEMC_HAS_SHARED_CODE_CACHE
+inline std::size_t RoundDownPow2(std::size_t v) noexcept {
+    std::size_t p = 1;
+    while ((p << 1) != 0 && (p << 1) <= v) p <<= 1;
+    return p;
 }
 
 inline std::shared_ptr<Dynarmic::A64::SharedCodeCache> CreateSharedCodeCache(
@@ -65,7 +67,7 @@ inline std::shared_ptr<Dynarmic::A64::SharedCodeCache> CreateSharedCodeCache(
         const std::size_t max_workers_for_cap =
             std::max<std::size_t>(1U, (sc.capacity_bytes / sc.region_size) - 1U);
         sc.worker_count = (cfg.shared_worker_count > 0U)
-            ? std::min(std::clamp<std::size_t>(cfg.shared_worker_count, 1U, 4U), max_workers_for_cap)
+            ? std::min(std::clamp<std::size_t>(cfg.shared_worker_count, 1U, 8U), max_workers_for_cap)
             : ComputeAutoSharedCacheWorkers(
                   sc.capacity_bytes, sc.region_size,
                   static_cast<std::size_t>(std::thread::hardware_concurrency()));
@@ -77,9 +79,12 @@ inline std::shared_ptr<Dynarmic::A64::SharedCodeCache> CreateSharedCodeCache(
             std::filesystem::create_directories(versioned_dir, ec);
             if (!ec) {
                 sc.persistent_directory = versioned_dir;
+                // Serialized .a64c files include source words, relocations, and block indices
+                // (~1.25x raw code bytes), so 5/4 capacity (640 MiB on 512 MiB) preserves all
+                // restorable regions on disk while MaxRestoreBytesLocked() keeps RAM <= 80%.
                 sc.persistent_capacity_bytes = std::min<std::uint64_t>(
-                    256ULL * 1024ULL * 1024ULL,
-                    static_cast<std::uint64_t>(sc.capacity_bytes / 2U));
+                    640ULL * 1024ULL * 1024ULL,
+                    (static_cast<std::uint64_t>(sc.capacity_bytes) * 5ULL) / 4ULL);
             } else {
                 log::Warn("JIT", "Failed to create --jit-cache directory: " + ec.message());
             }
@@ -105,6 +110,19 @@ inline void SetSharedCodeCacheLoadingPhase(
     if (!cache) return;
     try {
         cache->SetLoadingPhase(loading);
+    } catch (...) {}
+}
+
+inline void ShrinkSharedCodeCache(
+    const std::shared_ptr<Dynarmic::A64::SharedCodeCache>& cache,
+    std::size_t target_bytes) noexcept {
+    if (!cache || target_bytes == 0U) return;
+    try {
+        cache->ShrinkCapacity(target_bytes);
+        log::Info("JIT", "Requested post-HUD SharedCodeCache contraction to " +
+                             std::to_string(target_bytes / (1024U * 1024U)) + " MiB");
+    } catch (const std::exception& e) {
+        log::Warn("JIT", std::string("SharedCodeCache::ShrinkCapacity skipped: ") + e.what());
     } catch (...) {}
 }
 

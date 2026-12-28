@@ -19,6 +19,13 @@ struct ZipEntryInfo {
     std::uint64_t local_header_offset = 0;
 };
 
+struct ApkZipIndex {
+    std::filesystem::path apk_path;
+    std::uint64_t file_size = 0;
+    std::int64_t mtime_ns = 0;
+    std::vector<ZipEntryInfo> entries;
+};
+
 struct ApkInspection {
     std::filesystem::path apk_path;
     std::uint64_t total_entries = 0;
@@ -41,6 +48,7 @@ struct ExtractionResult {
     std::filesystem::path cache_dir;
     std::filesystem::path lib_dir;
     std::vector<ExtractedLibrary> libraries;
+    bool warm_stamp_hit = false;
 };
 
 // Phase-1 core library closure rooted at libminecraftpe.so (verified against dev_launcher 3.11.100).
@@ -58,6 +66,12 @@ inline constexpr const char* kPhase1CoreLibs[] = {
 
 class ApkExtractor {
 public:
+    // Parses the APK ZIP / ZIP64 Central Directory once for reuse across extraction and ApkAssetStore.
+    [[nodiscard]] static Result<ApkZipIndex> ReadZipIndex(const std::filesystem::path& apk_path);
+
+    // Builds an ApkInspection summary from an already-parsed ApkZipIndex (zero disk I/O).
+    [[nodiscard]] static ApkInspection InspectFromIndex(const ApkZipIndex& zip_index);
+
     // Read-only ZIP / ZIP64 Central Directory scan of a user-supplied APK.
     [[nodiscard]] static Result<ApkInspection> Inspect(const std::filesystem::path& apk_path);
 
@@ -66,8 +80,13 @@ public:
         const std::filesystem::path& apk_path,
         const ZipEntryInfo& entry);
 
-    // Extracts only the Phase-1 core arm64-v8a libraries into cache_root/apks/<stem>_<crc8>/lib/arm64-v8a/
-    // with CRC32-verified reuse (skips re-extraction if cached file size & CRC match).
+    // Extracts Phase-1 core arm64-v8a libraries + shared vanilla.mcp using a pre-parsed ApkZipIndex,
+    // trusting a validated warm-start .extract_stamp or extracting in parallel on cold start / mismatch.
+    [[nodiscard]] static Result<ExtractionResult> ExtractPhase1CoreLibs(
+        const ApkZipIndex& zip_index,
+        const std::filesystem::path& cache_root);
+
+    // Convenience overload that parses the APK Central Directory and delegates to the indexed path.
     [[nodiscard]] static Result<ExtractionResult> ExtractPhase1CoreLibs(
         const std::filesystem::path& apk_path,
         const std::filesystem::path& cache_root);

@@ -63,6 +63,7 @@ inline void PrintUsage() {
         << "    --device-seed <str>                           Deterministic sandbox device identity override\n"
         << "    --cocos-surface <auto|on|off>                 CocosUI RNGL surface mode (default: auto)\n"
         << "    --jit-cache <dir>                             Custom shared JIT disk cache directory\n"
+        << "    --no-native-interpose                         Disable native x64 host interposition (pure guest fallback)\n"
         << "    --no-shared-jit  --no-fastmem  --cycle-counting\n"
         << "    --py-eval <expr>  --py-script <file.py>  --js-call <json>  --launch-command <cmd>\n"
         << "    --trace-thunks  --debug\n";

@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace nemc::runtime {
@@ -69,6 +70,7 @@ struct EngineOptions {
     bool enable_cycle_counting_in_run = false;
     std::uint64_t fastmem_reserve_bytes = 32ULL * 1024 * 1024 * 1024;
     bool enable_direct_fastmem = true;
+    bool enable_native_interpose = true;
     jit::CpuBackendConfig jit_cfg{};
     std::size_t max_ctors_per_module = 0; // 0 = unlimited (execute all DT_INIT_ARRAY ctors)
     bool windowed = false;
@@ -258,6 +260,7 @@ public:
     void CleanupEphemeralProfileOnly() noexcept;
 
 private:
+    void JoinHudCleanupThread() noexcept;
     void ResetState() noexcept;
     [[nodiscard]] Result<BootProbeSummary> RunBootProbeInternal(const EngineOptions& opts);
 
@@ -277,6 +280,7 @@ private:
     std::unique_ptr<LobbyMockBridge> lobby_bridge_;
     std::unique_ptr<elf::Linker> linker_;
     std::unique_ptr<jit::ICpuBackend> cpu_;
+    std::thread hud_cleanup_thread_;
 };
 
 } // namespace nemc::runtime

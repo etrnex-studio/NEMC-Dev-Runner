@@ -37,9 +37,11 @@ namespace nemc::jit {
 inline constexpr std::size_t kMaxNestingDepth = 8;
 inline constexpr std::size_t kMaxProcessorSlots = 128;
 inline constexpr std::uint64_t kNestedStackGuardBytes = 128ULL;
-inline constexpr std::size_t kSharedCacheWorkerCodeBytes = 16ULL * 1024 * 1024;
+inline constexpr std::size_t kSharedCacheWorkerCodeBytes = 64ULL * 1024 * 1024;
 inline constexpr std::size_t kSharedCacheNestedCodeBytes = 8ULL * 1024 * 1024;
 inline constexpr std::uint64_t kAdaptiveDirectIrCodeCacheBytes = 32ULL * 1024 * 1024;
+inline constexpr std::size_t kPostHudSharedCacheTargetBytes = 288ULL * 1024 * 1024;
+inline constexpr std::uint64_t kPostHudSharedCacheShrinkGraceMs = 5000ULL;
 
 struct ThreadExecState {
     std::size_t processor_id = 0;
@@ -49,6 +51,7 @@ struct ThreadExecState {
     GuestAddr last_stack_top = 0;
     std::size_t active_depth = 0;
     std::atomic<bool> prefer_direct_ir{false};
+    std::atomic<bool> deferred_primary_direct_ir{false};
     std::atomic<bool> is_server_thread{false};
     std::atomic<bool> is_compute_worker{false};
     std::atomic<bool> is_background_utility{false};
@@ -72,6 +75,7 @@ struct ThreadExecState {
     std::atomic<std::uint64_t> last_cpu_sample_ms{0};
     std::atomic<std::uint64_t> last_thread_cpu_us{0};
     std::atomic<std::uint32_t> post_hud_active_samples{0};
+    std::atomic<bool> trim_nested_slots_requested{false};
     std::atomic<bool> stop_requested{false};
 
 #ifdef NEMC_HAS_DYNARMIC
@@ -113,6 +117,7 @@ struct ThreadExecState {
         processor_id = proc_id;
         guest_tid = tid;
         prefer_direct_ir.store(false, std::memory_order_relaxed);
+        deferred_primary_direct_ir.store(false, std::memory_order_relaxed);
         is_server_thread.store(false, std::memory_order_relaxed);
         is_compute_worker.store(false, std::memory_order_relaxed);
         is_background_utility.store(false, std::memory_order_relaxed);
@@ -129,6 +134,7 @@ struct ThreadExecState {
         last_cpu_sample_ms.store(0ULL, std::memory_order_relaxed);
         last_thread_cpu_us.store(0ULL, std::memory_order_relaxed);
         post_hud_active_samples.store(0U, std::memory_order_relaxed);
+        trim_nested_slots_requested.store(false, std::memory_order_release);
         stop_requested.store(false, std::memory_order_release);
     }
 };
@@ -138,7 +144,14 @@ struct RecycledStack {
     std::uint64_t size = 0;
 };
 
+void CloseNativeQueryHandle(void* handle) noexcept;
+
 struct ManagedGuestThread {
+    ManagedGuestThread() = default;
+    ~ManagedGuestThread() noexcept { CloseNativeQueryHandle(query_handle); }
+    ManagedGuestThread(const ManagedGuestThread&) = delete;
+    ManagedGuestThread& operator=(const ManagedGuestThread&) = delete;
+
     std::uint64_t handle = 0;
     std::uint64_t guest_tid = 0;
     GuestAddr stack_base = 0;
@@ -153,11 +166,16 @@ struct ManagedGuestThread {
     std::mutex done_mu;
     std::condition_variable done_cv;
     std::thread worker;
+    void* query_handle = nullptr;
     ThreadExecState exec{};
 };
 
 ThreadExecState*& CurrentThreadExecState() noexcept;
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324) // Intentional 64-byte cache-line padding for read-mostly atomics.
+#endif
 struct DynarmicBackend::Impl {
     mem::FastmemArena* arena = nullptr;
     thunk::ThunkTable* thunks = nullptr;
@@ -172,14 +190,21 @@ struct DynarmicBackend::Impl {
     ThreadExecState main_state{};
     bool pending_fp_args = false;
     std::array<float, 2> pending_s_args{0.0f, 0.0f};
-    std::atomic<bool> global_stop{false};
+    // Isolate read-mostly shutdown/phase flags on their own 64-byte cache line
+    // to eliminate false sharing across 50-60 guest threads calling AddTicks/thunks.
+    alignas(64) std::atomic<bool> global_stop{false};
     std::atomic<bool> loading_phase{false};
-    std::atomic<bool> post_hud_reopt_dispatched{false};
+    alignas(64) std::atomic<bool> post_hud_reopt_dispatched{false};
     std::atomic<std::uint64_t> post_hud_reopt_count{0};
     std::atomic<GuestAddr> active_gl_tls{0};
     std::atomic<std::uint32_t> adaptive_direct_ir_count{0};
     std::atomic<std::uint64_t> last_adaptive_promote_ms{0};
+    std::atomic<std::uint64_t> hud_reached_ms{0};
+    std::atomic<bool> shared_cache_shrunk{false};
+    std::atomic<std::uint64_t> render_prewarm_handoff_count{0};
+    std::atomic<std::uint64_t> code_invalidation_epoch{0};
     std::atomic<bool> shutdown_persistence_disabled{false};
+    std::size_t adaptive_sample_cursor = 0;
     DirectHotPrewarmState hot_prewarm;
     detail::FaultReportSink fault_report_sink;
     detail::CodeInvalidationSink code_invalidation_sink;
@@ -193,16 +218,30 @@ struct DynarmicBackend::Impl {
     GuestThreadStats thread_stats{};
     std::string last_worker_error;
 
+    [[nodiscard]] bool HasSharedCodeCache() const noexcept {
+#if defined(NEMC_HAS_DYNARMIC) && defined(NEMC_HAS_SHARED_CODE_CACHE)
+        return shared_cache != nullptr;
+#else
+        return false;
+#endif
+    }
+
     bool ApplyThreadNameFlags(ThreadExecState& st, bool is_server, bool is_bg_util,
                               bool is_compute) noexcept {
         st.is_background_utility.store(is_bg_util, std::memory_order_relaxed);
         st.is_compute_worker.store(is_compute, std::memory_order_release);
         if (is_server) {
             st.is_server_thread.store(true, std::memory_order_relaxed);
-            st.promote_requested.store(true, std::memory_order_release);
             if (st.adaptive_direct_ir_slot.exchange(false, std::memory_order_acq_rel)) {
                 adaptive_direct_ir_count.fetch_sub(1U, std::memory_order_acq_rel);
             }
+            if (HasSharedCodeCache() && loading_phase.load(std::memory_order_acquire) &&
+                !st.prefer_direct_ir.load(std::memory_order_acquire)) {
+                st.deferred_primary_direct_ir.store(true, std::memory_order_release);
+                return false;
+            }
+            st.deferred_primary_direct_ir.store(false, std::memory_order_release);
+            st.promote_requested.store(true, std::memory_order_release);
             return true;
         }
         return false;
@@ -245,10 +284,50 @@ struct DynarmicBackend::Impl {
     JitWorkerPool jit_pool;
     JitWatchdog watchdog;
 
+    struct RenderDirectIrPrewarmState {
+        std::mutex mu;
+        std::condition_variable done_cv;
+        std::thread worker;
+        std::atomic<bool> started{false};
+        std::atomic<bool> running{false};
+        std::atomic<bool> ready{false};
+        std::atomic<bool> handoff_requested{false};
+        std::atomic<bool> discard_requested{false};
+        std::size_t target_processor_id = 0;
+        std::uint64_t target_guest_tid = 0;
+        std::size_t prewarm_cursor = 0;
+        std::uint64_t prewarmed_blocks = 0;
+        bool invalidate_all_pending = false;
+        std::vector<std::pair<GuestAddr, std::size_t>> pending_invalidations;
+        std::unique_ptr<PooledJitUnit> staged_unit;
+
+        void Invalidate(GuestAddr addr, std::size_t len, bool all,
+                        std::atomic<std::uint64_t>* epoch) noexcept {
+            try {
+                std::lock_guard<std::mutex> lk(mu);
+                if (staged_unit && staged_unit->jit) {
+                    if (all) staged_unit->jit->ClearCache();
+                    else if (len > 0U) staged_unit->jit->InvalidateCacheRange(addr, len);
+                } else if (running.load(std::memory_order_acquire)) {
+                    if (all || pending_invalidations.size() >= 4096U) {
+                        invalidate_all_pending = true;
+                    } else if (len > 0U) {
+                        pending_invalidations.emplace_back(addr, len);
+                    }
+                }
+                if (epoch) epoch->fetch_add(1ULL, std::memory_order_seq_cst);
+            } catch (...) {
+                if (epoch) epoch->fetch_add(1ULL, std::memory_order_seq_cst);
+            }
+        }
+    };
+    RenderDirectIrPrewarmState render_prewarm;
+
     [[nodiscard]] std::unique_ptr<PooledJitUnit> CreatePooledUnit(std::size_t processor_id,
                                                                   bool is_worker,
                                                                   bool direct_ir = false,
-                                                                  bool adaptive_direct_ir = false);
+                                                                  bool adaptive_direct_ir = false,
+                                                                  bool is_render_thread = false);
     void EnsureSlot(ThreadExecState& state, std::size_t depth, bool is_worker);
     Result<std::uint64_t> ExecuteAtDepth(ThreadExecState& state,
                                          std::size_t depth,
@@ -262,5 +341,8 @@ struct DynarmicBackend::Impl {
                                          ExecutionStats* out_stats = nullptr);
 #endif
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 } // namespace nemc::jit
