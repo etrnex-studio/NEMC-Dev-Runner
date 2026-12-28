@@ -12,7 +12,7 @@ namespace nemc::app {
 
 inline void PrintUsage() {
     std::cout
-        << "NEMC-Dev-Runner v0.3.0 (Apache-2.0, BYOB Open-Source Runtime)\n\n"
+        << "NEMC-Dev-Runner v0.3.1 (Apache-2.0, BYOB Open-Source Runtime)\n\n"
         << "Quick Start (defaults to interactive 1280x720 window until closed):\n"
         << "  nemc-dev-runner <dev.apk>                       Direct launch (unmodified official client)\n"
         << "  nemc-dev-runner <dev.apk> --world dev_flat      Offline fast world entry (auto skip-lobby)\n"
