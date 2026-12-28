@@ -72,6 +72,7 @@ std::shared_ptr<BionicContext> LookupMemContext(const ThunkTable& thunks) noexce
 }
 
 void TrimBionicHeapAfterHudInternal(BionicContext& ctx) noexcept {
+    ctx.heap.in_lobby_mode.store(false, std::memory_order_release);
     ctx.heap.hot_large_budget_bytes.store(detail::kPostHudLargeHotBudgetBytes, std::memory_order_relaxed);
     ctx.heap.post_hud_trimmed.store(true, std::memory_order_release);
     detail::FlushCurrentThreadHeapCache();
@@ -79,8 +80,8 @@ void TrimBionicHeapAfterHudInternal(BionicContext& ctx) noexcept {
     detail::TrimLargeHotSpans(ctx, detail::kPostHudLargeHotBudgetBytes, large_freed_bytes);
     std::uint64_t slabs_freed_bytes = 0;
     std::size_t slabs_freed_count = 0;
-    detail::TrimEmptyHeapSlabs(ctx, slabs_freed_bytes, slabs_freed_count);
-    char msg[160]{};
+    detail::TrimEmptyHeapSlabs(ctx, slabs_freed_bytes, slabs_freed_count, /*trim_subslab_interior=*/false);
+    char msg[176]{};
     std::snprintf(
         msg, sizeof(msg),
         "Post-HUD trim: decommitted %.2f MiB large hot spans + %.2f MiB (%zu empty slabs); hot_budget=%llu MiB",
@@ -91,9 +92,43 @@ void TrimBionicHeapAfterHudInternal(BionicContext& ctx) noexcept {
     log::Info("BionicHeap", msg);
 }
 
+void TrimBionicHeapForLobbyInternal(BionicContext& ctx) noexcept {
+    ctx.heap.in_lobby_mode.store(true, std::memory_order_release);
+    ctx.heap.hot_large_budget_bytes.store(detail::kLobbyLargeHotBudgetBytes, std::memory_order_relaxed);
+    const std::uint64_t epoch = ctx.heap.tls_flush_epoch.fetch_add(1ULL, std::memory_order_release) + 1ULL;
+    detail::FlushCurrentThreadHeapCache();
+    std::uint64_t large_freed_bytes = 0;
+    detail::TrimLargeHotSpans(ctx, detail::kLobbyLargeHotBudgetBytes, large_freed_bytes);
+    std::uint64_t slabs_freed_bytes = 0;
+    std::size_t slabs_freed_count = 0;
+    detail::TrimEmptyHeapSlabs(ctx, slabs_freed_bytes, slabs_freed_count, true);
+    char msg[192]{};
+    std::snprintf(
+        msg, sizeof(msg),
+        "Lobby trim (epoch=%llu): decommitted %.2f MiB large hot spans + %.2f MiB (%zu empty slabs + sub-slab); hot_budget=%llu MiB",
+        static_cast<unsigned long long>(epoch),
+        static_cast<double>(large_freed_bytes) / (1024.0 * 1024.0),
+        static_cast<double>(slabs_freed_bytes) / (1024.0 * 1024.0),
+        slabs_freed_count,
+        static_cast<unsigned long long>(detail::kLobbyLargeHotBudgetBytes / (1024ULL * 1024ULL)));
+    log::Info("BionicHeap", msg);
+}
+
+void RestoreBionicHeapForWorldInternal(BionicContext& ctx) noexcept {
+    ctx.heap.in_lobby_mode.store(false, std::memory_order_release);
+    ctx.heap.hot_large_budget_bytes.store(detail::kPostHudLargeHotBudgetBytes, std::memory_order_relaxed);
+    char msg[128]{};
+    std::snprintf(
+        msg, sizeof(msg),
+        "Restored world heap budgets: hot_budget=%llu MiB, 1-spare-slab hysteresis enabled",
+        static_cast<unsigned long long>(detail::kPostHudLargeHotBudgetBytes / (1024ULL * 1024ULL)));
+    log::Info("BionicHeap", msg);
+}
+
 } // namespace
 
 GuestAddr BionicContext::GuestMalloc(std::size_t size, std::size_t align, GuestAddr tpidr_el0) {
+    detail::MaybeFlushThreadHeapCacheOnEpoch(*this, tpidr_el0);
     if (size > detail::kMaxSingleAlloc || !detail::IsPowerOfTwo(align)) return 0;
     const std::size_t eff_align = std::max<std::size_t>(16, align);
     if (eff_align > kPageSize64K) return 0;
@@ -121,9 +156,11 @@ GuestAddr BionicContext::GuestMalloc(std::size_t size, std::size_t align, GuestA
     const std::uint32_t sid = detail::CurrentThreadShardId();
     auto& shard = heap.shards[sid];
     std::uint32_t slab_hint = 0;
+    detail::PendingBlockRecommit pending_recommit{};
     {
         std::lock_guard<std::mutex> lock(shard.mu);
-        if (const GuestAddr reused = detail::AllocateFromFreeListLocked(arena, shard, sid, req_size, eff_align);
+        if (const GuestAddr reused = detail::AllocateFromFreeListLocked(
+                arena, shard, sid, req_size, eff_align, &pending_recommit);
             reused != 0) {
             if (eff_align == 16U && req_size <= detail::kTlsLargeMedMaxSize) {
                 if (tpidr_el0 != 0) detail::GuestTlsRefillFromShardLocked(*this, shard, sid, req_size, tpidr_el0);
@@ -132,6 +169,12 @@ GuestAddr BionicContext::GuestMalloc(std::size_t size, std::size_t align, GuestA
             return reused;
         }
         slab_hint = shard.slab_count;
+    }
+    if (pending_recommit.blk_va != 0) {
+        if (const GuestAddr recommitted = detail::FinishRecommitAndSplitAllocation(arena, shard, pending_recommit);
+            recommitted != 0) {
+            return recommitted;
+        }
     }
     const GuestAddr fresh = detail::AllocateFromNewSlab(arena, shard, sid, slab_hint, req_size, eff_align);
     if (fresh != 0 && tpidr_el0 != 0 && eff_align == 16U && req_size <= detail::kTlsMedMaxSize) {
@@ -268,29 +311,33 @@ void BionicContext::GuestFree(GuestAddr ptr, GuestAddr tpidr_el0) {
 
     switch (action) {
         case FreeAction::Ignore:
-            return;
+            break;
         case FreeAction::Large:
             detail::FreeClaimedLargeBlock(*this, large_base, large_cap, blk_size);
-            return;
+            break;
         case FreeAction::GuestTls:
             detail::GuestTlsPushClaimedOrFlush(*this, ptr, tls_cls, tpidr_el0);
-            return;
+            break;
         case FreeAction::HostMag:
             detail::LocalHeapMagazine().PushClaimed(*this, ptr, blk_size);
-            return;
+            break;
         case FreeAction::DirectShard: {
             auto& shard = heap.shards[sid];
+            const bool aggressive_decommit = heap.in_lobby_mode.load(std::memory_order_acquire);
             detail::PendingSlabDecommit pending_decommit{};
             {
                 std::lock_guard<std::mutex> lock(shard.mu);
-                if (!arena.IsWritable(cur_va, detail::kHeaderSize)) return;
-                auto* hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
-                detail::FreeBlockInShardLocked(arena, shard, sid, cur_va, hdr, &pending_decommit);
+                if (arena.IsWritable(cur_va, detail::kHeaderSize)) {
+                    auto* hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
+                    detail::FreeBlockInShardLocked(arena, shard, sid, cur_va, hdr,
+                                                   &pending_decommit, aggressive_decommit);
+                }
             }
             (void)detail::ExecutePendingSlabDecommit(arena, shard, pending_decommit);
-            return;
+            break;
         }
     }
+    detail::MaybeFlushThreadHeapCacheOnEpoch(*this, tpidr_el0);
 }
 
 GuestAddr BionicContext::AllocGuestCString(std::string_view text, GuestAddr tpidr_el0) {
@@ -433,7 +480,7 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
             shared_maps->FlushRange(hint, fixed_len, true);
             if ((flags & 0x20ULL) != 0 && arena_prot == mem::Prot::None) {
                 bool had_exec = false;
-                if (!ctx->arena.DecommitRegion(hint, fixed_len, &had_exec)) {
+                if (!ctx->arena.DecommitPagesKeepReserved(hint, fixed_len, &had_exec)) {
                     ctx->SetGuestErrno(st, 12);
                     st.x[0] = ~0ULL;
                     return;
@@ -563,6 +610,18 @@ namespace nemc::thunk {
 void TrimBionicHeapAfterHud(ThunkTable& thunks) noexcept {
     if (auto ctx = bionic::LookupMemContext(thunks)) {
         bionic::TrimBionicHeapAfterHudInternal(*ctx);
+    }
+}
+
+void TrimBionicHeapForLobby(ThunkTable& thunks) {
+    if (auto ctx = bionic::LookupMemContext(thunks)) {
+        bionic::TrimBionicHeapForLobbyInternal(*ctx);
+    }
+}
+
+void RestoreBionicHeapForWorld(ThunkTable& thunks) {
+    if (auto ctx = bionic::LookupMemContext(thunks)) {
+        bionic::RestoreBionicHeapForWorldInternal(*ctx);
     }
 }
 

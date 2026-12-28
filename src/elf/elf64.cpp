@@ -35,6 +35,7 @@ MappedBinaryFile::MappedBinaryFile(MappedBinaryFile&& other) noexcept
     : data_(std::exchange(other.data_, nullptr)),
       size_(std::exchange(other.size_, 0U)),
       is_open_(std::exchange(other.is_open_, false)),
+      path_(std::move(other.path_)),
 #ifdef _WIN32
       os_file_handle_(std::exchange(other.os_file_handle_, nullptr)),
       os_map_handle_(std::exchange(other.os_map_handle_, nullptr))
@@ -49,6 +50,7 @@ MappedBinaryFile& MappedBinaryFile::operator=(MappedBinaryFile&& other) noexcept
     data_ = std::exchange(other.data_, nullptr);
     size_ = std::exchange(other.size_, 0U);
     is_open_ = std::exchange(other.is_open_, false);
+    path_ = std::move(other.path_);
 #ifdef _WIN32
     os_file_handle_ = std::exchange(other.os_file_handle_, nullptr);
     os_map_handle_ = std::exchange(other.os_map_handle_, nullptr);
@@ -84,6 +86,7 @@ void MappedBinaryFile::Close() noexcept {
 #endif
     size_ = 0U;
     is_open_ = false;
+    path_.clear();
 }
 
 Result<MappedBinaryFile> MappedBinaryFile::Open(const std::filesystem::path& path) {
@@ -140,6 +143,7 @@ Result<MappedBinaryFile> MappedBinaryFile::Open(const std::filesystem::path& pat
     out.os_map_handle_ = hmap;
     out.data_ = static_cast<const std::uint8_t*>(view);
     out.size_ = static_cast<std::size_t>(file_size);
+    out.path_ = path;
     out.is_open_ = true;
     return Result<MappedBinaryFile>::Ok(std::move(out));
 #else
@@ -178,6 +182,7 @@ Result<MappedBinaryFile> MappedBinaryFile::Open(const std::filesystem::path& pat
     out.posix_fd_ = fd;
     out.data_ = static_cast<const std::uint8_t*>(view);
     out.size_ = static_cast<std::size_t>(file_size);
+    out.path_ = path;
     out.is_open_ = true;
     return Result<MappedBinaryFile>::Ok(std::move(out));
 #endif

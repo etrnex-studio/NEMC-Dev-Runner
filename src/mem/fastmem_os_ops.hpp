@@ -1,16 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
-// Cross-platform OS virtual memory reserve/commit/protect/decommit/discard helpers for FastmemArena.
+// Cross-platform OS virtual memory reserve/commit/protect/decommit/discard and file-view helpers.
 #pragma once
 
+#include "nemc/common/atomic_file.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <string>
 #include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
+#ifndef MEM_RESERVE_PLACEHOLDER
+#define MEM_RESERVE_PLACEHOLDER 0x00040000UL
+#endif
+#ifndef MEM_REPLACE_PLACEHOLDER
+#define MEM_REPLACE_PLACEHOLDER 0x00004000UL
+#endif
+#ifndef MEM_PRESERVE_PLACEHOLDER
+#define MEM_PRESERVE_PLACEHOLDER 0x00000002UL
+#endif
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -29,6 +41,42 @@ inline DWORD ToWinProtect(Prot p) noexcept {
     if (r)      return PAGE_READONLY;
     return PAGE_NOACCESS;
 }
+
+inline DWORD ToWinFileViewProtect(Prot p) noexcept {
+    const bool r = HasProt(p, Prot::Read);
+    const bool w = HasProt(p, Prot::Write);
+    const bool x = HasProt(p, Prot::Exec);
+    if (x && r) return PAGE_EXECUTE_READ;
+    if (x)      return PAGE_EXECUTE;
+    if (r && w) return PAGE_WRITECOPY;
+    if (r)      return PAGE_READONLY;
+    return PAGE_NOACCESS;
+}
+
+using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, PVOID, ULONG);
+using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, PVOID, ULONG);
+
+struct Win32PlaceholderApis {
+    VirtualAlloc2Fn virtual_alloc2 = nullptr;
+    MapViewOfFile3Fn map_view_of_file3 = nullptr;
+    [[nodiscard]] bool available() const noexcept {
+        return virtual_alloc2 != nullptr && map_view_of_file3 != nullptr;
+    }
+};
+
+inline const Win32PlaceholderApis& ResolveWin32PlaceholderApis() noexcept {
+    static const Win32PlaceholderApis apis = []() noexcept -> Win32PlaceholderApis {
+        Win32PlaceholderApis out{};
+        HMODULE kb = ::GetModuleHandleW(L"kernelbase.dll");
+        if (!kb) return out;
+        out.virtual_alloc2 = reinterpret_cast<VirtualAlloc2Fn>(
+            reinterpret_cast<void*>(::GetProcAddress(kb, "VirtualAlloc2")));
+        out.map_view_of_file3 = reinterpret_cast<MapViewOfFile3Fn>(
+            reinterpret_cast<void*>(::GetProcAddress(kb, "MapViewOfFile3")));
+        return out;
+    }();
+    return apis;
+}
 #else
 inline int ToPosixProtect(Prot p) noexcept {
     int out = PROT_NONE;
@@ -39,8 +87,20 @@ inline int ToPosixProtect(Prot p) noexcept {
 }
 #endif
 
-[[nodiscard]] inline Result<GuestAddr> OsReserveArena(std::uint64_t reserve_bytes) {
+[[nodiscard]] inline Result<GuestAddr> OsReserveArena(std::uint64_t reserve_bytes,
+                                                      bool& out_placeholder_mode) {
+    out_placeholder_mode = false;
 #ifdef _WIN32
+    const auto& apis = ResolveWin32PlaceholderApis();
+    if (apis.available()) {
+        void* ptr = apis.virtual_alloc2(
+            nullptr, nullptr, static_cast<SIZE_T>(reserve_bytes),
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
+        if (ptr) {
+            out_placeholder_mode = true;
+            return Result<GuestAddr>::Ok(reinterpret_cast<GuestAddr>(ptr));
+        }
+    }
     void* ptr = ::VirtualAlloc(nullptr, static_cast<SIZE_T>(reserve_bytes), MEM_RESERVE, PAGE_NOACCESS);
     if (!ptr) return Result<GuestAddr>::Err("VirtualAlloc(MEM_RESERVE) failed for FastmemArena");
     return Result<GuestAddr>::Ok(reinterpret_cast<GuestAddr>(ptr));
@@ -60,6 +120,78 @@ inline void OsReleaseArena(GuestAddr base, std::uint64_t reserve_bytes) noexcept
     ::munmap(reinterpret_cast<void*>(base), static_cast<std::size_t>(reserve_bytes));
 #endif
 }
+
+#ifdef _WIN32
+[[nodiscard]] inline Result<void> OsSplitPlaceholderWin32(GuestAddr addr, std::uint64_t len) {
+    if (!::VirtualFree(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(len),
+                       MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+        return Result<void>::Err("VirtualFree(MEM_PRESERVE_PLACEHOLDER) split failed (win32=" +
+                                 std::to_string(::GetLastError()) + ")");
+    }
+    return Result<void>::Ok();
+}
+
+[[nodiscard]] inline Result<void> OsReplacePlaceholderPrivateWin32(GuestAddr addr, std::uint64_t len) {
+    const auto& apis = ResolveWin32PlaceholderApis();
+    if (!apis.available()) return Result<void>::Err("VirtualAlloc2 unavailable");
+    if (!apis.virtual_alloc2(nullptr, reinterpret_cast<void*>(addr), static_cast<SIZE_T>(len),
+                             MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0)) {
+        return Result<void>::Err("VirtualAlloc2(MEM_REPLACE_PLACEHOLDER) failed (win32=" +
+                                 std::to_string(::GetLastError()) + ")");
+    }
+    return Result<void>::Ok();
+}
+
+[[nodiscard]] inline Result<void> OsMapFileViewPlaceholderWin32(const std::filesystem::path& file_path,
+                                                                GuestAddr view_addr,
+                                                                std::uint64_t file_offset,
+                                                                std::uint64_t view_size) {
+    const auto& apis = ResolveWin32PlaceholderApis();
+    if (!apis.available()) return Result<void>::Err("MapViewOfFile3 unavailable");
+    const auto io_path = ToExtendedHostPath(file_path);
+    if (io_path.empty()) return Result<void>::Err("Empty file path for file-backed Fastmem view");
+
+    HANDLE hfile = ::CreateFileW(io_path.c_str(), GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hfile == INVALID_HANDLE_VALUE) {
+        return Result<void>::Err("CreateFileW failed for file-backed Fastmem view (win32=" +
+                                 std::to_string(::GetLastError()) + ")");
+    }
+    HANDLE hmap = ::CreateFileMappingW(hfile, nullptr, PAGE_EXECUTE_READ, 0, 0, nullptr);
+    if (!hmap) {
+        const DWORD err = ::GetLastError();
+        ::CloseHandle(hfile);
+        return Result<void>::Err("CreateFileMappingW(PAGE_EXECUTE_READ) failed (win32=" +
+                                 std::to_string(err) + ")");
+    }
+    void* mapped = apis.map_view_of_file3(
+        hmap, ::GetCurrentProcess(), reinterpret_cast<void*>(view_addr),
+        file_offset, static_cast<SIZE_T>(view_size),
+        MEM_REPLACE_PLACEHOLDER, PAGE_EXECUTE_READ, nullptr, 0);
+    const DWORD map_err = mapped ? ERROR_SUCCESS : ::GetLastError();
+    ::CloseHandle(hmap);
+    ::CloseHandle(hfile);
+    if (!mapped) {
+        return Result<void>::Err("MapViewOfFile3(MEM_REPLACE_PLACEHOLDER) failed (win32=" +
+                                 std::to_string(map_err) + ")");
+    }
+    return Result<void>::Ok();
+}
+
+inline void OsUnmapFileViewWin32(GuestAddr view_addr) noexcept {
+    ::UnmapViewOfFile(reinterpret_cast<void*>(view_addr));
+}
+
+[[nodiscard]] inline Result<void> OsProtectFileViewWin32(GuestAddr addr, std::uint64_t len, Prot prot) {
+    DWORD old_prot = 0;
+    if (!::VirtualProtect(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(len),
+                          ToWinFileViewProtect(prot), &old_prot)) {
+        return Result<void>::Err("VirtualProtect failed on file-backed Fastmem view (win32=" +
+                                 std::to_string(::GetLastError()) + ")");
+    }
+    return Result<void>::Ok();
+}
+#endif
 
 [[nodiscard]] inline Result<void> OsCommitOrProtect(GuestAddr addr, std::uint64_t len, Prot prot) {
 #ifdef _WIN32
@@ -153,7 +285,10 @@ inline void DiscardAndEvictWorkingSetWin32(void* ptr, std::size_t len) noexcept 
 [[nodiscard]] inline Result<void> OsDiscardWritableRange(GuestAddr start, std::uint64_t len) {
 #ifdef _WIN32
     // Keep live RW mappings permanently committed so concurrent readers never fault on a transient
-    // uncommitted hole: zero only dirty pages in 256 KiB chunks, then discard and evict Working Set.
+    // uncommitted hole, while guaranteeing strict Linux MADV_DONTNEED zero-fill semantics even for
+    // dirty pages previously evicted to the Windows Modified/Standby list or pagefile (e.g., after
+    // MADV_FREE / VirtualUnlock). Scan in 256 KiB chunks, zero only non-zero pages, and immediately
+    // discard + evict each chunk from Working Set so peak transient WS stays <= 256 KiB.
     constexpr std::uint64_t kChunkBytes = 256ULL * 1024;
     std::uint64_t off = 0;
     while (off < len) {

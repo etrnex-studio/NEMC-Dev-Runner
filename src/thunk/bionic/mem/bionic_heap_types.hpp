@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
-#include <vector>
 
 namespace nemc::thunk::bionic {
 
@@ -24,7 +23,7 @@ struct LargeSpanEntry {
 
 struct GuestHeapBlock {
     std::uint32_t magic = 0;       // 0x4E454D43U
-    std::uint32_t flags = 0;       // bit 0: is_free; bits 8..15: owning shard_id
+    std::uint32_t flags = 0;       // bit 0: free, bit 1: cached, bit 2: large, bit 3: decommitted interior, bits 8..15: shard_id
     std::uint64_t size = 0;        // usable payload bytes (multiple of 16, >= 16)
     GuestAddr prev_block = 0;      // previous physically contiguous block in same slab
     GuestAddr next_block = 0;      // next physically contiguous block in same slab
@@ -42,7 +41,6 @@ struct alignas(64) GuestHeapShard {
     std::atomic<std::uint64_t> total_allocated{0};
     std::atomic<std::uint64_t> total_in_use{0};
     std::uint32_t slab_count = 0;
-    std::vector<LargeSpanEntry> decommitted_slabs;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -52,6 +50,8 @@ struct ShardedGuestHeap {
     static constexpr std::uint64_t kDefaultHotLargeBudgetBytes = 128ULL * 1024 * 1024;
     std::array<GuestHeapShard, kHeapShards> shards;
     std::atomic<std::uint64_t> reset_epoch{1};
+    std::atomic<std::uint64_t> tls_flush_epoch{0};
+    std::atomic<bool> in_lobby_mode{false};
     std::atomic<std::uint64_t> large_allocated{0};
     std::atomic<std::uint64_t> large_in_use{0};
     std::atomic<std::uint64_t> hot_large_budget_bytes{kDefaultHotLargeBudgetBytes};
@@ -59,7 +59,6 @@ struct ShardedGuestHeap {
     std::mutex large_mu;
     std::uint64_t hot_large_bytes = 0;
     std::deque<LargeSpanEntry> hot_large_spans;
-    std::vector<LargeSpanEntry> decommitted_large_spans;
 };
 
 } // namespace nemc::thunk::bionic

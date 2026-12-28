@@ -121,10 +121,19 @@ struct ShardedSyncTable {
         return GetOrCreate(addr, [](T&) noexcept {});
     }
 
-    void Erase(GuestAddr addr) {
+    bool Erase(GuestAddr addr) {
         auto& shard = ShardFor(addr);
         std::lock_guard<std::mutex> lock(shard.mu);
-        shard.map.erase(addr);
+        return shard.map.erase(addr) > 0U;
+    }
+
+    [[nodiscard]] std::size_t Count() {
+        std::size_t total = 0;
+        for (auto& shard : shards) {
+            std::lock_guard<std::mutex> lock(shard.mu);
+            total += shard.map.size();
+        }
+        return total;
     }
 
     template <typename Fn>

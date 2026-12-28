@@ -4,6 +4,7 @@
 #pragma once
 
 #include "thunk/bionic/bionic_internal.hpp"
+#include "thunk/bionic/mem/bionic_tcache.hpp"
 #include "thunk/bionic/sync/bionic_sync.hpp"
 
 #include <algorithm>
@@ -104,7 +105,13 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
                 std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(st.x[0]))
                     .store(0U, std::memory_order_release);
             }
-            (void)ResolveFastMutex(*ctx, st.x[0]);
+            // Lazy host GuestMutex allocation: only clear any stale entry on re-init, never allocate eagerly.
+            if (ctx->mutexes.Erase(st.x[0])) {
+                const std::size_t idx = static_cast<std::size_t>(
+                    (st.x[0] >> 4) & (ShardedSyncTable<GuestMutex>::kShards - 1U));
+                ctx->mutex_epochs[idx].fetch_add(1, std::memory_order_release);
+                InvalidateLocalMutex(*ctx, st.x[0]);
+            }
         }
         st.x[0] = 0;
     }, false, 2);
@@ -138,6 +145,15 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
             return;
         }
         PersistStaticMutexType(*ctx, st.x[0], cur);
+        // Zero-allocation uncontended fast-path: only materialize host GuestMutex on contention or recursion.
+        if (IsMutexWordUnlocked(cur)) {
+            std::uint32_t expected = cur;
+            if (std::atomic_ref<std::uint32_t>(*word).compare_exchange_strong(
+                    expected, tag, std::memory_order_acquire, std::memory_order_relaxed)) {
+                st.x[0] = 0;
+                return;
+            }
+        }
         auto& cached = ResolveFastMutex(*ctx, st.x[0]);
         if (cached->TryLock(word, tag)) { st.x[0] = 0; return; }
         auto mu = cached;
@@ -154,6 +170,21 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
             return;
         }
         PersistStaticMutexType(*ctx, st.x[0], cur);
+        if (IsMutexWordUnlocked(cur)) {
+            std::uint32_t expected = cur;
+            if (std::atomic_ref<std::uint32_t>(*word).compare_exchange_strong(
+                    expected, tag, std::memory_order_acquire, std::memory_order_relaxed)) {
+                st.x[0] = 0;
+                return;
+            }
+            if ((expected & kMutexValueMask) != tag) {
+                st.x[0] = 16ULL;
+                return;
+            }
+        } else if ((cur & kMutexValueMask) != tag) {
+            st.x[0] = 16ULL;
+            return;
+        }
         auto& cached = ResolveFastMutex(*ctx, st.x[0]);
         st.x[0] = cached->TryLock(word, tag) ? 0ULL : 16ULL;
     }, false, 1);
@@ -166,6 +197,14 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
             (cur & kMutexValueMask) != tag) {
             st.x[0] = 1ULL; // EPERM
             return;
+        }
+        if (cur == tag) {
+            std::uint32_t expected = tag;
+            if (std::atomic_ref<std::uint32_t>(*word).compare_exchange_strong(
+                    expected, 0U, std::memory_order_release, std::memory_order_relaxed)) {
+                st.x[0] = 0;
+                return;
+            }
         }
         auto& cached = ResolveFastMutex(*ctx, st.x[0]);
         cached->Unlock(word, tag);
@@ -234,6 +273,7 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
         auto* word = reinterpret_cast<std::uint32_t*>(st.x[1]);
         st.x[0] = static_cast<std::uint64_t>(
             WaitCondStateInterruptible(*ctx, *cv, cw, *mu, word, ResolveMutexOwnerTag(*ctx, st)));
+        MaybeFlushThreadHeapCacheOnEpoch(*ctx, st.tpidr_el0);
     }, false, 2);
     (void)t.Register("pthread_cond_timedwait", "libc.so", [ctx](GuestCpuState& st) {
         if (st.x[0] == 0 || st.x[1] == 0 || !ctx->arena.IsWritable(st.x[1], 4)) { st.x[0] = 22; return; }
@@ -247,6 +287,7 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
         auto* word = reinterpret_cast<std::uint32_t*>(st.x[1]);
         st.x[0] = static_cast<std::uint64_t>(
             WaitCondUntilInterruptible(*ctx, *cv, cw, *mu, word, ResolveMutexOwnerTag(*ctx, st), clk, sec, nsec));
+        MaybeFlushThreadHeapCacheOnEpoch(*ctx, st.tpidr_el0);
     }, false, 3);
 
     (void)t.Register("pthread_rwlock_init", "libc.so", [ctx](GuestCpuState& st) {

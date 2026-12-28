@@ -111,9 +111,20 @@ void CleanupBionicThreadExit(ThunkTable& thunks, GuestAddr tpidr_el0);
 // Flushes cached small-bin blocks from a Guest thread's TLS heap cache (tpidr_el0 + 0x1000) on exit.
 void FlushBionicThreadHeapCache(ThunkTable& thunks, GuestAddr tpidr_el0) noexcept;
 
-// Trims post-HUD Bionic heap reserves: lowers large-span hot cache budget to 32 MiB,
+// Trims post-HUD Bionic heap reserves: lowers large-span hot cache budget to 64 MiB,
 // decommits excess hot large spans, and decommits idle empty shard slabs back to the OS.
 void TrimBionicHeapAfterHud(ThunkTable& thunks) noexcept;
+
+// Trims Bionic heap when returning to Lobby: bumps cross-thread TLS flush epoch, lowers
+// large-span hot budget to 16 MiB, and decommits excess hot spans, empty slabs, and sub-slab interiors.
+void TrimBionicHeapForLobby(ThunkTable& thunks);
+
+// Restores Bionic heap budgets for active world gameplay (64 MiB hot large-span budget and
+// 1-spare-slab hysteresis) to prevent frame/UI allocation spikes.
+void RestoreBionicHeapForWorld(ThunkTable& thunks);
+
+// Returns the current number of host GuestMutex instances allocated across all shards (diagnostics/tests).
+[[nodiscard]] std::size_t GetBionicActiveMutexCount(const ThunkTable& thunks) noexcept;
 
 // Mounts an optional local dev CA PEM certificate at /system/etc/security/cacerts/ and SSL_CERT_FILE.
 void SetBionicMockCaCertPath(ThunkTable& thunks, const std::filesystem::path& pem_path);

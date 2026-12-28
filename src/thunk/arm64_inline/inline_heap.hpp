@@ -26,7 +26,7 @@ inline void EmitClassifyAllocBin(Arm64Emitter& e,
                                  std::uint32_t cls_reg,
                                  Label& check_head,
                                  Label& slow) {
-    Label try_med, try_lmed, try_16k, try_32k;
+    Label try_med, try_lmed, bin_8k, bin_16k;
     e.MovX(cls_reg, 31); // cls = 0 when size == 0
     e.CbzX(size_reg, check_head);
     e.SubXImm(cls_reg, size_reg, 1);
@@ -35,25 +35,35 @@ inline void EmitClassifyAllocBin(Arm64Emitter& e,
     e.LsrXImm(cls_reg, cls_reg, 4);
     e.B(check_head);
     e.Bind(try_med);
-    e.CmpXImm(cls_reg, 1, true); // >= 4096 -> try 8/16/32 KiB
+    e.CmpXImm(cls_reg, 1, true); // >= 4096 -> check tight-slack 8/16/32 KiB bins
     e.BCond(Cond::HS, try_lmed);
     e.LsrXImm(cls_reg, cls_reg, 8);
     e.AddXImm(cls_reg, cls_reg, 30); // cls = 32..45
     e.B(check_head);
     e.Bind(try_lmed);
-    e.CmpXImm(cls_reg, 2, true); // < 8192 -> 8 KiB (cls 46)
-    e.BCond(Cond::HS, try_16k);
-    e.MovzX(cls_reg, 46);
-    e.B(check_head);
-    e.Bind(try_16k);
-    e.CmpXImm(cls_reg, 4, true); // < 16384 -> 16 KiB (cls 47)
-    e.BCond(Cond::HS, try_32k);
-    e.MovzX(cls_reg, 47);
-    e.B(check_head);
-    e.Bind(try_32k);
-    e.CmpXImm(cls_reg, 8, true); // < 32768 -> 32 KiB (cls 48)
+    // Tight-slack thresholds matching RoundUpLargeMedSize (units of 2 KiB via >> 11):
+    //   2 (4097..6144), 4..5 (8193..12288), 8..11 (16385..24576) -> slow (slab direct, <=25% waste)
+    //   3 (6145..8192) -> bin 46 (8 KiB); 6..7 (12289..16384) -> bin 47 (16 KiB);
+    //   12..15 (24577..32768) -> bin 48 (32 KiB); >= 16 (>32768) -> slow.
+    e.LsrXImm(cls_reg, cls_reg, 11);
+    e.CmpXImm(cls_reg, 3);
+    e.BCond(Cond::LO, slow);
+    e.BCond(Cond::EQ, bin_8k);
+    e.CmpXImm(cls_reg, 6);
+    e.BCond(Cond::LO, slow);
+    e.CmpXImm(cls_reg, 8);
+    e.BCond(Cond::LO, bin_16k);
+    e.CmpXImm(cls_reg, 12);
+    e.BCond(Cond::LO, slow);
+    e.CmpXImm(cls_reg, 16);
     e.BCond(Cond::HS, slow);
     e.MovzX(cls_reg, 48);
+    e.B(check_head);
+    e.Bind(bin_8k);
+    e.MovzX(cls_reg, 46);
+    e.B(check_head);
+    e.Bind(bin_16k);
+    e.MovzX(cls_reg, 47);
 }
 
 inline void RegisterInlineHeap(ThunkTable& t) {

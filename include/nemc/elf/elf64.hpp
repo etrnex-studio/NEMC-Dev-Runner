@@ -135,12 +135,14 @@ public:
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
     [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
     [[nodiscard]] bool is_open() const noexcept { return is_open_; }
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
     [[nodiscard]] explicit operator bool() const noexcept { return is_open_; }
 
 private:
     const std::uint8_t* data_ = nullptr;
     std::size_t size_ = 0;
     bool is_open_ = false;
+    std::filesystem::path path_;
 #ifdef _WIN32
     void* os_file_handle_ = nullptr;
     void* os_map_handle_ = nullptr;

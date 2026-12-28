@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <sstream>
 
 namespace nemc::elf {
@@ -72,6 +73,52 @@ bool IsInExecutableSegment(const Elf64Image& img, std::uint64_t vaddr, std::uint
     return false;
 }
 
+// Checks whether the leading non-writable PT_LOAD segment can be cleanly file-backed via 64 KiB-aligned
+// OS copy-on-write mapping (zero relocations, zero BSS, zero RELRO overlap, exact 64 KiB alignment).
+bool ComputeFileBackedPrefixView(const Elf64Image& img,
+                                 std::size_t raw_size,
+                                 std::uint64_t& out_file_off,
+                                 std::uint64_t& out_view_size) noexcept {
+    constexpr std::uint64_t kMinFileViewBytes = 256ULL * 1024;
+    if (img.relr_size > 0ULL) return false;
+
+    const ProgramHeader* first_load = nullptr;
+    for (const auto& ph : img.phdrs) {
+        if (ph.type != kPtLoad || ph.memsz == 0ULL) continue;
+        if (ph.vaddr == img.min_vaddr) {
+            first_load = &ph;
+            break;
+        }
+    }
+    if (!first_load) return false;
+    if ((first_load->flags & kPfW) != 0U) return false;
+    if (first_load->filesz != first_load->memsz) return false;
+    if ((first_load->offset & (kPageSize64K - 1ULL)) != 0ULL ||
+        (first_load->vaddr & (kPageSize64K - 1ULL)) != 0ULL) {
+        return false;
+    }
+    const std::uint64_t view_size = AlignDown(first_load->filesz, kPageSize64K);
+    if (view_size < kMinFileViewBytes) return false;
+    if (first_load->offset > raw_size || view_size > raw_size - first_load->offset) return false;
+
+    const std::uint64_t view_va_end = first_load->vaddr + view_size;
+    if (img.has_relro && img.relro_memsz > 0ULL && img.relro_vaddr < view_va_end) return false;
+    for (const auto& ph : img.phdrs) {
+        if (&ph == first_load || ph.type != kPtLoad || ph.memsz == 0ULL) continue;
+        if (ph.vaddr < view_va_end) return false;
+    }
+    for (const auto& r : img.rela_dyn) {
+        if (r.type != kRAArch64None && r.offset < view_va_end) return false;
+    }
+    for (const auto& r : img.rela_plt) {
+        if (r.type != kRAArch64None && r.offset < view_va_end) return false;
+    }
+
+    out_file_off = first_load->offset;
+    out_view_size = view_size;
+    return true;
+}
+
 } // namespace
 
 Linker::Linker(mem::FastmemArena& arena, thunk::ThunkTable& thunks)
@@ -93,10 +140,13 @@ Linker::Linker(mem::FastmemArena& arena, thunk::ThunkTable& thunks)
         if (handle >= 0xD1000001ULL && handle < 0xD1000001ULL + modules_.size()) {
             const std::size_t idx = static_cast<std::size_t>(handle - 0xD1000001ULL);
             const auto& m = modules_[idx];
-            if (auto it = module_exports_.find(m.soname); it != module_exports_.end()) {
-                if (auto sit = it->second.find(sym_name); sit != it->second.end()) return sit->second;
+            if (!module_exports_.empty()) {
+                if (auto it = module_exports_.find(m.soname); it != module_exports_.end()) {
+                    if (auto sit = it->second.find(sym_name); sit != it->second.end()) return sit->second.addr;
+                }
+                return 0;
             }
-            return 0;
+            return FindModuleExportCompact(idx, sym_name);
         }
         if (const GuestAddr exp = FindExportedSymbol(sym_name); exp != 0) return exp;
         return thunks_.FindStubAddr(std::string(sym_name));
@@ -163,10 +213,83 @@ void Linker::LookupInternedSymbol(const std::vector<InternedSymbolEntry>& syms,
     }
 }
 
-GuestAddr Linker::FindExportedSymbol(std::string_view name) const noexcept {
-    if (auto it = global_exports_.find(name); it != global_exports_.end()) return it->second;
-    if (auto it = weak_exports_.find(name); it != weak_exports_.end()) return it->second;
+GuestAddr Linker::FindModuleExportCompact(std::size_t module_idx,
+                                          std::string_view sym_name) const noexcept {
+    auto it = std::lower_bound(
+        compact_exports_.begin(), compact_exports_.end(), sym_name,
+        [](const CompactExport& e, std::string_view key) noexcept { return e.Name() < key; });
+    while (it != compact_exports_.end() && it->Name() == sym_name) {
+        if (static_cast<std::size_t>(it->ModuleIdx()) == module_idx) return it->addr;
+        ++it;
+    }
     return 0;
+}
+
+GuestAddr Linker::FindExportedSymbol(std::string_view name) const noexcept {
+    if (!global_exports_.empty() || !weak_exports_.empty()) {
+        if (auto it = global_exports_.find(name); it != global_exports_.end()) return it->second;
+        if (auto it = weak_exports_.find(name); it != weak_exports_.end()) return it->second;
+        return 0;
+    }
+    auto it = std::lower_bound(
+        compact_exports_.begin(), compact_exports_.end(), name,
+        [](const CompactExport& e, std::string_view key) noexcept { return e.Name() < key; });
+    if (it != compact_exports_.end() && it->Name() == name) return it->addr;
+    return 0;
+}
+
+void Linker::TrimPostLinkTables() {
+    if (global_exports_.empty() && weak_exports_.empty() && module_exports_.empty()) return;
+
+    std::size_t total = 0;
+    for (const auto& [_, mod_tbl] : module_exports_) total += mod_tbl.size();
+    compact_exports_.clear();
+    compact_exports_.reserve(total);
+
+    for (std::size_t idx = 0; idx < modules_.size(); ++idx) {
+        auto mit = module_exports_.find(modules_[idx].soname);
+        if (mit == module_exports_.end()) continue;
+        const std::uint32_t mod_bits = static_cast<std::uint32_t>(idx) & 0x7FFFFFFFU;
+        for (const auto& [name_sv, val] : mit->second) {
+            if (name_sv.size() > std::numeric_limits<std::uint32_t>::max()) continue;
+            compact_exports_.push_back(CompactExport{
+                .name_ptr = name_sv.data(),
+                .name_len = static_cast<std::uint32_t>(name_sv.size()),
+                .mod_idx_and_weak = mod_bits | (val.is_weak ? 0x80000000U : 0U),
+                .addr = val.addr,
+            });
+        }
+    }
+    // Sort by (Name, is_weak, module_idx) so lower_bound lands on global-before-weak, first-loaded-module.
+    std::sort(compact_exports_.begin(), compact_exports_.end(),
+              [](const CompactExport& a, const CompactExport& b) noexcept {
+                  const int cmp = a.Name().compare(b.Name());
+                  if (cmp != 0) return cmp < 0;
+                  if (a.IsWeak() != b.IsWeak()) return !a.IsWeak();
+                  return a.ModuleIdx() < b.ModuleIdx();
+              });
+    compact_exports_.shrink_to_fit();
+
+    ExportTable().swap(global_exports_);
+    ExportTable().swap(weak_exports_);
+    decltype(module_exports_)().swap(module_exports_);
+}
+
+void Linker::RestoreLinkHashMapsIfTrimmed() {
+    if (compact_exports_.empty()) return;
+    for (const auto& e : compact_exports_) {
+        const std::string_view sv = e.Name();
+        const std::size_t idx = static_cast<std::size_t>(e.ModuleIdx());
+        if (e.IsWeak()) {
+            weak_exports_.try_emplace(sv, e.addr);
+        } else {
+            global_exports_.try_emplace(sv, e.addr);
+        }
+        if (idx < modules_.size()) {
+            module_exports_[modules_[idx].soname].try_emplace(sv, ModuleExportVal{e.addr, e.IsWeak()});
+        }
+    }
+    std::vector<CompactExport>().swap(compact_exports_);
 }
 
 ResolvedSymbol Linker::ResolveAddressSymbol(GuestAddr va) const {
@@ -222,6 +345,7 @@ Result<LinkReport> Linker::LoadPreloaded(PreloadedElfClosure&& preloaded) {
         report.total_unresolved_strong += m.unresolved_strong_symbols.size();
         report.modules.push_back(m);
     }
+    TrimPostLinkTables();
     return Result<LinkReport>::Ok(std::move(report));
 }
 
@@ -256,7 +380,7 @@ Result<GuestAddr> Linker::ResolveSymbol(const DynSymbol& sym,
             const auto mit = module_exports_.find(owner);
             if (mit == module_exports_.end()) continue;
             const auto sit = mit->second.find(sym.name);
-            if (sit != mit->second.end() && sit->second == resolved_addr) return ov;
+            if (sit != mit->second.end() && sit->second.addr == resolved_addr) return ov;
         }
         return 0;
     };
@@ -288,14 +412,38 @@ Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img,
                                             const std::uint8_t* raw_data,
                                             std::size_t raw_size,
                                             MappedBinaryFile* mapped_file) {
+    RestoreLinkHashMapsIfTrimmed();
     const std::uint64_t span = img.max_vaddr - img.min_vaddr;
     const std::uint64_t align = std::max<std::uint64_t>(img.min_pt_load_align, kPageSize64K);
 
-    auto alloc_res = arena_.AllocateRegion(span, align, mem::Prot::RW);
-    if (!alloc_res) return Result<LoadedModule>::Err(alloc_res.error());
+    GuestAddr base_addr = 0;
+    std::uint64_t file_backed_view_size = 0;
+    std::uint64_t file_backed_off = 0;
+    if (mapped_file && mapped_file->is_open() && !mapped_file->path().empty() &&
+        ComputeFileBackedPrefixView(img, raw_size, file_backed_off, file_backed_view_size)) {
+        auto fb_res = arena_.AllocateFileBackedRegion(
+            span, align, mapped_file->path(), file_backed_off, file_backed_view_size, mem::Prot::RW);
+        if (fb_res) {
+            base_addr = fb_res.value();
+            std::ostringstream fb_oss;
+            fb_oss << "Mapped file-backed RX prefix for " << img.filename << ": "
+                   << (file_backed_view_size / (1024ULL * 1024ULL)) << "."
+                   << ((file_backed_view_size % (1024ULL * 1024ULL)) * 100ULL / (1024ULL * 1024ULL))
+                   << " MiB (0 Private Commit)";
+            log::Info("Linker", fb_oss.str());
+        } else {
+            file_backed_view_size = 0;
+            file_backed_off = 0;
+        }
+    }
+    if (base_addr == 0) {
+        auto alloc_res = arena_.AllocateRegion(span, align, mem::Prot::RW);
+        if (!alloc_res) return Result<LoadedModule>::Err(alloc_res.error());
+        base_addr = alloc_res.value();
+    }
 
-    const GuestAddr base_addr = alloc_res.value();
     const GuestAddr load_bias = base_addr - img.min_vaddr;
+    const std::uint64_t file_backed_va_end = img.min_vaddr + file_backed_view_size;
 
     for (const auto& ph : img.phdrs) {
         if (ph.type != kPtLoad || ph.memsz == 0) continue;
@@ -304,11 +452,18 @@ Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img,
         if (!dst || !arena_.Contains(dst_addr, ph.memsz)) {
             return Result<LoadedModule>::Err("PT_LOAD segment outside allocated region");
         }
-        if (ph.filesz > 0) {
+        std::uint64_t copy_skip = 0;
+        if (file_backed_view_size > 0ULL && ph.vaddr == img.min_vaddr &&
+            ph.vaddr + ph.filesz >= file_backed_va_end) {
+            // Leading [0, file_backed_view_size) is already mapped directly from disk via MapViewOfFile3.
+            copy_skip = file_backed_view_size;
+        }
+        if (ph.filesz > copy_skip) {
             if (!raw_data || ph.offset > raw_size || ph.filesz > raw_size - ph.offset) {
                 return Result<LoadedModule>::Err("PT_LOAD file range truncated");
             }
-            std::memcpy(dst, raw_data + ph.offset, static_cast<std::size_t>(ph.filesz));
+            std::memcpy(dst + copy_skip, raw_data + ph.offset + copy_skip,
+                        static_cast<std::size_t>(ph.filesz - copy_skip));
         }
         if (ph.memsz > ph.filesz) {
             std::memset(dst + ph.filesz, 0, static_cast<std::size_t>(ph.memsz - ph.filesz));
@@ -389,10 +544,10 @@ Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img,
 
         if (is_global) {
             global_exports_.try_emplace(name_view, addr);
-            mod_exports.try_emplace(name_view, addr);
+            mod_exports.try_emplace(name_view, ModuleExportVal{addr, false});
         } else if (is_weak) {
             weak_exports_.try_emplace(name_view, addr);
-            mod_exports.try_emplace(name_view, addr);
+            mod_exports.try_emplace(name_view, ModuleExportVal{addr, true});
         }
         if (is_indexed) {
             sym_entries.push_back(InternedSymbolEntry{addr, sym.size, name_view});
@@ -442,10 +597,13 @@ Result<LoadedModule> Linker::MapAndRelocate(const Elf64Image& img,
                 thunk::ThunkTable::EncodeSvcThunk(desc->id),
                 thunk::ThunkTable::kArm64Ret,
             };
+            const bool need_cow_flip = (file_backed_view_size > 0ULL && !arena_.IsWritable(fn_va, sizeof(patch)));
+            if (need_cow_flip && !arena_.Protect(fn_va, sizeof(patch), mem::Prot::RW)) continue;
             if (arena_.IsWritable(fn_va, sizeof(patch)) && arena_.WriteBytes(fn_va, patch, sizeof(patch))) {
                 ++mod.thunked_symbols;
                 ++patched_hashes;
             }
+            if (need_cow_flip) (void)arena_.Protect(fn_va, sizeof(patch), mem::Prot::RX);
         }
         if (patched_hashes > 0) {
             log::Info("Linker", "Interposed " + std::to_string(patched_hashes) +

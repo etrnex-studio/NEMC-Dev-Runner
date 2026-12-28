@@ -37,10 +37,15 @@ inline constexpr std::array<std::size_t, kTlsLargeMedClasses> kTlsLargeMedRefill
 inline constexpr std::uint64_t kGuestTlsHeapHeadsOffset  = 0x1000ULL;
 inline constexpr std::uint64_t kGuestTlsHeapCountsOffset = 0x1200ULL;
 
+// Tight-slack rounding for 4097..32768 B: snap to 8/16/32 KiB TLS bins only within <=33% slack;
+// route intermediate ranges (4097..6144, 8193..12288, 16385..24576) directly to 1/2/4 KiB slab bins.
 [[nodiscard]] inline std::size_t RoundUpLargeMedSize(std::size_t sz) noexcept {
-    if (sz <= 8192U) return 8192U;
-    if (sz <= 16384U) return 16384U;
-    return 32768U;
+    if (sz <= 6144U) return static_cast<std::size_t>(AlignUp(sz, 1024ULL));  // 5 KiB, 6 KiB (direct slab)
+    if (sz <= 8192U) return 8192U;                                            // 8 KiB (TLS bin 46)
+    if (sz <= 12288U) return static_cast<std::size_t>(AlignUp(sz, 2048ULL));  // 10 KiB, 12 KiB (direct slab)
+    if (sz <= 16384U) return 16384U;                                          // 16 KiB (TLS bin 47)
+    if (sz <= 24576U) return static_cast<std::size_t>(AlignUp(sz, 4096ULL));  // 20 KiB, 24 KiB (direct slab)
+    return 32768U;                                                            // 32 KiB (TLS bin 48)
 }
 
 [[nodiscard]] inline std::size_t LargeMedIndexForExactSize(std::uint64_t sz) noexcept {
@@ -92,6 +97,7 @@ inline void FlushCachedSliceToShards(BionicContext& ctx, const GuestAddr* ptrs, 
     std::array<std::pair<std::uint32_t, PendingSlabDecommit>, 16> pending_decommits{};
     std::size_t decommit_count = 0;
 
+    const bool aggressive_decommit = ctx.heap.in_lobby_mode.load(std::memory_order_acquire);
     for (std::size_t i = 0; i < count; ++i) {
         const GuestAddr ptr = ptrs[i];
         if (ptr < kHeaderSize || !ctx.arena.IsWritable(ptr - kHeaderSize, kHeaderSize)) continue;
@@ -110,7 +116,8 @@ inline void FlushCachedSliceToShards(BionicContext& ctx, const GuestAddr* ptrs, 
         }
         PendingSlabDecommit pd{};
         FreeBlockInShardLocked(ctx.arena, ctx.heap.shards[sid], sid, cur_va, hdr,
-                               (decommit_count < pending_decommits.size()) ? &pd : nullptr);
+                               (decommit_count < pending_decommits.size()) ? &pd : nullptr,
+                               aggressive_decommit);
         if (pd.size > 0 && decommit_count < pending_decommits.size()) {
             pending_decommits[decommit_count++] = {sid, pd};
         }
@@ -466,6 +473,26 @@ inline void FlushGuestTlsHeapCache(BionicContext& ctx, GuestAddr tpidr_el0) noex
             FlushCachedSliceToShards(ctx, batch.data(), n);
         }
     }
+}
+
+// Per-thread epoch check called on slow-path malloc/free, sched_yield, and condvar/futex wakeup:
+// whenever TrimBionicHeapForLobby advances tls_flush_epoch, each live guest thread flushes
+// its own GuestTlsHeapCache (tpidr_el0 + 0x1000) and host magazine back to shards.
+inline void MaybeFlushThreadHeapCacheOnEpoch(BionicContext& ctx, GuestAddr tpidr_el0) noexcept {
+    const std::uint64_t epoch = ctx.heap.tls_flush_epoch.load(std::memory_order_acquire);
+    struct ThreadFlushEpochTracker {
+        std::uint64_t context_id = 0;
+        std::uint64_t last_seen_flush_epoch = 0;
+    };
+    thread_local ThreadFlushEpochTracker tracker{};
+    if (tracker.context_id == ctx.context_id && tracker.last_seen_flush_epoch == epoch) [[likely]] {
+        return;
+    }
+    tracker.context_id = ctx.context_id;
+    tracker.last_seen_flush_epoch = epoch;
+    if (epoch == 0ULL) return;
+    if (tpidr_el0 != 0) FlushGuestTlsHeapCache(ctx, tpidr_el0);
+    FlushCurrentThreadHeapCache();
 }
 
 } // namespace nemc::thunk::bionic::detail

@@ -361,6 +361,7 @@ void RegisterBionicPthreadSubmodule(const std::shared_ptr<BionicContext>& ctx) {
         });
     }
     (void)t.Register("sched_yield", "libc.so", [ctx, yield_sleep_state](GuestCpuState& st) {
+        detail::MaybeFlushThreadHeapCacheOnEpoch(*ctx, st.tpidr_el0);
         detail::HandleAdaptiveGuestYield(*ctx, *yield_sleep_state);
         st.x[0] = 0;
     }, false);

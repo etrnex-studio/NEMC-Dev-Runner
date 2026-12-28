@@ -4,6 +4,7 @@
 #pragma once
 
 #include "thunk/bionic/bionic_internal.hpp"
+#include "thunk/bionic/mem/bionic_tcache.hpp"
 #include "nemc/common/log.hpp"
 
 #include <algorithm>
@@ -274,6 +275,7 @@ inline void RegisterSyscallShim(const std::shared_ptr<BionicContext>& ctx,
                 return;
             }
             case 124: // SYS_sched_yield
+                MaybeFlushThreadHeapCacheOnEpoch(*ctx, st.tpidr_el0);
                 HandleAdaptiveGuestYield(*ctx, *sleep_state);
                 st.x[0] = 0;
                 return;
@@ -385,6 +387,8 @@ inline void RegisterSyscallShim(const std::shared_ptr<BionicContext>& ctx,
                         }
                     }
                     --bucket.waiters;
+                    lk.unlock();
+                    MaybeFlushThreadHeapCacheOnEpoch(*ctx, st.tpidr_el0);
                     if (wait_err != 0) {
                         ctx->SetGuestErrno(st, wait_err);
                         st.x[0] = static_cast<std::uint64_t>(-1LL);
