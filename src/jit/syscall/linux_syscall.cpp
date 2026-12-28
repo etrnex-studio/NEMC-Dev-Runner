@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Implements Linux AArch64 SVC #0 syscall dispatch table on top of FastmemArena.
 // Unknown syscalls are logged with Guest PC and return -ENOSYS deterministically.
+// nemc-size-exempt: cohesive Linux AArch64 SVC #0 syscall dispatch table and futex wait/wake handler
 #include "jit/syscall/linux_syscall.hpp"
 #include "nemc/common/device_profile.hpp"
 #include "nemc/common/log.hpp"
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <sstream>
 
@@ -333,10 +335,32 @@ SyscallOutcome LinuxSyscallDispatcher::Dispatch(std::uint32_t swinum,
         case kSysSigaltstack:
         case kSysRtSigaction:
         case kSysPrctl:
-        case kSysMunmap:
-        case kSysMadvise:
             state.x[0] = 0;
             return out;
+        case kSysMunmap: {
+            const GuestAddr addr = state.x[0];
+            const std::uint64_t len = state.x[1];
+            if (addr != 0 && len > 0 && len <= std::numeric_limits<std::uint64_t>::max() - kPageSize4K) {
+                const std::uint64_t aligned = AlignUp(len, kPageSize4K);
+                bool had_exec = false;
+                if (arena_.DecommitRegion(addr, aligned, &had_exec).ok() && had_exec && invalidate_code_cb_) {
+                    invalidate_code_cb_(addr, static_cast<std::size_t>(aligned));
+                }
+            }
+            state.x[0] = 0;
+            return out;
+        }
+        case kSysMadvise: {
+            const GuestAddr addr = state.x[0];
+            const std::uint64_t len = state.x[1];
+            const int advice = static_cast<int>(state.x[2]);
+            if (addr != 0 && len > 0) {
+                if (advice == 4) (void)arena_.DiscardPages(addr, len);       // MADV_DONTNEED
+                else if (advice == 8) (void)arena_.DiscardPagesLazy(addr, len); // MADV_FREE
+            }
+            state.x[0] = 0;
+            return out;
+        }
         case kSysClockGettime:
             state.x[0] = HandleClockGettime(state);
             return out;

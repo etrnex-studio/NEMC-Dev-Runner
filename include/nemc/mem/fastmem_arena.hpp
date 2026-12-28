@@ -75,7 +75,11 @@ public:
     void MarkEverExec(GuestAddr addr, std::uint64_t size);
 
     // Releases physical pages for writable range while keeping RW mapping zero-filled (MADV_DONTNEED).
+    // Zeroes unaligned sub-page head/tail edges and evicts full 4 KiB interior pages from Working Set.
     [[nodiscard]] Result<void> DiscardPages(GuestAddr addr, std::uint64_t size);
+
+    // Lazily releases physical pages for whole 4 KiB interior pages without zero-filling (MADV_FREE).
+    [[nodiscard]] Result<void> DiscardPagesLazy(GuestAddr addr, std::uint64_t size);
 
     [[nodiscard]] bool Contains(GuestAddr addr, std::uint64_t size = 1) const noexcept;
     [[nodiscard]] bool IsCommitted(GuestAddr addr, std::uint64_t size = 1) const noexcept;
@@ -84,7 +88,19 @@ public:
 
     // Thread-safe locked Guest memory accessors (never expose unlocked mappings() across threads).
     [[nodiscard]] bool ReadBytes(GuestAddr addr, void* dst, std::size_t len) const noexcept;
+    [[nodiscard]] bool ReadWritableBytesSafe(GuestAddr addr, void* dst, std::size_t len) const noexcept;
     [[nodiscard]] bool WriteBytes(GuestAddr addr, const void* src, std::size_t len) const noexcept;
+
+    // Executes fn() under shared_lock(mu_) only if [addr, addr + len) is currently committed writable,
+    // preventing concurrent DecommitRegion calls from uncommitting OS pages mid-access.
+    template <typename Fn>
+    [[nodiscard]] bool WithWritableRangeLocked(GuestAddr addr, std::uint64_t len, Fn&& fn) const {
+        if (addr == 0 || len == 0) return false;
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        if (!CheckRangeLocked(addr, len, true, true)) return false;
+        fn();
+        return true;
+    }
     [[nodiscard]] std::string ReadCString(GuestAddr addr, std::size_t max_len = 65536) const;
     [[nodiscard]] std::size_t BoundedStringLength(GuestAddr addr, std::size_t max_len) const noexcept;
     [[nodiscard]] std::uint64_t ContiguousReadableBytes(GuestAddr addr, std::uint64_t max_len) const noexcept;
@@ -116,6 +132,7 @@ public:
         std::shared_lock<std::shared_mutex> lock(mu_);
         return cursor_ - base_;
     }
+    [[nodiscard]] std::uint64_t arena_id() const noexcept { return arena_id_; }
     [[nodiscard]] const std::vector<MappingRecord>& mappings() const noexcept { return mappings_; }
     [[nodiscard]] std::uint64_t snapshot_version() const noexcept {
         return WithMappings([](std::uint64_t sid, GuestAddr, std::uint64_t, const auto&) noexcept { return sid; });

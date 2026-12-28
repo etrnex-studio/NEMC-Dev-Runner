@@ -51,7 +51,11 @@ inline void RegisterBionicNetThunks(const std::shared_ptr<BionicContext>& ctx) {
         }
         const SafaiaTargetPolicy safaia = socks->SnapshotSafaiaPolicy();
         if (mode == LaunchMode::SkipLobby) {
-            if (!safaia.enable_loopback_ipc) { st.x[0] = static_cast<std::uint64_t>(-2LL); return; }
+            if (!safaia.enable_loopback_ipc) {
+                socks->BackoffFailClosedRetry(ctx->thunks.thread_spawner());
+                st.x[0] = static_cast<std::uint64_t>(-2LL);
+                return;
+            }
             if (IsLocalLoopbackHostname(node)) {
                 if (hint_family == 10 && node == "127.0.0.1") { st.x[0] = static_cast<std::uint64_t>(-2LL); return; }
                 const std::uint16_t port = ParsePortNumber(service, 0U);
@@ -74,11 +78,13 @@ inline void RegisterBionicNetThunks(const std::shared_ptr<BionicContext>& ctx) {
                     ParsePortNumber(service, safaia.target_port), out_res_va));
                 return;
             }
+            socks->BackoffFailClosedRetry(ctx->thunks.thread_spawner());
             st.x[0] = static_cast<std::uint64_t>(-2LL); // EAI_NONAME
             return;
         }
         const MockProxyConfig cfg = ctx->SnapshotMockProxyConfig();
         if (!cfg.enabled || !ValidateMockProxyConfig(cfg).ok()) {
+            socks->BackoffFailClosedRetry(ctx->thunks.thread_spawner());
             st.x[0] = static_cast<std::uint64_t>(-2LL);
             return;
         }
@@ -104,6 +110,7 @@ inline void RegisterBionicNetThunks(const std::shared_ptr<BionicContext>& ctx) {
             ip = socks->ResolveVirtualTunnelIp(node);
             is_virtual_tunnel = true;
         } else {
+            socks->BackoffFailClosedRetry(ctx->thunks.thread_spawner());
             st.x[0] = static_cast<std::uint64_t>(-2LL);
             return;
         }
@@ -145,9 +152,17 @@ inline void RegisterBionicNetThunks(const std::shared_ptr<BionicContext>& ctx) {
         }
         std::uint8_t sa[128]{};
         (void)ctx->arena.ReadBytes(st.x[1], sa, len);
+        const LaunchMode mode = ctx->SnapshotNetMode();
         int err = 13;
-        const int rc = socks->Connect(fd, ctx->SnapshotNetMode(), ctx->SnapshotMockProxyConfig(), sa, len, err);
-        if (rc < 0) { ctx->SetGuestErrno(st, err); st.x[0] = static_cast<std::uint64_t>(-1LL); return; }
+        const int rc = socks->Connect(fd, mode, ctx->SnapshotMockProxyConfig(), sa, len, err);
+        if (rc < 0) {
+            if (err == 13 && mode != LaunchMode::Direct) {
+                socks->BackoffFailClosedRetry(ctx->thunks.thread_spawner());
+            }
+            ctx->SetGuestErrno(st, err);
+            st.x[0] = static_cast<std::uint64_t>(-1LL);
+            return;
+        }
         st.x[0] = 0;
     }, false);
 

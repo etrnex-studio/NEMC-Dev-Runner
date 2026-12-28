@@ -8,33 +8,54 @@
 #include "thunk/arm64_inline/arm64_asm.hpp"
 
 #include <cstdint>
+#include <string_view>
 
 namespace nemc::thunk::arm64_inline {
 
+#if defined(__x86_64__) || defined(_M_X64)
+inline constexpr bool kUseArm64LseMutex = true;
+#else
+inline constexpr bool kUseArm64LseMutex = false;
+#endif
+
+inline void EmitMutexOwnerTagLoad(Arm64Emitter& e, Label& slow) {
+    e.MrsTpidrEl0(1);
+    e.CbzX(1, slow);
+    e.LdrWImm(1, 1, static_cast<std::uint32_t>(kTlsSlotTidValueOffset));
+    e.AndW30Bits(1, 1);
+    e.CbzW(1, slow);
+    e.OrrWBit30(1, 1); // W1 = 0x40000000 | (tid & 0x3FFFFFFF)
+}
+
 inline void RegisterInlineSync(ThunkTable& t) {
-    // pthread_mutex_lock(x0 = mu): 10-insn LL/SC fast-path; slow HLT on contention/recursion/no-TLS.
+    // pthread_mutex_lock(x0 = mu): single-instruction ARMv8.1 LSE CASA (x64 LOCK CMPXCHG) fast-path.
     if (const ThunkId slow_id = t.FindThunkId("pthread_mutex_lock"); slow_id != 0) {
         Arm64Emitter e;
-        Label ret_einval, retry, slow_clrex, slow;
+        Label ret_einval, slow;
         e.CbzX(0, ret_einval);
-        e.MrsTpidrEl0(1);
-        e.CbzX(1, slow);
-        e.LdrWImm(1, 1, static_cast<std::uint32_t>(kTlsSlotTidValueOffset));
-        e.CbzW(1, slow);
-        e.AndW30Bits(1, 1);
-        e.OrrWBit30(1, 1); // W1 = 0x40000000 | (tid & 0x3FFFFFFF)
-        e.Bind(retry);
-        e.LdaxrW(2, 0);
-        e.CbnzW(2, slow_clrex);
-        e.StxrW(3, 1, 0);
-        e.CbnzW(3, retry);
+        EmitMutexOwnerTagLoad(e, slow);
+        if constexpr (kUseArm64LseMutex) {
+            e.MovW(2, 31);     // W2 = 0 (expected unlocked)
+            e.CasaW(2, 1, 0);  // acquire CAS: if (*X0 == 0) *X0 = W1; W2 = old
+            e.CbnzW(2, slow);
+        } else {
+            Label retry, slow_clrex;
+            e.Bind(retry);
+            e.LdaxrW(2, 0);
+            e.CbnzW(2, slow_clrex);
+            e.StxrW(3, 1, 0);
+            e.CbnzW(3, retry);
+            e.MovX(0, 31);
+            e.Ret();
+            e.Bind(slow_clrex);
+            e.Clrex();
+            e.B(slow);
+        }
         e.MovX(0, 31);
         e.Ret();
         e.Bind(ret_einval);
         e.MovzX(0, 22);
         e.Ret();
-        e.Bind(slow_clrex);
-        e.Clrex();
         e.Bind(slow);
         e.SvcThunk(slow_id);
         e.Ret();
@@ -45,108 +66,95 @@ inline void RegisterInlineSync(ThunkTable& t) {
         }
     }
 
-    // pthread_mutex_trylock(x0 = mu): zero-trap on BOTH acquire AND EBUSY by another thread!
+    // pthread_mutex_trylock(x0 = mu): LSE CASA zero-trap on BOTH acquire AND EBUSY!
     if (const ThunkId slow_id = t.FindThunkId("pthread_mutex_trylock"); slow_id != 0) {
-        Arm64Emitter e;
-        Label ret_einval, retry, not_free, ret_ebusy, slow;
-        e.CbzX(0, ret_einval);
-        e.MrsTpidrEl0(1);
-        e.CbzX(1, slow);
-        e.LdrWImm(1, 1, static_cast<std::uint32_t>(kTlsSlotTidValueOffset));
-        e.CbzW(1, slow);
-        e.AndW30Bits(1, 1);
-        e.OrrWBit30(1, 1);
-        e.Bind(retry);
-        e.LdaxrW(2, 0);
-        e.CbnzW(2, not_free);
-        e.StxrW(3, 1, 0);
-        e.CbnzW(3, retry);
-        e.MovX(0, 31);
-        e.Ret();
-        e.Bind(not_free);
-        e.Clrex();
-        // Static-init magic (0x4000/0x8000, bit 30 == 0) traps to Host slow-path.
-        e.Tbz(2, 30, slow);
-        // Only recursive mutexes (word[1] != 0) re-enter on same-thread trylock; normal mutexes return EBUSY.
-        e.LdrWImm(5, 0, 4);
-        e.CbzW(5, ret_ebusy);
-        e.AndW31Bits(4, 2);
-        e.CmpWReg(4, 1);
-        e.BCond(Cond::EQ, slow);
-        e.Bind(ret_ebusy);
-        e.MovzX(0, 16);     // EBUSY
-        e.Ret();
-        e.Bind(ret_einval);
-        e.MovzX(0, 22);
-        e.Ret();
-        e.Bind(slow);
-        e.SvcThunk(slow_id);
-        e.Ret();
-        (void)t.RegisterInlineArm64("pthread_mutex_trylock", "libc.so", e.Code());
-
-        // std::__ndk1::{mutex,recursive_mutex}::try_lock(): bool-inverted ABI (1=locked, 0=EBUSY).
-        Arm64Emitter lc;
-        Label lc_ret_false, lc_retry, lc_not_free, lc_slow;
-        lc.CbzX(0, lc_ret_false);
-        lc.MrsTpidrEl0(1);
-        lc.CbzX(1, lc_slow);
-        lc.LdrWImm(1, 1, static_cast<std::uint32_t>(kTlsSlotTidValueOffset));
-        lc.CbzW(1, lc_slow);
-        lc.AndW30Bits(1, 1);
-        lc.OrrWBit30(1, 1);
-        lc.Bind(lc_retry);
-        lc.LdaxrW(2, 0);
-        lc.CbnzW(2, lc_not_free);
-        lc.StxrW(3, 1, 0);
-        lc.CbnzW(3, lc_retry);
-        lc.MovzX(0, 1); // true (acquired)
-        lc.Ret();
-        lc.Bind(lc_not_free);
-        lc.Clrex();
-        lc.Tbz(2, 30, lc_slow);
-        lc.LdrWImm(5, 0, 4);
-        lc.CbzW(5, lc_ret_false);
-        lc.AndW31Bits(4, 2);
-        lc.CmpWReg(4, 1);
-        lc.BCond(Cond::EQ, lc_slow);
-        lc.Bind(lc_ret_false);
-        lc.MovX(0, 31); // false (EBUSY)
-        lc.Ret();
-        lc.Bind(lc_slow);
-        lc.SvcThunk(slow_id);
-        lc.CmpWImm(0, 0);
-        lc.CsetX(0, Cond::EQ); // 0 -> true(1), EBUSY/err -> false(0)
-        lc.Ret();
+        auto emit_trylock = [&](bool libcxx_bool_abi) {
+            Arm64Emitter e;
+            Label ret_einval_or_false, not_free, ret_busy, slow;
+            e.CbzX(0, ret_einval_or_false);
+            EmitMutexOwnerTagLoad(e, slow);
+            if constexpr (kUseArm64LseMutex) {
+                e.MovW(2, 31);     // W2 = 0
+                e.CasaW(2, 1, 0);  // acquire CAS: 0 -> tag
+                e.CbnzW(2, not_free);
+            } else {
+                Label retry;
+                e.Bind(retry);
+                e.LdaxrW(2, 0);
+                e.CbnzW(2, not_free);
+                e.StxrW(3, 1, 0);
+                e.CbnzW(3, retry);
+            }
+            if (libcxx_bool_abi) e.MovzX(0, 1); // true
+            else e.MovX(0, 31);                 // 0
+            e.Ret();
+            e.Bind(not_free);
+            if constexpr (!kUseArm64LseMutex) e.Clrex();
+            // Static-init magic (0x4000/0x8000, bit 30 == 0) traps to Host slow-path.
+            e.Tbz(2, 30, slow);
+            // Only RECURSIVE (word[1] == 1) re-enters on same-thread trylock; NORMAL(0) & ERRORCHECK(2) -> EBUSY.
+            e.LdrWImm(5, 0, 4);
+            e.CmpWImm(5, 1);
+            e.BCond(Cond::NE, ret_busy);
+            e.AndW31Bits(4, 2);
+            e.CmpWReg(4, 1);
+            e.BCond(Cond::EQ, slow);
+            e.Bind(ret_busy);
+            if (libcxx_bool_abi) e.MovX(0, 31); // false
+            else e.MovzX(0, 16);                // EBUSY
+            e.Ret();
+            e.Bind(ret_einval_or_false);
+            if (libcxx_bool_abi) e.MovX(0, 31); // false
+            else e.MovzX(0, 22);                // EINVAL
+            e.Ret();
+            e.Bind(slow);
+            e.SvcThunk(slow_id);
+            if (libcxx_bool_abi) {
+                e.CmpWImm(0, 0);
+                e.CsetX(0, Cond::EQ);
+            }
+            e.Ret();
+            return e;
+        };
+        Arm64Emitter c_abi = emit_trylock(false);
+        (void)t.RegisterInlineArm64("pthread_mutex_trylock", "libc.so", c_abi.Code());
+        Arm64Emitter lc = emit_trylock(true);
         const GuestAddr tl_va = t.RegisterInlineArm64("_ZNSt6__ndk15mutex8try_lockEv", "libc++_shared.so", lc.Code());
         if (tl_va != 0) {
             (void)t.RegisterInlineAlias("_ZNSt6__ndk115recursive_mutex8try_lockEv", "libc++_shared.so", tl_va);
         }
     }
 
-    // pthread_mutex_unlock(x0 = mu): 11-insn release LL/SC fast-path; slow HLT if waiters/recursive.
+    // pthread_mutex_unlock(x0 = mu): single-instruction ARMv8.1 LSE CASL release fast-path.
     if (const ThunkId slow_id = t.FindThunkId("pthread_mutex_unlock"); slow_id != 0) {
         Arm64Emitter e;
-        Label ret_einval, retry, slow_clrex, slow;
+        Label ret_einval, slow;
         e.CbzX(0, ret_einval);
-        e.MrsTpidrEl0(1);
-        e.CbzX(1, slow);
-        e.LdrWImm(1, 1, static_cast<std::uint32_t>(kTlsSlotTidValueOffset));
-        e.CbzW(1, slow);
-        e.AndW30Bits(1, 1);
-        e.OrrWBit30(1, 1);
-        e.Bind(retry);
-        e.LdxrW(2, 0);
-        e.CmpWReg(2, 1);
-        e.BCond(Cond::NE, slow_clrex);
-        e.StlxrW(3, 31, 0); // release-store 0 (WZR)
-        e.CbnzW(3, retry);
+        EmitMutexOwnerTagLoad(e, slow);
+        if constexpr (kUseArm64LseMutex) {
+            e.MovW(2, 1);      // W2 = expected (tag, bit 31 == 0)
+            e.CaslW(2, 31, 0); // release CAS: if (*X0 == tag) *X0 = 0 (WZR); W2 = old
+            e.CmpWReg(2, 1);
+            e.BCond(Cond::NE, slow);
+        } else {
+            Label retry, slow_clrex;
+            e.Bind(retry);
+            e.LdxrW(2, 0);
+            e.CmpWReg(2, 1);
+            e.BCond(Cond::NE, slow_clrex);
+            e.StlxrW(3, 31, 0); // release-store 0 (WZR)
+            e.CbnzW(3, retry);
+            e.MovX(0, 31);
+            e.Ret();
+            e.Bind(slow_clrex);
+            e.Clrex();
+            e.B(slow);
+        }
         e.MovX(0, 31);
         e.Ret();
         e.Bind(ret_einval);
         e.MovzX(0, 22);
         e.Ret();
-        e.Bind(slow_clrex);
-        e.Clrex();
         e.Bind(slow);
         e.SvcThunk(slow_id);
         e.Ret();
@@ -198,6 +206,12 @@ inline void RegisterInlineSync(ThunkTable& t) {
             e.MovkW(2, kSemMagicHi, 1);
             e.CmpWReg(1, 2);
             e.BCond(Cond::NE, slow);
+            if (std::string_view(sym) == "sem_wait") {
+                // Fair-GIL parity with bionic_pthread_sync.hpp: if waiters > 0, yield to Host slow-path
+                // so newly-arriving threads cannot barge ahead of queued FIFO waiters.
+                e.LdrWImm(1, 0, 8); // W1 = sem->waiters
+                e.CbnzW(1, slow);
+            }
             e.AddXImm(4, 0, 4);     // X4 = &sem->count
             e.Bind(retry);
             e.LdaxrW(1, 4);

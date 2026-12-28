@@ -64,13 +64,9 @@ struct GuestMutex {
         std::atomic_ref<std::uint32_t> state(*word);
         std::uint32_t cur = state.load(std::memory_order_acquire);
         if (IsMutexWordUnlocked(cur)) {
-            const bool is_static_rec = (cur == 0x4000U);
             if (state.compare_exchange_strong(cur, tag,
                                               std::memory_order_acquire,
                                               std::memory_order_relaxed)) {
-                if (is_static_rec) {
-                    std::atomic_ref<std::uint32_t>(word[1]).store(1U, std::memory_order_release);
-                }
                 return true;
             }
         }

@@ -7,8 +7,10 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace nemc::thunk::bionic::detail {
@@ -93,7 +95,16 @@ inline void RegisterCxaAbiThunks(const std::shared_ptr<BionicContext>& ctx) {
         }
         st.x[0] = 0;
     });
-    (void)t.Register("__cxa_thread_atexit_impl", "libc.so", [](GuestCpuState& st) { st.x[0] = 0; });
+    (void)t.Register("__cxa_thread_atexit_impl", "libc.so", [ctx](GuestCpuState& st) {
+        if (st.x[0] != 0) {
+            const std::uint64_t tid = (st.tpidr_el0 != 0)
+                ? st.tpidr_el0
+                : static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+            std::lock_guard<std::mutex> lk(ctx->atexit_mu);
+            ctx->thread_atexit_handlers[tid].push_back(AtexitEntry{st.x[0], st.x[1], st.x[2]});
+        }
+        st.x[0] = 0;
+    });
     (void)t.Register("__register_atfork", "libc.so", [](GuestCpuState& st) { st.x[0] = 0; });
 }
 

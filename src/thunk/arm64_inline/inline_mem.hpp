@@ -9,9 +9,13 @@
 
 namespace nemc::thunk::arm64_inline {
 
-inline void EmitMemmove(ThunkTable& t) {
+// Buffers < 512 B stay on the zero-trap inline AArch64 fast-path; buffers >= 512 B branch
+// to dedicated host <cstring> SVC thunks for native SIMD/AVX2/ERMS throughput.
+inline constexpr std::uint32_t kLargeMemHostThreshold = 512U;
+
+inline GuestAddr EmitCopyRoutine(ThunkTable& t, const char* symbol, ThunkId host_id) {
     Arm64Emitter e;
-    Label done, fwd_loop32, fwd_chk16, fwd_chk8, fwd_chk4, fwd_tail, fwd_b1;
+    Label done, host_large, fwd_loop32, fwd_chk16, fwd_chk8, fwd_chk4, fwd_tail, fwd_b1;
     Label bwd, bwd_loop32, bwd_chk8, bwd_loop8, bwd_tail, bwd_b1;
 
     e.CbzX(2, done);
@@ -19,6 +23,10 @@ inline void EmitMemmove(ThunkTable& t) {
     e.CbzX(1, done);
     e.CmpXReg(0, 1);
     e.BCond(Cond::EQ, done);
+    if (host_id != 0) {
+        e.CmpXImm(2, kLargeMemHostThreshold);
+        e.BCond(Cond::HS, host_large);
+    }
     e.SubXReg(3, 0, 1);
     e.CmpXReg(3, 2);
     e.BCond(Cond::LO, bwd);
@@ -92,18 +100,39 @@ inline void EmitMemmove(ThunkTable& t) {
     e.BCond(Cond::NE, bwd_b1);
     e.Ret();
 
-    const GuestAddr va = t.RegisterInlineArm64("memmove", "libc.so", e.Code());
-    for (const char* alias : {"memcpy", "__memcpy_chk", "__memmove_chk"}) {
-        (void)t.RegisterInlineAlias(alias, "libc.so", va);
+    if (host_id != 0) {
+        e.Bind(host_large);
+        e.SvcThunk(host_id);
+        e.Ret();
+    }
+    return t.RegisterInlineArm64(symbol, "libc.so", e.Code());
+}
+
+inline void EmitMemmove(ThunkTable& t, bool enable_host_large = true) {
+    const ThunkId host_memmove_id = enable_host_large ? t.FindThunkId("__nemc_host_memmove") : 0;
+    const ThunkId host_memcpy_id = enable_host_large ? t.FindThunkId("__nemc_host_memcpy") : 0;
+    const GuestAddr memmove_va = EmitCopyRoutine(t, "memmove", host_memmove_id);
+    (void)t.RegisterInlineAlias("__memmove_chk", "libc.so", memmove_va);
+    if (host_memcpy_id != 0 && host_memcpy_id != host_memmove_id) {
+        const GuestAddr memcpy_va = EmitCopyRoutine(t, "memcpy", host_memcpy_id);
+        (void)t.RegisterInlineAlias("__memcpy_chk", "libc.so", memcpy_va);
+    } else {
+        (void)t.RegisterInlineAlias("memcpy", "libc.so", memmove_va);
+        (void)t.RegisterInlineAlias("__memcpy_chk", "libc.so", memmove_va);
     }
 }
 
-inline void EmitMemset(ThunkTable& t) {
+inline void EmitMemset(ThunkTable& t, bool enable_host_large = true) {
+    const ThunkId host_id = enable_host_large ? t.FindThunkId("__nemc_host_memset") : 0;
     Arm64Emitter e;
-    Label done, loop32, chk16, chk8, chk4, tail, b1;
+    Label done, host_large, loop32, chk16, chk8, chk4, tail, b1;
 
     e.CbzX(2, done);
     e.CbzX(0, done);
+    if (host_id != 0) {
+        e.CmpXImm(2, kLargeMemHostThreshold);
+        e.BCond(Cond::HS, host_large);
+    }
     e.MovX(3, 0);
     e.UxtbW(4, 1);
     e.MovImm64Repeat16(5, 0x0101U);
@@ -139,21 +168,31 @@ inline void EmitMemset(ThunkTable& t) {
     e.BCond(Cond::NE, b1);
     e.Bind(done);
     e.Ret();
+    if (host_id != 0) {
+        e.Bind(host_large);
+        e.SvcThunk(host_id);
+        e.Ret();
+    }
 
     const GuestAddr va = t.RegisterInlineArm64("memset", "libc.so", e.Code());
     (void)t.RegisterInlineAlias("__memset_chk", "libc.so", va);
 }
 
-inline void EmitMemcmpAndMemchr(ThunkTable& t) {
-    // memcmp(x0=a, x1=b, x2=n) — #1 hottest post-boot thunk (21.89% of all traps).
+inline void EmitMemcmpAndMemchr(ThunkTable& t, bool enable_host_large = true) {
+    // memcmp(x0=a, x1=b, x2=n) — < 512B inline SWAR, >= 512B host std::memcmp SVC.
     {
+        const ThunkId host_id = enable_host_large ? t.FindThunkId("__nemc_host_memcmp") : 0;
         Arm64Emitter e;
-        Label eq_zero, loop8, tail_chk, loop1, diff8, diff1;
+        Label eq_zero, host_large, loop8, tail_chk, loop1, diff8, diff1;
         e.CbzX(2, eq_zero);
         e.CmpXReg(0, 1);
         e.BCond(Cond::EQ, eq_zero);
         e.CbzX(0, eq_zero);
         e.CbzX(1, eq_zero);
+        if (host_id != 0) {
+            e.CmpXImm(2, kLargeMemHostThreshold);
+            e.BCond(Cond::HS, host_large);
+        }
         e.CmpXImm(2, 8);
         e.BCond(Cond::LO, loop1);
         e.Bind(loop8);
@@ -190,6 +229,11 @@ inline void EmitMemcmpAndMemchr(ThunkTable& t) {
         e.Bind(diff1);
         e.SxtwX(0, 5);
         e.Ret();
+        if (host_id != 0) {
+            e.Bind(host_large);
+            e.SvcThunk(host_id);
+            e.Ret();
+        }
         (void)t.RegisterInlineArm64("memcmp", "libc.so", e.Code());
     }
 
@@ -238,10 +282,10 @@ inline void EmitMemcmpAndMemchr(ThunkTable& t) {
     }
 }
 
-inline void RegisterInlineMem(ThunkTable& t) {
-    EmitMemmove(t);
-    EmitMemset(t);
-    EmitMemcmpAndMemchr(t);
+inline void RegisterInlineMem(ThunkTable& t, bool enable_host_large = true) {
+    EmitMemmove(t, enable_host_large);
+    EmitMemset(t, enable_host_large);
+    EmitMemcmpAndMemchr(t, enable_host_large);
 }
 
 } // namespace nemc::thunk::arm64_inline

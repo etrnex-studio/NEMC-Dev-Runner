@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <vector>
 
@@ -48,13 +49,16 @@ struct alignas(64) GuestHeapShard {
 #endif
 
 struct ShardedGuestHeap {
+    static constexpr std::uint64_t kDefaultHotLargeBudgetBytes = 128ULL * 1024 * 1024;
     std::array<GuestHeapShard, kHeapShards> shards;
     std::atomic<std::uint64_t> reset_epoch{1};
     std::atomic<std::uint64_t> large_allocated{0};
     std::atomic<std::uint64_t> large_in_use{0};
+    std::atomic<std::uint64_t> hot_large_budget_bytes{kDefaultHotLargeBudgetBytes};
+    std::atomic<bool> post_hud_trimmed{false};
     std::mutex large_mu;
     std::uint64_t hot_large_bytes = 0;
-    std::vector<LargeSpanEntry> hot_large_spans;
+    std::deque<LargeSpanEntry> hot_large_spans;
     std::vector<LargeSpanEntry> decommitted_large_spans;
 };
 

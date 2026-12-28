@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Private pthread mutex, condvar, rwlock, and semaphore thunk registrar for bionic_pthread.cpp.
+// nemc-size-exempt: Cohesive POSIX pthread sync primitive thunk registrar (mutex/cond/rwlock/sem)
 #pragma once
 
 #include "thunk/bionic/bionic_internal.hpp"
@@ -13,7 +14,30 @@
 
 namespace nemc::thunk::bionic::detail {
 
-inline constexpr std::uint32_t kGuestSemMagic = 0x53454D31U; // 'SEM1'
+inline constexpr std::uint32_t kGuestSemMagic            = 0x53454D31U; // 'SEM1'
+inline constexpr std::uint32_t kGuestMutexTypeNormal     = 0U;
+inline constexpr std::uint32_t kGuestMutexTypeRecursive  = 1U;
+inline constexpr std::uint32_t kGuestMutexTypeErrorcheck = 2U;
+
+[[nodiscard]] inline std::uint32_t ReadGuestMutexType(const BionicContext& ctx,
+                                                      GuestAddr addr,
+                                                      std::uint32_t cur_word0) noexcept {
+    if (cur_word0 == 0x4000U) return kGuestMutexTypeRecursive;
+    if (cur_word0 == 0x8000U) return kGuestMutexTypeErrorcheck;
+    if (ctx.arena.IsWritable(addr, 8)) {
+        auto* words = reinterpret_cast<std::uint32_t*>(addr);
+        return std::atomic_ref<std::uint32_t>(words[1]).load(std::memory_order_acquire);
+    }
+    return kGuestMutexTypeNormal;
+}
+
+inline void PersistStaticMutexType(const BionicContext& ctx, GuestAddr addr, std::uint32_t cur_word0) noexcept {
+    if ((cur_word0 == 0x4000U || cur_word0 == 0x8000U) && ctx.arena.IsWritable(addr, 8)) {
+        auto* words = reinterpret_cast<std::uint32_t*>(addr);
+        const std::uint32_t mtype = (cur_word0 == 0x4000U) ? kGuestMutexTypeRecursive : kGuestMutexTypeErrorcheck;
+        std::atomic_ref<std::uint32_t>(words[1]).store(mtype, std::memory_order_release);
+    }
+}
 
 [[nodiscard]] inline std::int32_t* TryGetFastSemWords(const BionicContext& ctx, GuestAddr addr) noexcept {
     if (addr < 0x10000ULL || (addr & 3ULL) != 0ULL || !ctx.arena.IsWritable(addr, 16)) return nullptr;
@@ -65,17 +89,20 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
     auto& t = ctx->thunks;
     (void)t.Register("pthread_mutex_init", "libc.so", [ctx](GuestCpuState& st) {
         if (st.x[0] != 0) {
-            std::uint32_t rec_flag = 0U;
+            std::uint32_t mutex_type = kGuestMutexTypeNormal;
             if (st.x[1] != 0) {
                 std::lock_guard lk(ctx->sync_mu);
-                if (auto it = ctx->mutexattr_types.find(st.x[1]); it != ctx->mutexattr_types.end() && it->second == 1) {
-                    rec_flag = 1U;
+                if (auto it = ctx->mutexattr_types.find(st.x[1]); it != ctx->mutexattr_types.end()) {
+                    if (it->second == 1 || it->second == 2) mutex_type = static_cast<std::uint32_t>(it->second);
                 }
             }
             if (ctx->arena.IsWritable(st.x[0], 8)) {
                 auto* words = reinterpret_cast<std::uint32_t*>(st.x[0]);
                 std::atomic_ref<std::uint32_t>(words[0]).store(0U, std::memory_order_release);
-                std::atomic_ref<std::uint32_t>(words[1]).store(rec_flag, std::memory_order_release);
+                std::atomic_ref<std::uint32_t>(words[1]).store(mutex_type, std::memory_order_release);
+            } else if (ctx->arena.IsWritable(st.x[0], 4)) {
+                std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(st.x[0]))
+                    .store(0U, std::memory_order_release);
             }
             (void)ResolveFastMutex(*ctx, st.x[0]);
         }
@@ -84,7 +111,11 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
     (void)t.Register("pthread_mutex_destroy", "libc.so", [ctx](GuestCpuState& st) {
         const GuestAddr addr = st.x[0];
         if (addr != 0) {
-            if (ctx->arena.IsWritable(addr, 4)) {
+            if (ctx->arena.IsWritable(addr, 8)) {
+                auto* words = reinterpret_cast<std::uint32_t*>(addr);
+                std::atomic_ref<std::uint32_t>(words[0]).store(0U, std::memory_order_release);
+                std::atomic_ref<std::uint32_t>(words[1]).store(0U, std::memory_order_release);
+            } else if (ctx->arena.IsWritable(addr, 4)) {
                 std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(addr))
                     .store(0U, std::memory_order_release);
             }
@@ -100,6 +131,13 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
         if (IsStopRequested(*ctx)) { st.x[0] = 130; return; }
         auto* word = reinterpret_cast<std::uint32_t*>(st.x[0]);
         const std::uint32_t tag = ResolveMutexOwnerTag(*ctx, st);
+        const std::uint32_t cur = std::atomic_ref<std::uint32_t>(*word).load(std::memory_order_acquire);
+        const std::uint32_t mtype = ReadGuestMutexType(*ctx, st.x[0], cur);
+        if (mtype == kGuestMutexTypeErrorcheck && (cur & kMutexValueMask) == tag) {
+            st.x[0] = 35ULL; // EDEADLK
+            return;
+        }
+        PersistStaticMutexType(*ctx, st.x[0], cur);
         auto& cached = ResolveFastMutex(*ctx, st.x[0]);
         if (cached->TryLock(word, tag)) { st.x[0] = 0; return; }
         auto mu = cached;
@@ -108,14 +146,29 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
     (void)t.Register("pthread_mutex_trylock", "libc.so", [ctx](GuestCpuState& st) {
         if (st.x[0] == 0 || !ctx->arena.IsWritable(st.x[0], 4)) { st.x[0] = 22; return; }
         auto* word = reinterpret_cast<std::uint32_t*>(st.x[0]);
+        const std::uint32_t tag = ResolveMutexOwnerTag(*ctx, st);
+        const std::uint32_t cur = std::atomic_ref<std::uint32_t>(*word).load(std::memory_order_acquire);
+        const std::uint32_t mtype = ReadGuestMutexType(*ctx, st.x[0], cur);
+        if (mtype != kGuestMutexTypeRecursive && (cur & kMutexValueMask) == tag) {
+            st.x[0] = 16ULL; // EBUSY
+            return;
+        }
+        PersistStaticMutexType(*ctx, st.x[0], cur);
         auto& cached = ResolveFastMutex(*ctx, st.x[0]);
-        st.x[0] = cached->TryLock(word, ResolveMutexOwnerTag(*ctx, st)) ? 0ULL : 16ULL;
+        st.x[0] = cached->TryLock(word, tag) ? 0ULL : 16ULL;
     }, false, 1);
     (void)t.Register("pthread_mutex_unlock", "libc.so", [ctx](GuestCpuState& st) {
         if (st.x[0] == 0 || !ctx->arena.IsWritable(st.x[0], 4)) { st.x[0] = 22; return; }
         auto* word = reinterpret_cast<std::uint32_t*>(st.x[0]);
+        const std::uint32_t tag = ResolveMutexOwnerTag(*ctx, st);
+        const std::uint32_t cur = std::atomic_ref<std::uint32_t>(*word).load(std::memory_order_acquire);
+        if (ReadGuestMutexType(*ctx, st.x[0], cur) == kGuestMutexTypeErrorcheck &&
+            (cur & kMutexValueMask) != tag) {
+            st.x[0] = 1ULL; // EPERM
+            return;
+        }
         auto& cached = ResolveFastMutex(*ctx, st.x[0]);
-        cached->Unlock(word, ResolveMutexOwnerTag(*ctx, st));
+        cached->Unlock(word, tag);
         st.x[0] = 0;
     }, false, 1);
 
@@ -340,9 +393,7 @@ inline void RegisterPthreadSyncPrimitives(const std::shared_ptr<BionicContext>& 
             st.x[0] = static_cast<std::uint64_t>(-1LL);
             return;
         }
-        const auto target = std::chrono::system_clock::time_point(
-            std::chrono::duration_cast<std::chrono::system_clock::duration>(
-                std::chrono::seconds(sec) + std::chrono::nanoseconds(nsec)));
+        const auto target = ClampAbsTimespecToTimePoint<std::chrono::system_clock>(sec, nsec);
         if (auto* words = TryGetFastSemWords(*ctx, addr)) {
             std::atomic_ref<std::int32_t> cnt(words[1]);
             if (std::atomic_ref<std::int32_t>(words[2]).load(std::memory_order_acquire) == 0 &&

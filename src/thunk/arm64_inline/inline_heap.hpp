@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Zero-trap Guest TLS small+medium bin malloc/calloc/realloc/free/posix_memalign fast-path (<=4 KiB).
-// Anchored inside the 16 KiB tpidr_el0 page (heads[46] @ +0x1000, counts[46] @ +0x1200).
+// Zero-trap Guest TLS small+medium bin malloc/calloc/realloc/free/posix_memalign fast-path (<=32 KiB).
+// Anchored inside the 16 KiB tpidr_el0 page (heads[49] @ +0x1000, counts[49] @ +0x1200).
 #pragma once
 
 #include "nemc/thunk/thunk_table.hpp"
@@ -10,32 +10,60 @@
 
 namespace nemc::thunk::arm64_inline {
 
-inline constexpr std::uint64_t kTlsHeapHeadsOffset  = 0x1000ULL;
-inline constexpr std::uint64_t kTlsHeapCountsOffset = 0x1200ULL;
-inline constexpr std::uint32_t kTlsHeapSmallBins    = 32U; // 16..512B (16B steps)
-inline constexpr std::uint32_t kTlsHeapTotalBins    = 46U; // + 768..4096B (256B steps)
-inline constexpr std::uint32_t kTlsHeapSmallMaxBin  = 48U;
-inline constexpr std::uint32_t kTlsHeapMedMaxBin    = 12U;
+inline constexpr std::uint64_t kTlsHeapHeadsOffset     = 0x1000ULL;
+inline constexpr std::uint64_t kTlsHeapCountsOffset    = 0x1200ULL;
+inline constexpr std::uint32_t kTlsHeapSmallBins       = 32U; // 16..512B (16B steps)
+inline constexpr std::uint32_t kTlsHeapMedTotalBins    = 46U; // + 768..4096B (256B steps)
+inline constexpr std::uint32_t kTlsHeapTotalBins       = 49U; // + 8 KiB, 16 KiB, 32 KiB
+inline constexpr std::uint32_t kTlsHeapSmallMaxBin     = 48U;
+inline constexpr std::uint32_t kTlsHeapMedMaxBin       = 12U;
+inline constexpr std::uint32_t kTlsHeapLargeMed8kMax   = 16U; // 128 KiB max
+inline constexpr std::uint32_t kTlsHeapLargeMed16kMax  = 12U; // 192 KiB max
+inline constexpr std::uint32_t kTlsHeapLargeMed32kMax  = 8U;  // 256 KiB max (total 4-32K <= 576 KiB/thread)
+
+inline void EmitClassifyAllocBin(Arm64Emitter& e,
+                                 std::uint32_t size_reg,
+                                 std::uint32_t cls_reg,
+                                 Label& check_head,
+                                 Label& slow) {
+    Label try_med, try_lmed, try_16k, try_32k;
+    e.MovX(cls_reg, 31); // cls = 0 when size == 0
+    e.CbzX(size_reg, check_head);
+    e.SubXImm(cls_reg, size_reg, 1);
+    e.CmpXImm(cls_reg, 512);
+    e.BCond(Cond::HS, try_med);
+    e.LsrXImm(cls_reg, cls_reg, 4);
+    e.B(check_head);
+    e.Bind(try_med);
+    e.CmpXImm(cls_reg, 1, true); // >= 4096 -> try 8/16/32 KiB
+    e.BCond(Cond::HS, try_lmed);
+    e.LsrXImm(cls_reg, cls_reg, 8);
+    e.AddXImm(cls_reg, cls_reg, 30); // cls = 32..45
+    e.B(check_head);
+    e.Bind(try_lmed);
+    e.CmpXImm(cls_reg, 2, true); // < 8192 -> 8 KiB (cls 46)
+    e.BCond(Cond::HS, try_16k);
+    e.MovzX(cls_reg, 46);
+    e.B(check_head);
+    e.Bind(try_16k);
+    e.CmpXImm(cls_reg, 4, true); // < 16384 -> 16 KiB (cls 47)
+    e.BCond(Cond::HS, try_32k);
+    e.MovzX(cls_reg, 47);
+    e.B(check_head);
+    e.Bind(try_32k);
+    e.CmpXImm(cls_reg, 8, true); // < 32768 -> 32 KiB (cls 48)
+    e.BCond(Cond::HS, slow);
+    e.MovzX(cls_reg, 48);
+}
 
 inline void RegisterInlineHeap(ThunkTable& t) {
-    // malloc / _Znwm / _Znam: 0 atomics, 0 SVC traps on hit (<=512B small + 513..4096B medium).
+    // malloc / _Znwm / _Znam: 0 atomics, 0 SVC traps on hit (<=512B + 768..4096B + 8/16/32 KiB).
     if (const ThunkId slow_id = t.FindThunkId("malloc"); slow_id != 0) {
         Arm64Emitter e;
-        Label try_med, check_head, slow;
+        Label check_head, slow;
         e.MrsTpidrEl0(1);
         e.CbzX(1, slow);
-        e.MovX(2, 31); // cls = 0 when size == 0
-        e.CbzX(0, check_head);
-        e.SubXImm(2, 0, 1);
-        e.CmpXImm(2, 512);
-        e.BCond(Cond::HS, try_med);
-        e.LsrXImm(2, 2, 4);
-        e.B(check_head);
-        e.Bind(try_med);
-        e.LsrXImm(2, 2, 8);
-        e.AddXImm(2, 2, 30);
-        e.CmpXImm(2, kTlsHeapTotalBins);
-        e.BCond(Cond::HS, slow);
+        EmitClassifyAllocBin(e, 0, 2, check_head, slow);
         e.Bind(check_head);
         e.AddXImm(3, 1, 1, true); // X3 = tpidr_el0 + 0x1000 (&heads[0])
         e.LdrXRegLsl3(4, 3, 2);   // X4 = heads[cls]
@@ -81,7 +109,7 @@ inline void RegisterInlineHeap(ThunkTable& t) {
         e.Bind(try_med);
         e.LsrXImm(4, 4, 8);
         e.AddXImm(4, 4, 30);
-        e.CmpXImm(4, kTlsHeapTotalBins);
+        e.CmpXImm(4, kTlsHeapMedTotalBins);
         e.BCond(Cond::HS, slow);
         e.Bind(check_head);
         e.AddXImm(5, 3, 1, true); // X5 = &heads[0]
@@ -138,10 +166,10 @@ inline void RegisterInlineHeap(ThunkTable& t) {
         (void)t.RegisterInlineArm64("realloc", "libc.so", e.Code());
     }
 
-    // free / _ZdlPv / _ZdaPv / _ZdlPvm / _ZdaPvm: 0 SVC traps on hit (<=512B + exact 256B 768..4096B).
+    // free / _ZdlPv / _ZdaPv / _ZdlPvm / _ZdaPvm: 0 SVC traps on hit (<=512B + 768..4096B + 8/16/32 KiB).
     if (const ThunkId slow_id = t.FindThunkId("free"); slow_id != 0) {
         Arm64Emitter e;
-        Label try_med, check_cap, done, slow_clrex, slow;
+        Label try_med, try_lmed, try_16k, try_32k, check_cap, done, slow_clrex, slow;
         e.CbzX(0, done);
         e.CmpXImm(0, 16, true);   // reject tiny bogus pointers < 0x10000
         e.BCond(Cond::LO, slow);
@@ -168,13 +196,31 @@ inline void RegisterInlineHeap(ThunkTable& t) {
         e.MovzW(9, static_cast<std::uint16_t>(kTlsHeapSmallMaxBin));
         e.B(check_cap);
         e.Bind(try_med);
+        e.CmpXImm(3, 1, true);    // > 4096 -> check exact 8/16/32 KiB
+        e.BCond(Cond::HI, try_lmed);
         e.TstXImm255(3);          // medium blocks must be exact 256B multiples (768..4096)
         e.BCond(Cond::NE, slow);
         e.LsrXImm(4, 4, 8);
         e.AddXImm(4, 4, 30);      // cls = 32..45
-        e.CmpXImm(4, kTlsHeapTotalBins);
-        e.BCond(Cond::HS, slow);
         e.MovzW(9, static_cast<std::uint16_t>(kTlsHeapMedMaxBin));
+        e.B(check_cap);
+        e.Bind(try_lmed);
+        e.CmpXImm(3, 2, true);    // exact 8192 B
+        e.BCond(Cond::NE, try_16k);
+        e.MovzX(4, 46);
+        e.MovzW(9, static_cast<std::uint16_t>(kTlsHeapLargeMed8kMax));
+        e.B(check_cap);
+        e.Bind(try_16k);
+        e.CmpXImm(3, 4, true);    // exact 16384 B
+        e.BCond(Cond::NE, try_32k);
+        e.MovzX(4, 47);
+        e.MovzW(9, static_cast<std::uint16_t>(kTlsHeapLargeMed16kMax));
+        e.B(check_cap);
+        e.Bind(try_32k);
+        e.CmpXImm(3, 8, true);    // exact 32768 B
+        e.BCond(Cond::NE, slow);
+        e.MovzX(4, 48);
+        e.MovzW(9, static_cast<std::uint16_t>(kTlsHeapLargeMed32kMax));
         e.Bind(check_cap);
         e.AddXImm(7, 1, 1, true); // X7 = tpidr_el0 + 0x1000 (&heads[0])
         e.AddXImm(6, 7, 0x200U);  // X6 = tpidr_el0 + 0x1200 (&counts[0])
@@ -206,10 +252,10 @@ inline void RegisterInlineHeap(ThunkTable& t) {
         for (const char* alias : {"_ZdlPv", "_ZdaPv", "_ZdlPvm", "_ZdaPvm"}) (void)t.RegisterInlineAlias(alias, "libc++_shared.so", va);
     }
 
-    // posix_memalign(x0=memptr, x1=align, x2=size): zero-trap fast-path for align in {8,16}, size <= 4096.
+    // posix_memalign(x0=memptr, x1=align, x2=size): zero-trap fast-path for align in {8,16}, size <= 32 KiB.
     if (const ThunkId slow_id = t.FindThunkId("posix_memalign"); slow_id != 0) {
         Arm64Emitter e;
-        Label align_ok, try_med, check_head, slow;
+        Label align_ok, check_head, slow;
         e.CbzX(0, slow);
         e.CmpXImm(1, 16);
         e.BCond(Cond::EQ, align_ok);
@@ -218,18 +264,7 @@ inline void RegisterInlineHeap(ThunkTable& t) {
         e.Bind(align_ok);
         e.MrsTpidrEl0(3);
         e.CbzX(3, slow);
-        e.MovX(4, 31);
-        e.CbzX(2, check_head);
-        e.SubXImm(4, 2, 1);
-        e.CmpXImm(4, 512);
-        e.BCond(Cond::HS, try_med);
-        e.LsrXImm(4, 4, 4);
-        e.B(check_head);
-        e.Bind(try_med);
-        e.LsrXImm(4, 4, 8);
-        e.AddXImm(4, 4, 30);
-        e.CmpXImm(4, kTlsHeapTotalBins);
-        e.BCond(Cond::HS, slow);
+        EmitClassifyAllocBin(e, 2, 4, check_head, slow);
         e.Bind(check_head);
         e.AddXImm(5, 3, 1, true); // X5 = &heads[0]
         e.LdrXRegLsl3(6, 5, 4);   // X6 = heads[cls]
@@ -296,7 +331,7 @@ inline void RegisterInlineHeap(ThunkTable& t) {
         e.Bind(try_med);
         e.LsrXImm(2, 7, 8);
         e.AddXImm(2, 2, 30);      // cls = 32..45
-        e.CmpXImm(2, kTlsHeapTotalBins);
+        e.CmpXImm(2, kTlsHeapMedTotalBins);
         e.BCond(Cond::HS, slow);
         e.Bind(check_head);
         e.AddXImm(3, 1, 1, true); // X3 = tpidr_el0 + 0x1000 (&heads[0])

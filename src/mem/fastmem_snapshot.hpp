@@ -19,7 +19,7 @@ struct MruRegionCache {
         GuestAddr end = 0;
         Prot prot = Prot::None;
     };
-    static constexpr std::size_t kSlots = 4;
+    static constexpr std::size_t kSlots = 16;
     std::array<Entry, kSlots> slots{};
     std::size_t next_evict = 0;
 };

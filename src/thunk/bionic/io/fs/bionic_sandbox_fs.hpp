@@ -20,6 +20,7 @@ namespace nemc::thunk::bionic::detail {
 
 class SandboxFs {
 public:
+    static constexpr int kMinSandboxFd = 4000;
     static bool IsValidStdioMode(const char* mode) noexcept { return IsValidHostStdioMode(mode); }
     static std::FILE* OpenHostFile(const std::filesystem::path& p, const char* mode) noexcept {
         return OpenHostStdioFile(p, mode);
@@ -227,7 +228,11 @@ public:
                                 entry->is_dir ? 0 : flags, out_errno);
     }
 
-    bool Has(int fd) const { std::shared_lock lk(mu_); return files_.contains(fd); }
+    bool Has(int fd) const {
+        if (fd < kMinSandboxFd) return false;
+        std::shared_lock lk(mu_);
+        return files_.contains(fd);
+    }
 
     bool IsReadOnlyFd(int fd) const {
         auto entry = LookupEntry(fd);
@@ -312,6 +317,7 @@ public:
     }
 
     bool Close(int fd) {
+        if (fd < kMinSandboxFd) return false;
         std::shared_ptr<HostFileEntry> entry;
         {
             std::unique_lock lk(mu_);
@@ -381,6 +387,7 @@ private:
     }
 
     std::shared_ptr<HostFileEntry> LookupEntry(int fd) const {
+        if (fd < kMinSandboxFd) return nullptr;
         std::shared_lock lk(mu_);
         auto it = files_.find(fd);
         return (it != files_.end()) ? it->second : nullptr;
@@ -388,7 +395,7 @@ private:
 
     mutable std::shared_mutex mu_;
     mutable EnoentCache enoent_;
-    int next_fd_ = 4000;
+    int next_fd_ = kMinSandboxFd;
     std::filesystem::path sandbox_root_;
     std::string sandbox_root_lc_;
     std::shared_ptr<const OverlayMountTable> overlays_;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Implements 0-offset 47-bit FastmemArena with strict W^X and lock-free mapping snapshots.
+// nemc-size-exempt: cohesive 0-offset FastmemArena virtual memory and snapshot manager
 #include "nemc/mem/fastmem_arena.hpp"
 #include "nemc/common/log.hpp"
 #include "mem/fastmem_os_ops.hpp"
@@ -307,20 +308,97 @@ void FastmemArena::MarkEverExec(GuestAddr addr, std::uint64_t size) {
 }
 
 Result<void> FastmemArena::DiscardPages(GuestAddr addr, std::uint64_t size) {
+    if (size == 0) return Result<void>::Ok();
+    if (size > std::numeric_limits<std::uint64_t>::max() - addr) {
+        return Result<void>::Err("DiscardPages outside FastmemArena");
+    }
+    const GuestAddr req_end = addr + size;
+    const GuestAddr start = AlignUp(addr, kPageSize4K);
+    const GuestAddr end = AlignDown(req_end, kPageSize4K);
+
+    bool has_prot_none = false;
+    {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        if (!ContainsReservedLocked(addr, size)) return Result<void>::Err("DiscardPages outside FastmemArena");
+        if (end <= start) {
+            if (CheckRangeLocked(addr, size, true, true)) {
+                std::memset(reinterpret_cast<void*>(addr), 0, static_cast<std::size_t>(size));
+            }
+            return Result<void>::Ok();
+        }
+        if (start > addr && CheckRangeLocked(addr, start - addr, true, true)) {
+            std::memset(reinterpret_cast<void*>(addr), 0, static_cast<std::size_t>(start - addr));
+        }
+        const std::uint64_t len = end - start;
+        if (CheckRangeLocked(start, len, true, true)) {
+            if (auto res = detail::OsDiscardWritableRange(start, len); !res) {
+                lock.unlock();
+                std::unique_lock<std::shared_mutex> ulock(mu_);
+                if (ContainsReservedLocked(start, len)) {
+                    UpdateMappingsRangeWithExec(mappings_, start, end, Prot::None, false);
+                    PublishSnapshotLocked();
+                }
+                return res;
+            }
+        } else {
+            auto it = std::upper_bound(
+                mappings_.begin(), mappings_.end(), start,
+                [](GuestAddr target, const MappingRecord& rec) { return target < rec.base; });
+            if (it != mappings_.begin()) --it;
+            while (it != mappings_.end() && it->base < end) {
+                const GuestAddr rec_end = it->base + it->size;
+                if (rec_end > start) {
+                    const GuestAddr ov_s = AlignUp(std::max(it->base, start), kPageSize4K);
+                    const GuestAddr ov_e = AlignDown(std::min(rec_end, end), kPageSize4K);
+                    if (ov_e > ov_s) {
+                        if (it->prot == Prot::None) {
+                            has_prot_none = true;
+                        } else if (HasProt(it->prot, Prot::Write)) {
+                            (void)detail::OsDiscardWritableRange(ov_s, ov_e - ov_s);
+                        }
+                    }
+                }
+                ++it;
+            }
+        }
+        if (req_end > end && CheckRangeLocked(end, req_end - end, true, true)) {
+            std::memset(reinterpret_cast<void*>(end), 0, static_cast<std::size_t>(req_end - end));
+        }
+    }
+    if (has_prot_none) {
+        // Re-verify Prot::None sub-ranges under exclusive lock before decommitting so a
+        // concurrent Protect(RW) cannot race with VirtualFree(MEM_DECOMMIT).
+        std::unique_lock<std::shared_mutex> ulock(mu_);
+        if (!ContainsReservedLocked(addr, size)) return Result<void>::Ok();
+        auto it = std::upper_bound(
+            mappings_.begin(), mappings_.end(), start,
+            [](GuestAddr target, const MappingRecord& rec) { return target < rec.base; });
+        if (it != mappings_.begin()) --it;
+        while (it != mappings_.end() && it->base < end) {
+            const GuestAddr rec_end = it->base + it->size;
+            if (rec_end > start && it->prot == Prot::None) {
+                const GuestAddr ov_s = AlignUp(std::max(it->base, start), kPageSize4K);
+                const GuestAddr ov_e = AlignDown(std::min(rec_end, end), kPageSize4K);
+                if (ov_e > ov_s) {
+                    (void)detail::OsDecommitRange(ov_s, ov_e - ov_s);
+                }
+            }
+            ++it;
+        }
+    }
+    return Result<void>::Ok();
+}
+
+Result<void> FastmemArena::DiscardPagesLazy(GuestAddr addr, std::uint64_t size) {
     if (size < kPageSize4K) return Result<void>::Ok();
-    std::unique_lock<std::shared_mutex> lock(mu_);
-    if (!ContainsReservedLocked(addr, size)) return Result<void>::Err("DiscardPages outside FastmemArena");
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    if (!ContainsReservedLocked(addr, size)) return Result<void>::Err("DiscardPagesLazy outside FastmemArena");
     const GuestAddr start = AlignUp(addr, kPageSize4K);
     const GuestAddr end = AlignDown(addr + size, kPageSize4K);
     if (end <= start) return Result<void>::Ok();
     const std::uint64_t len = end - start;
     if (!CheckRangeLocked(start, len, true, true)) return Result<void>::Ok();
-    if (auto res = detail::OsDiscardWritableRange(start, len); !res) {
-        UpdateMappingsRangeWithExec(mappings_, start, end, Prot::None, false);
-        PublishSnapshotLocked();
-        return res;
-    }
-    return Result<void>::Ok();
+    return detail::OsDiscardWritableRangeLazy(start, len);
 }
 
 Result<void> FastmemArena::Protect(GuestAddr addr, std::uint64_t size, Prot prot) {
@@ -398,6 +476,15 @@ bool FastmemArena::ReadBytes(GuestAddr addr, void* dst, std::size_t len) const n
         std::memcpy(dst, reinterpret_cast<const void*>(addr), len);
         return true;
     });
+}
+
+bool FastmemArena::ReadWritableBytesSafe(GuestAddr addr, void* dst, std::size_t len) const noexcept {
+    if (len == 0) return true;
+    if (addr == 0 || !dst) return false;
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    if (!CheckRangeLocked(addr, len, true, true)) return false;
+    std::memcpy(dst, reinterpret_cast<const void*>(addr), len);
+    return true;
 }
 
 bool FastmemArena::WriteBytes(GuestAddr addr, const void* src, std::size_t len) const noexcept {

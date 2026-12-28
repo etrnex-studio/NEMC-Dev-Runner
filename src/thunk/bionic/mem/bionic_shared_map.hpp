@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -47,9 +48,16 @@ public:
 
     void FlushRange(GuestAddr addr, std::uint64_t len, bool erase) {
         std::lock_guard lk(mu_);
+        const GuestAddr req_end = (len > std::numeric_limits<GuestAddr>::max() - addr)
+            ? std::numeric_limits<GuestAddr>::max()
+            : (addr + len);
         for (auto it = maps_.begin(); it != maps_.end();) {
-            const bool match = (addr == it->base) ||
-                               (len > 0 && addr >= it->base && addr < it->base + it->req_len);
+            const GuestAddr map_end = (it->req_len > std::numeric_limits<GuestAddr>::max() - it->base)
+                ? std::numeric_limits<GuestAddr>::max()
+                : (it->base + it->req_len);
+            const bool match = (len == 0)
+                ? (addr == it->base)
+                : (addr < map_end && req_end > it->base);
             if (!match) { ++it; continue; }
             FlushOneLocked(*it);
             it = erase ? maps_.erase(it) : std::next(it);

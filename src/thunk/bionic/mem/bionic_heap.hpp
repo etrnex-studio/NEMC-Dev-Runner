@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Sharded multi-arena O(1) segregated free-list Guest heap allocator for bionic_mem.cpp.
+// nemc-size-exempt: cohesive sharded Guest heap allocator and post-HUD slab decommit manager
 #pragma once
 
 #include "thunk/bionic/bionic_internal.hpp"
@@ -9,16 +10,17 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <vector>
 
 namespace nemc::thunk::bionic::detail {
 
-inline constexpr std::uint32_t kHeapMagic      = 0x4E454D43U;
-inline constexpr std::uint32_t kFlagFree       = 1U;
-inline constexpr std::uint32_t kFlagCached     = 2U;
-inline constexpr std::uint32_t kFlagLarge      = 4U;
+inline constexpr std::uint32_t kHeapMagic               = 0x4E454D43U;
+inline constexpr std::uint32_t kFlagFree                = 1U;
+inline constexpr std::uint32_t kFlagCached              = 2U;
+inline constexpr std::uint32_t kFlagLarge               = 4U;
 inline constexpr std::uint64_t kHeaderSize              = sizeof(GuestHeapBlock);
 inline constexpr std::size_t   kMaxSingleAlloc          = 512ULL * 1024 * 1024;
-inline constexpr std::size_t   kMaxDecommittedSlabs     = 32U;
+inline constexpr std::size_t   kMaxDecommittedSlabs     = 64U;
 
 struct PendingSlabDecommit { GuestAddr base = 0; std::uint64_t size = 0; };
 
@@ -76,16 +78,27 @@ inline void StoreBlockMagic(GuestHeapBlock* hdr, std::uint32_t magic) noexcept {
 inline bool ResolveOwnerShard(const mem::FastmemArena& arena,
                               GuestAddr ptr,
                               GuestAddr& out_cur_va,
-                              std::uint32_t& out_shard_id) noexcept {
-    if (ptr < kHeaderSize || !arena.IsWritable(ptr - kHeaderSize, kHeaderSize)) return false;
+                              std::uint32_t& out_shard_id,
+                              std::uint64_t* out_size = nullptr,
+                              std::uint32_t* out_flags = nullptr) noexcept {
+    if (ptr < kHeaderSize) return false;
     const GuestAddr cur_va = ptr - kHeaderSize;
-    auto* hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
-    const std::uint32_t magic = std::atomic_ref<std::uint32_t>(hdr->magic).load(std::memory_order_acquire);
-    const std::uint32_t flags = std::atomic_ref<std::uint32_t>(hdr->flags).load(std::memory_order_acquire);
+    std::uint32_t magic = 0;
+    std::uint32_t flags = 0;
+    std::uint64_t blk_size = 0;
+    const bool readable = arena.WithWritableRangeLocked(cur_va, kHeaderSize, [&]() noexcept {
+        auto* hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
+        magic = std::atomic_ref<std::uint32_t>(hdr->magic).load(std::memory_order_acquire);
+        flags = std::atomic_ref<std::uint32_t>(hdr->flags).load(std::memory_order_acquire);
+        blk_size = hdr->size;
+    });
+    if (!readable) return false;
     const std::uint32_t sid = DecodeShardId(flags);
     if (magic != kHeapMagic || (flags & (kFlagFree | kFlagCached)) != 0 || sid >= kHeapShards) return false;
     out_cur_va = cur_va;
     out_shard_id = sid;
+    if (out_size) *out_size = blk_size;
+    if (out_flags) *out_flags = flags;
     return true;
 }
 
@@ -373,8 +386,7 @@ inline void CoalesceAndReleaseLocked(const mem::FastmemArena& arena, GuestHeapSh
         }
     }
     if (pending_decommit != nullptr && hdr->prev_block == 0 && hdr->next_block == 0 &&
-        shard.slab_count > 1U && shard.decommitted_slabs.size() < kMaxDecommittedSlabs &&
-        HasSpareFullSlabLocked(arena, shard, shard_id)) {
+        shard.slab_count > 1U && HasSpareFullSlabLocked(arena, shard, shard_id)) {
         const GuestAddr slab_base = AlignDown(cur_va, kPageSize64K);
         const GuestAddr slab_end = AlignUp(cur_va + kHeaderSize + hdr->size, kPageSize64K);
         const std::uint64_t slab_bytes = (slab_end > slab_base) ? (slab_end - slab_base) : 0ULL;
@@ -398,14 +410,64 @@ inline void FreeBlockInShardLocked(const mem::FastmemArena& arena, GuestHeapShar
     CoalesceAndReleaseLocked(arena, shard, shard_id, cur_va, hdr, pending_decommit);
 }
 
-inline void ExecutePendingSlabDecommit(mem::FastmemArena& arena, GuestHeapShard& shard,
+inline bool ExecutePendingSlabDecommit(mem::FastmemArena& arena, GuestHeapShard& shard,
                                        const PendingSlabDecommit& pending) noexcept {
-    if (pending.base == 0 || pending.size == 0) return;
-    // Use DiscardPages (zero-fill + MEM_RESET/MADV_DONTNEED) instead of DecommitRegion so slab VA
-    // remains committed RW and unlocked ResolveOwnerShard readers can never fault on hdr->magic.
-    if (arena.DiscardPages(pending.base, pending.size).ok()) {
-        std::lock_guard<std::mutex> lock(shard.mu);
+    if (pending.base == 0 || pending.size == 0) return false;
+    // Really decommit empty slabs back to the OS (MEM_DECOMMIT) so both Private Commit and
+    // Working Set drop to zero. ResolveOwnerShard and FreeLargeBlock guard header reads via
+    // FastmemArena::WithWritableRangeLocked so concurrent decommits never fault readers.
+    if (!arena.DecommitRegion(pending.base, pending.size).ok()) return false;
+    std::lock_guard<std::mutex> lock(shard.mu);
+    if (shard.decommitted_slabs.size() < kMaxDecommittedSlabs) {
         shard.decommitted_slabs.push_back(LargeSpanEntry{pending.base, pending.size});
+    }
+    return true;
+}
+
+inline void TrimEmptyHeapSlabs(BionicContext& ctx,
+                               std::uint64_t& out_freed_bytes,
+                               std::size_t& out_freed_slabs) noexcept {
+    out_freed_bytes = 0;
+    out_freed_slabs = 0;
+    for (std::uint32_t sid = 0; sid < kHeapShards; ++sid) {
+        auto& shard = ctx.heap.shards[sid];
+        std::vector<PendingSlabDecommit> pending_list;
+        {
+            std::lock_guard<std::mutex> lock(shard.mu);
+            GuestAddr cur = shard.bin_heads[kHeapBins - 1U];
+            std::size_t steps = 0;
+            while (cur != 0 && steps++ < 256U) {
+                if (!ctx.arena.IsWritable(cur, kHeaderSize + sizeof(FreeListNode))) break;
+                auto* h = reinterpret_cast<GuestHeapBlock*>(cur);
+                if (h->magic != kHeapMagic || (h->flags & kFlagFree) == 0 ||
+                    DecodeShardId(h->flags) != sid) {
+                    break;
+                }
+                const GuestAddr next_free =
+                    reinterpret_cast<const FreeListNode*>(cur + kHeaderSize)->next_free;
+                if (h->prev_block == 0 && h->next_block == 0) {
+                    const GuestAddr slab_base = AlignDown(cur, kPageSize64K);
+                    const GuestAddr slab_end = AlignUp(cur + kHeaderSize + h->size, kPageSize64K);
+                    const std::uint64_t slab_bytes =
+                        (slab_end > slab_base) ? (slab_end - slab_base) : 0ULL;
+                    if (slab_bytes >= kPageSize64K) {
+                        RemoveFreeBlockLocked(ctx.arena, shard, cur, h->size);
+                        StoreBlockMagic(h, 0U);
+                        StoreBlockFlags(h, 0U);
+                        if (shard.slab_count > 0U) --shard.slab_count;
+                        SubAtomicBounded(shard.total_allocated, slab_bytes);
+                        pending_list.push_back(PendingSlabDecommit{slab_base, slab_bytes});
+                    }
+                }
+                cur = next_free;
+            }
+        }
+        for (const auto& pending : pending_list) {
+            if (ExecutePendingSlabDecommit(ctx.arena, shard, pending)) {
+                out_freed_bytes += pending.size;
+                ++out_freed_slabs;
+            }
+        }
     }
 }
 

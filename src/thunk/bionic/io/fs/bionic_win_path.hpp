@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Windows extended-length (\\?\) path, single-syscall stat, UTF-8, and ENOENT cache helpers.
+// nemc-size-exempt: cohesive Win32 extended-path, overlapped FILE*/ReOpenFile I/O, stat, and ENOENT helpers
 #pragma once
 
 #include "nemc/common/atomic_file.hpp"
@@ -232,24 +233,42 @@ struct HostFileEntry {
     bool EnsureOverlappedHandleLocked() noexcept {
         if (overlapped_handle != INVALID_HANDLE_VALUE) return true;
         if (overlapped_open_failed) return false;
-        std::filesystem::path io_p;
-        try {
-            io_p = ToHostIoPath(host_path);
-        } catch (...) {
-            overlapped_open_failed = true;
-            return false;
-        }
-        if (io_p.empty()) { overlapped_open_failed = true; return false; }
         DWORD access = 0;
         if (can_overlapped_pread) access |= GENERIC_READ;
         if (can_overlapped_pwrite && !read_only) access |= GENERIC_WRITE;
         if (access == 0) { overlapped_open_failed = true; return false; }
-        HANDLE h = ::CreateFileW(
-            io_p.c_str(), access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
-            nullptr);
+
+        HANDLE h = INVALID_HANDLE_VALUE;
+        if (fp) {
+            const int os_fd = ::_fileno(fp);
+            if (os_fd >= 0) {
+                const std::intptr_t raw_h = ::_get_osfhandle(os_fd);
+                if (raw_h != -1 && raw_h != -2) {
+                    // ReOpenFile opens a fresh overlapped handle to the exact same underlying file object,
+                    // remaining immune to concurrent rename/unlink on host_path.
+                    h = ::ReOpenFile(
+                        reinterpret_cast<HANDLE>(raw_h), access,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS);
+                }
+            }
+        }
+        if (h == INVALID_HANDLE_VALUE) {
+            std::filesystem::path io_p;
+            try {
+                io_p = ToHostIoPath(host_path);
+            } catch (...) {
+                overlapped_open_failed = true;
+                return false;
+            }
+            if (io_p.empty()) { overlapped_open_failed = true; return false; }
+            h = ::CreateFileW(
+                io_p.c_str(), access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+                nullptr);
+        }
         if (h == INVALID_HANDLE_VALUE) { overlapped_open_failed = true; return false; }
         overlapped_handle = h;
         return true;

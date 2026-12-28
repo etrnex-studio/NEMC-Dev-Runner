@@ -282,6 +282,20 @@ public:
     void StxrW(std::uint32_t rs, std::uint32_t rt, std::uint32_t rn) { Emit(0x88007C00U | (rs << 16) | (rn << 5) | rt); }
     void StlxrW(std::uint32_t rs, std::uint32_t rt, std::uint32_t rn) { Emit(0x8800FC00U | (rs << 16) | (rn << 5) | rt); }
 
+    // ARMv8.1 LSE 32-bit Compare-and-Swap: if ([Xn] == Ws) [Xn] = Wt; Ws = old [Xn].
+    void CasW(std::uint32_t rs, std::uint32_t rt, std::uint32_t rn) {
+        Emit(0x88A07C00U | (rs << 16) | (rn << 5) | rt);
+    }
+    void CasaW(std::uint32_t rs, std::uint32_t rt, std::uint32_t rn) {
+        Emit(0x88E07C00U | (rs << 16) | (rn << 5) | rt);
+    }
+    void CaslW(std::uint32_t rs, std::uint32_t rt, std::uint32_t rn) {
+        Emit(0x88A0FC00U | (rs << 16) | (rn << 5) | rt);
+    }
+    void CasalW(std::uint32_t rs, std::uint32_t rt, std::uint32_t rn) {
+        Emit(0x88E0FC00U | (rs << 16) | (rn << 5) | rt);
+    }
+
     // Scalar FP math.
     void FpUnary(bool is_double, std::uint32_t op, std::uint32_t rd, std::uint32_t rn) {
         Emit(0x1E204000U | (is_double ? 0x00400000U : 0U) | (op << 15) | (rn << 5) | rd);

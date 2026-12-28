@@ -226,9 +226,10 @@ struct BionicContext : std::enable_shared_from_this<BionicContext> {
     std::mutex wakers_mu;
     std::vector<std::function<void()>> extra_wakers;
 
-    // Recorded __cxa_atexit handlers (run LIFO on __cxa_finalize).
+    // Recorded __cxa_atexit and per-thread __cxa_thread_atexit_impl handlers (run LIFO).
     std::mutex atexit_mu;
     std::vector<AtexitEntry> atexit_handlers;
+    std::unordered_map<std::uint64_t, std::vector<AtexitEntry>> thread_atexit_handlers;
 
     // Environment variables and Guest string cache.
     std::mutex env_mu;

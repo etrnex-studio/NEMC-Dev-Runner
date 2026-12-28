@@ -136,18 +136,21 @@ public:
     }
 
     VirtualDevKind Lookup(int fd) const {
+        if (fd < kMinVirtualFd || fd > kMaxVirtualFd) return VirtualDevKind::None;
         std::lock_guard lk(mu_);
         if (auto it = fds_.find(fd); it != fds_.end()) return it->second.kind;
         return VirtualDevKind::None;
     }
 
     std::size_t GetTextSize(int fd) const {
+        if (fd < kMinVirtualFd || fd > kMaxVirtualFd) return 0;
         std::lock_guard lk(mu_);
         if (auto it = fds_.find(fd); it != fds_.end()) return it->second.text.size();
         return 0;
     }
 
     std::size_t ReadText(int fd, std::uint8_t* dst, std::size_t count, std::int64_t pread_off = -1) {
+        if (fd < kMinVirtualFd || fd > kMaxVirtualFd) return 0;
         std::lock_guard lk(mu_);
         auto it = fds_.find(fd);
         if (it == fds_.end() || it->second.kind != VirtualDevKind::TextBuffer) return 0;
@@ -160,11 +163,10 @@ public:
     }
 
     bool Close(int fd) {
+        if (fd < kMinVirtualFd || fd > kMaxVirtualFd) return false;
         std::lock_guard lk(mu_);
         if (fds_.erase(fd) == 0) return false;
-        if (fd >= kMinVirtualFd && fd <= kMaxVirtualFd) {
-            free_fds_.push_back(fd);
-        }
+        free_fds_.push_back(fd);
         return true;
     }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Implements Guest heap entry points and bounds-checked memory/mmap Bionic shims.
+// nemc-size-exempt: cohesive Bionic heap, mmap/madvise, and post-HUD trim shims
 #include "thunk/bionic/bionic_internal.hpp"
 #include "thunk/bionic/io/bionic_pipe.hpp"
 #include "thunk/bionic/mem/bionic_heap.hpp"
@@ -46,6 +47,50 @@ void InvalidateCodeIfBound(const BionicContext& ctx, GuestAddr addr, std::uint64
     }
 }
 
+std::mutex g_mem_ctx_mu;
+std::unordered_map<const ThunkTable*, std::weak_ptr<BionicContext>> g_mem_ctx_by_table;
+
+void RegisterMemContext(const std::shared_ptr<BionicContext>& ctx) {
+    std::lock_guard<std::mutex> lk(g_mem_ctx_mu);
+    for (auto it = g_mem_ctx_by_table.begin(); it != g_mem_ctx_by_table.end();) {
+        if (it->second.expired()) {
+            it = g_mem_ctx_by_table.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    g_mem_ctx_by_table[&ctx->thunks] = ctx;
+}
+
+std::shared_ptr<BionicContext> LookupMemContext(const ThunkTable& thunks) noexcept {
+    std::lock_guard<std::mutex> lk(g_mem_ctx_mu);
+    auto it = g_mem_ctx_by_table.find(&thunks);
+    if (it == g_mem_ctx_by_table.end()) return {};
+    auto sp = it->second.lock();
+    if (!sp) g_mem_ctx_by_table.erase(it);
+    return sp;
+}
+
+void TrimBionicHeapAfterHudInternal(BionicContext& ctx) noexcept {
+    ctx.heap.hot_large_budget_bytes.store(detail::kPostHudLargeHotBudgetBytes, std::memory_order_relaxed);
+    ctx.heap.post_hud_trimmed.store(true, std::memory_order_release);
+    detail::FlushCurrentThreadHeapCache();
+    std::uint64_t large_freed_bytes = 0;
+    detail::TrimLargeHotSpans(ctx, detail::kPostHudLargeHotBudgetBytes, large_freed_bytes);
+    std::uint64_t slabs_freed_bytes = 0;
+    std::size_t slabs_freed_count = 0;
+    detail::TrimEmptyHeapSlabs(ctx, slabs_freed_bytes, slabs_freed_count);
+    char msg[160]{};
+    std::snprintf(
+        msg, sizeof(msg),
+        "Post-HUD trim: decommitted %.2f MiB large hot spans + %.2f MiB (%zu empty slabs); hot_budget=%llu MiB",
+        static_cast<double>(large_freed_bytes) / (1024.0 * 1024.0),
+        static_cast<double>(slabs_freed_bytes) / (1024.0 * 1024.0),
+        slabs_freed_count,
+        static_cast<unsigned long long>(detail::kPostHudLargeHotBudgetBytes / (1024ULL * 1024ULL)));
+    log::Info("BionicHeap", msg);
+}
+
 } // namespace
 
 GuestAddr BionicContext::GuestMalloc(std::size_t size, std::size_t align, GuestAddr tpidr_el0) {
@@ -53,17 +98,22 @@ GuestAddr BionicContext::GuestMalloc(std::size_t size, std::size_t align, GuestA
     const std::size_t eff_align = std::max<std::size_t>(16, align);
     if (eff_align > kPageSize64K) return 0;
     std::size_t req_size = std::max<std::size_t>(16, AlignUp(size, 16));
-    if (eff_align == 16U && req_size > detail::kTcacheMaxSize && req_size <= detail::kTlsMedMaxSize) {
-        req_size = static_cast<std::size_t>(AlignUp(req_size, 256));
+    if (eff_align == 16U) {
+        if (req_size > detail::kTcacheMaxSize && req_size <= detail::kTlsMedMaxSize) {
+            req_size = static_cast<std::size_t>(AlignUp(req_size, 256));
+        } else if (req_size > detail::kTlsMedMaxSize && req_size <= detail::kTlsLargeMedMaxSize) {
+            req_size = detail::RoundUpLargeMedSize(req_size);
+        }
     }
 
     if (req_size >= detail::kLargeAllocThreshold) {
         return detail::AllocateLargeBlock(*this, req_size, eff_align);
     }
-    if (eff_align == 16U && req_size <= detail::kTlsMedMaxSize) {
+    if (eff_align == 16U && req_size <= detail::kTlsLargeMedMaxSize) {
         if (tpidr_el0 != 0) {
             if (const GuestAddr gfast = detail::GuestTlsTryPop(*this, tpidr_el0, req_size); gfast != 0) return gfast;
-        } else if (req_size <= detail::kTcacheMaxSize) {
+        } else if (req_size <= detail::kTcacheMaxSize ||
+                   detail::LargeMedIndexForExactSize(req_size) < detail::kTlsLargeMedClasses) {
             if (const GuestAddr fast = detail::LocalHeapMagazine().TryPop(*this, req_size); fast != 0) return fast;
         }
     }
@@ -75,9 +125,9 @@ GuestAddr BionicContext::GuestMalloc(std::size_t size, std::size_t align, GuestA
         std::lock_guard<std::mutex> lock(shard.mu);
         if (const GuestAddr reused = detail::AllocateFromFreeListLocked(arena, shard, sid, req_size, eff_align);
             reused != 0) {
-            if (eff_align == 16U && req_size <= detail::kTlsMedMaxSize) {
+            if (eff_align == 16U && req_size <= detail::kTlsLargeMedMaxSize) {
                 if (tpidr_el0 != 0) detail::GuestTlsRefillFromShardLocked(*this, shard, sid, req_size, tpidr_el0);
-                else if (req_size <= 256U) detail::LocalHeapMagazine().RefillExactFromShardLocked(*this, shard, sid, req_size);
+                else detail::LocalHeapMagazine().RefillExactFromShardLocked(*this, shard, sid, req_size);
             }
             return reused;
         }
@@ -103,8 +153,9 @@ GuestAddr BionicContext::GuestCalloc(std::size_t count, std::size_t elem_size, G
 std::size_t BionicContext::GuestUsableSize(GuestAddr ptr) {
     GuestAddr cur_va = 0;
     std::uint32_t sid = 0;
-    if (!detail::ResolveOwnerShard(arena, ptr, cur_va, sid)) return 0;
-    return static_cast<std::size_t>(reinterpret_cast<const GuestHeapBlock*>(cur_va)->size);
+    std::uint64_t blk_size = 0;
+    if (!detail::ResolveOwnerShard(arena, ptr, cur_va, sid, &blk_size)) return 0;
+    return static_cast<std::size_t>(blk_size);
 }
 
 GuestAddr BionicContext::GuestRealloc(GuestAddr ptr, std::size_t new_size, GuestAddr tpidr_el0) {
@@ -115,11 +166,12 @@ GuestAddr BionicContext::GuestRealloc(GuestAddr ptr, std::size_t new_size, Guest
 
     GuestAddr cur_va = 0;
     std::uint32_t sid = 0;
-    if (!detail::ResolveOwnerShard(arena, ptr, cur_va, sid)) return 0;
+    std::uint64_t fast_old_u64 = 0;
+    std::uint32_t fast_flags = 0;
+    if (!detail::ResolveOwnerShard(arena, ptr, cur_va, sid, &fast_old_u64, &fast_flags)) return 0;
 
-    auto* fast_hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
-    const std::size_t fast_old = static_cast<std::size_t>(fast_hdr->size);
-    const bool is_large = detail::IsLargeBlock(fast_hdr);
+    const std::size_t fast_old = static_cast<std::size_t>(fast_old_u64);
+    const bool is_large = (fast_flags & detail::kFlagLarge) != 0U;
     if (fast_old >= req_size && (!is_large || (fast_old - req_size) < detail::kLargeAllocThreshold)) {
         return ptr;
     }
@@ -128,13 +180,18 @@ GuestAddr BionicContext::GuestRealloc(GuestAddr ptr, std::size_t new_size, Guest
     if (!is_large) {
         auto& shard = heap.shards[sid];
         std::lock_guard<std::mutex> lock(shard.mu);
+        bool valid_hdr = false;
+        (void)arena.WithWritableRangeLocked(cur_va, detail::kHeaderSize, [&]() noexcept {
+            auto* hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
+            if (hdr->magic == detail::kHeapMagic &&
+                (hdr->flags & (detail::kFlagFree | detail::kFlagCached)) == 0 &&
+                detail::DecodeShardId(hdr->flags) == sid) {
+                old_size = static_cast<std::size_t>(hdr->size);
+                valid_hdr = true;
+            }
+        });
+        if (!valid_hdr) return 0;
         auto* hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
-        if (hdr->magic != detail::kHeapMagic ||
-            (hdr->flags & (detail::kFlagFree | detail::kFlagCached)) != 0 ||
-            detail::DecodeShardId(hdr->flags) != sid) {
-            return 0;
-        }
-        old_size = static_cast<std::size_t>(hdr->size);
         if (old_size >= req_size || detail::TryExpandInPlaceLocked(arena, shard, sid, cur_va, hdr, req_size)) {
             return ptr;
         }
@@ -151,34 +208,89 @@ GuestAddr BionicContext::GuestRealloc(GuestAddr ptr, std::size_t new_size, Guest
 }
 
 void BionicContext::GuestFree(GuestAddr ptr, GuestAddr tpidr_el0) {
-    GuestAddr cur_va = 0;
+    if (ptr < detail::kHeaderSize) return;
+    const GuestAddr cur_va = ptr - detail::kHeaderSize;
+    const bool has_guest_tls = (tpidr_el0 != 0) && detail::ValidGuestTlsHeap(arena, tpidr_el0);
+
+    enum class FreeAction : std::uint8_t { Ignore, Large, GuestTls, HostMag, DirectShard };
+    FreeAction action = FreeAction::Ignore;
     std::uint32_t sid = 0;
-    if (!detail::ResolveOwnerShard(arena, ptr, cur_va, sid)) return;
-    auto* hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
-    if (detail::IsLargeBlock(hdr)) {
-        detail::FreeLargeBlock(*this, hdr);
-        return;
-    }
-    if (hdr->size >= 16ULL && hdr->size <= detail::kTlsMedMaxSize) {
-        if (tpidr_el0 != 0) {
-            if (detail::GuestTlsTryPushOrFlush(*this, ptr, hdr, sid, tpidr_el0)) return;
-        } else if (hdr->size <= detail::kTcacheMaxSize && (hdr->size & 15ULL) == 0ULL &&
-                   detail::LocalHeapMagazine().TryPush(*this, ptr, hdr, sid)) {
+    std::uint64_t blk_size = 0;
+    std::size_t tls_cls = detail::kTlsTotalClasses;
+    GuestAddr large_base = 0;
+    std::uint64_t large_cap = 0;
+
+    // Single FastmemArena::WithWritableRangeLocked acquisition validates header, resolves owner
+    // shard, and atomically claims ownership (kFlagFree for large, kFlagCached for slab) so
+    // concurrent DecommitRegion or duplicate frees cannot race or fault.
+    (void)arena.WithWritableRangeLocked(cur_va, detail::kHeaderSize, [&]() noexcept {
+        auto* hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
+        if (std::atomic_ref<std::uint32_t>(hdr->magic).load(std::memory_order_acquire) != detail::kHeapMagic) {
+            return;
+        }
+        std::uint32_t flags = std::atomic_ref<std::uint32_t>(hdr->flags).load(std::memory_order_acquire);
+        if ((flags & (detail::kFlagFree | detail::kFlagCached)) != 0U) return;
+
+        if ((flags & detail::kFlagLarge) != 0U) {
+            if (!std::atomic_ref<std::uint32_t>(hdr->flags).compare_exchange_strong(
+                    flags, flags | detail::kFlagFree, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return;
+            }
+            large_base = hdr->prev_block;
+            large_cap = hdr->next_block;
+            blk_size = hdr->size;
+            action = FreeAction::Large;
+            return;
+        }
+
+        sid = detail::DecodeShardId(flags);
+        if (sid >= kHeapShards) return;
+        std::uint32_t expected = detail::EncodeShardFlags(sid, false, false);
+        if (flags != expected) return;
+        const std::uint32_t desired = detail::EncodeShardFlags(sid, false, true);
+        if (!std::atomic_ref<std::uint32_t>(hdr->flags).compare_exchange_strong(
+                expected, desired, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return;
+        }
+        blk_size = hdr->size;
+        if (has_guest_tls) {
+            tls_cls = detail::GuestTlsClassForExactSize(blk_size);
+            if (tls_cls < detail::kTlsTotalClasses) {
+                action = FreeAction::GuestTls;
+                return;
+            }
+        } else if (tpidr_el0 == 0 && detail::IsHostMagazineExactSize(blk_size)) {
+            action = FreeAction::HostMag;
+            return;
+        }
+        action = FreeAction::DirectShard;
+    });
+
+    switch (action) {
+        case FreeAction::Ignore:
+            return;
+        case FreeAction::Large:
+            detail::FreeClaimedLargeBlock(*this, large_base, large_cap, blk_size);
+            return;
+        case FreeAction::GuestTls:
+            detail::GuestTlsPushClaimedOrFlush(*this, ptr, tls_cls, tpidr_el0);
+            return;
+        case FreeAction::HostMag:
+            detail::LocalHeapMagazine().PushClaimed(*this, ptr, blk_size);
+            return;
+        case FreeAction::DirectShard: {
+            auto& shard = heap.shards[sid];
+            detail::PendingSlabDecommit pending_decommit{};
+            {
+                std::lock_guard<std::mutex> lock(shard.mu);
+                if (!arena.IsWritable(cur_va, detail::kHeaderSize)) return;
+                auto* hdr = reinterpret_cast<GuestHeapBlock*>(cur_va);
+                detail::FreeBlockInShardLocked(arena, shard, sid, cur_va, hdr, &pending_decommit);
+            }
+            (void)detail::ExecutePendingSlabDecommit(arena, shard, pending_decommit);
             return;
         }
     }
-    auto& shard = heap.shards[sid];
-    detail::PendingSlabDecommit pending_decommit{};
-    {
-        std::lock_guard<std::mutex> lock(shard.mu);
-        if (hdr->magic != detail::kHeapMagic ||
-            (hdr->flags & (detail::kFlagFree | detail::kFlagCached)) != 0 ||
-            detail::DecodeShardId(hdr->flags) != sid) {
-            return;
-        }
-        detail::FreeBlockInShardLocked(arena, shard, sid, cur_va, hdr, &pending_decommit);
-    }
-    detail::ExecutePendingSlabDecommit(arena, shard, pending_decommit);
 }
 
 GuestAddr BionicContext::AllocGuestCString(std::string_view text, GuestAddr tpidr_el0) {
@@ -191,6 +303,7 @@ GuestAddr BionicContext::AllocGuestCString(std::string_view text, GuestAddr tpid
 }
 
 void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
+    RegisterMemContext(ctx);
     auto& t = ctx->thunks;
     void* u = ctx.get();
     auto fast_malloc = [](void* p, GuestCpuState& st) { st.x[0] = static_cast<BionicContext*>(p)->GuestMalloc(static_cast<std::size_t>(st.x[0]), 16, st.tpidr_el0); };
@@ -237,24 +350,42 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
     auto fast_memcpy = [](void* p, GuestCpuState& st) {
         auto* c = static_cast<BionicContext*>(p);
         const std::size_t n = static_cast<std::size_t>(st.x[2]);
-        if (n > 0 && c->arena.IsWritable(st.x[0], n) && c->arena.Contains(st.x[1], n))
+        if (n == 0 || st.x[0] == st.x[1]) return;
+        if (!c->arena.IsWritable(st.x[0], n) || !c->arena.Contains(st.x[1], n)) return;
+        const std::uintptr_t d = static_cast<std::uintptr_t>(st.x[0]);
+        const std::uintptr_t s = static_cast<std::uintptr_t>(st.x[1]);
+        if (d < s ? (s - d >= n) : (d - s >= n)) {
+            std::memcpy(reinterpret_cast<void*>(st.x[0]), reinterpret_cast<const void*>(st.x[1]), n);
+        } else {
+            std::memmove(reinterpret_cast<void*>(st.x[0]), reinterpret_cast<const void*>(st.x[1]), n);
+        }
+    };
+    auto fast_memmove = [](void* p, GuestCpuState& st) {
+        auto* c = static_cast<BionicContext*>(p);
+        const std::size_t n = static_cast<std::size_t>(st.x[2]);
+        if (n > 0 && st.x[0] != st.x[1] && c->arena.IsWritable(st.x[0], n) && c->arena.Contains(st.x[1], n))
             std::memmove(reinterpret_cast<void*>(st.x[0]), reinterpret_cast<const void*>(st.x[1]), n);
     };
-    for (const char* s : {"memcpy", "memmove", "__memcpy_chk", "__memmove_chk"}) (void)t.RegisterFast(s, "libc.so", fast_memcpy, u, false, 3);
+    for (const char* s : {"memcpy", "__memcpy_chk", "__nemc_host_memcpy"}) (void)t.RegisterFast(s, "libc.so", fast_memcpy, u, false, 3);
+    for (const char* s : {"memmove", "__memmove_chk", "__nemc_host_memmove"}) (void)t.RegisterFast(s, "libc.so", fast_memmove, u, false, 3);
     auto fast_memset = [](void* p, GuestCpuState& st) {
         auto* c = static_cast<BionicContext*>(p);
         const std::size_t n = static_cast<std::size_t>(st.x[2]);
         if (n > 0 && c->arena.IsWritable(st.x[0], n))
             std::memset(reinterpret_cast<void*>(st.x[0]), static_cast<int>(st.x[1] & 0xFFU), n);
     };
-    for (const char* s : {"memset", "__memset_chk"}) (void)t.RegisterFast(s, "libc.so", fast_memset, u, false, 3);
-    (void)t.RegisterFast("memcmp", "libc.so", [](void* p, GuestCpuState& st) {
+    for (const char* s : {"memset", "__memset_chk", "__nemc_host_memset"}) (void)t.RegisterFast(s, "libc.so", fast_memset, u, false, 3);
+    auto fast_memcmp = [](void* p, GuestCpuState& st) {
         auto* c = static_cast<BionicContext*>(p);
         const std::size_t n = static_cast<std::size_t>(st.x[2]);
-        if (n == 0 || !c->arena.Contains(st.x[0], n) || !c->arena.Contains(st.x[1], n)) { st.x[0] = 0; return; }
+        if (n == 0 || st.x[0] == st.x[1] || !c->arena.Contains(st.x[0], n) || !c->arena.Contains(st.x[1], n)) {
+            st.x[0] = 0;
+            return;
+        }
         st.x[0] = static_cast<std::uint64_t>(static_cast<std::int64_t>(
             std::memcmp(reinterpret_cast<const void*>(st.x[0]), reinterpret_cast<const void*>(st.x[1]), n)));
-    }, u, false, 3);
+    };
+    for (const char* s : {"memcmp", "__nemc_host_memcmp"}) (void)t.RegisterFast(s, "libc.so", fast_memcmp, u, false, 3);
     (void)t.RegisterFast("memchr", "libc.so", [](void* p, GuestCpuState& st) {
         auto* c = static_cast<BionicContext*>(p);
         const std::size_t n = static_cast<std::size_t>(st.x[2]);
@@ -292,8 +423,14 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
         const int fd = static_cast<int>(static_cast<std::int32_t>(st.x[4]));
         const std::int64_t file_off = static_cast<std::int64_t>(st.x[5]);
         if (req_len == 0) { ctx->SetGuestErrno(st, 22); st.x[0] = ~0ULL; return; }
+        const bool is_file_backed = ((flags & 0x20ULL) == 0 && fd >= 0);
+        if (is_file_backed && (flags & 0x1ULL) != 0 && mem::HasProt(arena_prot, mem::Prot::Write) &&
+            hub->fs().IsReadOnlyFd(fd)) {
+            ctx->SetGuestErrno(st, detail::kPosixErofs); st.x[0] = ~0ULL; return;
+        }
         if ((flags & 0x10ULL) != 0 && hint != 0) {
             const std::uint64_t fixed_len = AlignUp(req_len, kPageSize4K);
+            shared_maps->FlushRange(hint, fixed_len, true);
             if ((flags & 0x20ULL) != 0 && arena_prot == mem::Prot::None) {
                 bool had_exec = false;
                 if (!ctx->arena.DecommitRegion(hint, fixed_len, &had_exec)) {
@@ -306,20 +443,30 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
                 return;
             }
             const bool had_exec = ctx->arena.HasEverExecOverlap(hint, fixed_len);
-            auto prot_res = ctx->arena.Protect(hint, req_len, arena_prot);
+            const mem::Prot stage_prot = is_file_backed ? mem::Prot::RW : arena_prot;
+            auto prot_res = ctx->arena.Protect(hint, fixed_len, stage_prot);
             if (!prot_res) { ctx->SetGuestErrno(st, 12); st.x[0] = ~0ULL; return; }
-            if ((raw_prot & 0x4ULL) != 0) ctx->arena.MarkEverExec(hint, fixed_len);
-            if (mem::HasProt(arena_prot, mem::Prot::Write) && ctx->arena.IsWritable(hint, fixed_len)) {
+            if (is_file_backed) {
+                if (ctx->arena.IsWritable(hint, fixed_len)) {
+                    std::memset(ctx->arena.HostPtr(hint), 0, static_cast<std::size_t>(fixed_len));
+                }
+                if (hub->fs().Has(fd)) {
+                    const std::int64_t off = std::max<std::int64_t>(0, file_off);
+                    (void)hub->fs().Read(fd, ctx->arena.HostPtr(hint), static_cast<std::size_t>(req_len), off);
+                    if ((flags & 0x1ULL) != 0 && mem::HasProt(arena_prot, mem::Prot::Write)) {
+                        shared_maps->Track(hint, req_len, fd, off);
+                    }
+                } else {
+                    log::Debug("BionicMem", "File MAP_FIXED mmap on non-sandbox fd=" + std::to_string(fd) + "; zero-backed");
+                }
+                if (arena_prot != mem::Prot::RW) (void)ctx->arena.Protect(hint, fixed_len, arena_prot);
+            } else if (mem::HasProt(arena_prot, mem::Prot::Write) && ctx->arena.IsWritable(hint, fixed_len)) {
                 std::memset(ctx->arena.HostPtr(hint), 0, static_cast<std::size_t>(fixed_len));
             }
+            if ((raw_prot & 0x4ULL) != 0) ctx->arena.MarkEverExec(hint, fixed_len);
             if (had_exec || (raw_prot & 0x4ULL) != 0) InvalidateCodeIfBound(*ctx, hint, fixed_len);
             st.x[0] = hint;
             return;
-        }
-        const bool is_file_backed = ((flags & 0x20ULL) == 0 && fd >= 0);
-        if (is_file_backed && (flags & 0x1ULL) != 0 && mem::HasProt(arena_prot, mem::Prot::Write) &&
-            hub->fs().IsReadOnlyFd(fd)) {
-            ctx->SetGuestErrno(st, detail::kPosixErofs); st.x[0] = ~0ULL; return;
         }
         const std::uint64_t aligned_len = AlignUp(req_len, kPageSize16K);
         constexpr std::uint64_t k4GiB = 1ULL << 32;
@@ -378,8 +525,12 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
     }, false, 3);
     (void)t.Register("madvise", "libc.so", [ctx](GuestCpuState& st) {
         const int advice = static_cast<int>(st.x[2]);
-        if ((advice == 4 || advice == 8) && st.x[0] != 0 && st.x[1] >= kPageSize4K) {
-            (void)ctx->arena.DiscardPages(st.x[0], st.x[1]);
+        if (st.x[0] != 0 && st.x[1] > 0) {
+            if (advice == 4) { // MADV_DONTNEED
+                (void)ctx->arena.DiscardPages(st.x[0], st.x[1]);
+            } else if (advice == 8) { // MADV_FREE
+                (void)ctx->arena.DiscardPagesLazy(st.x[0], st.x[1]);
+            }
         }
         st.x[0] = 0;
     }, false, 3);
@@ -406,3 +557,13 @@ void RegisterBionicMemSubmodule(const std::shared_ptr<BionicContext>& ctx) {
 }
 
 } // namespace nemc::thunk::bionic
+
+namespace nemc::thunk {
+
+void TrimBionicHeapAfterHud(ThunkTable& thunks) noexcept {
+    if (auto ctx = bionic::LookupMemContext(thunks)) {
+        bionic::TrimBionicHeapAfterHudInternal(*ctx);
+    }
+}
+
+} // namespace nemc::thunk

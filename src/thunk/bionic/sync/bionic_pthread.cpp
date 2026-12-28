@@ -4,15 +4,39 @@
 #include "thunk/bionic/mem/bionic_tcache.hpp"
 #include "thunk/bionic/sync/bionic_pthread_sync.hpp"
 #include "thunk/bionic/sync/bionic_sync.hpp"
+#include "thunk/bionic/sys/bionic_syscall.hpp"
 #include "nemc/common/log.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace nemc::thunk::bionic {
 
 namespace {
+
+std::mutex g_pthread_ctx_mu;
+std::unordered_map<const ThunkTable*, std::weak_ptr<BionicContext>> g_pthread_ctx_by_table;
+
+void RegisterPthreadContext(const std::shared_ptr<BionicContext>& ctx) {
+    std::lock_guard<std::mutex> lk(g_pthread_ctx_mu);
+    for (auto it = g_pthread_ctx_by_table.begin(); it != g_pthread_ctx_by_table.end();) {
+        if (it->second.expired()) it = g_pthread_ctx_by_table.erase(it);
+        else ++it;
+    }
+    g_pthread_ctx_by_table[&ctx->thunks] = ctx;
+}
+
+std::shared_ptr<BionicContext> LookupPthreadContext(const ThunkTable& thunks) noexcept {
+    std::lock_guard<std::mutex> lk(g_pthread_ctx_mu);
+    auto it = g_pthread_ctx_by_table.find(&thunks);
+    if (it == g_pthread_ctx_by_table.end()) return {};
+    auto sp = it->second.lock();
+    if (!sp) g_pthread_ctx_by_table.erase(it);
+    return sp;
+}
 
 struct TlsLocalCache {
     std::uint64_t context_id = 0;
@@ -53,9 +77,94 @@ TlsLocalCache& ThreadTlsCache(BionicContext& c, std::uint64_t tid) {
     return cache;
 }
 
+void CleanupBionicThreadExitInternal(BionicContext& ctx, GuestAddr tpidr_el0) {
+    const std::uint64_t tid = (tpidr_el0 != 0)
+        ? tpidr_el0
+        : static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    constexpr int kPthreadDestructorIterations = 4;
+
+    // 1. Run C++11 thread_local destructors (__cxa_thread_atexit_impl) in LIFO order.
+    if (!detail::IsStopRequested(ctx)) {
+        for (int iter = 0; iter < kPthreadDestructorIterations; ++iter) {
+            std::vector<AtexitEntry> to_run;
+            {
+                std::lock_guard<std::mutex> lk(ctx.atexit_mu);
+                auto it = ctx.thread_atexit_handlers.find(tid);
+                if (it == ctx.thread_atexit_handlers.end() || it->second.empty()) break;
+                to_run = std::move(it->second);
+                ctx.thread_atexit_handlers.erase(it);
+            }
+            for (auto rit = to_run.rbegin(); rit != to_run.rend(); ++rit) {
+                if (detail::IsStopRequested(ctx)) break;
+                if (rit->func != 0) {
+                    if (auto res = ctx.InvokeGuestCallback(rit->func, rit->arg); !res) {
+                        log::Warn("BionicPthread", "__cxa_thread_atexit_impl dtor failed: " + res.error());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Run pthread_key_create destructors up to PTHREAD_DESTRUCTOR_ITERATIONS (4) rounds.
+    // Slot is reset to 0 and tls_mu released before invoking any guest callback.
+    if (!detail::IsStopRequested(ctx)) {
+        for (int iter = 0; iter < kPthreadDestructorIterations; ++iter) {
+            std::vector<std::pair<GuestAddr, GuestAddr>> dtors_to_run;
+            {
+                std::lock_guard<std::mutex> lk(ctx.tls_mu);
+                auto tit = ctx.tls_keys.find(tid);
+                if (tit == ctx.tls_keys.end() || tit->second.empty()) break;
+                for (auto& [key, val] : tit->second) {
+                    if (val == 0) continue;
+                    auto dit = ctx.tls_key_dtors.find(key);
+                    if (dit == ctx.tls_key_dtors.end() || dit->second == 0) continue;
+                    const GuestAddr saved_val = val;
+                    val = 0;
+                    if (tpidr_el0 != 0 && key < 256U) {
+                        const GuestAddr slot_va = tpidr_el0 + 0x200ULL + static_cast<std::uint64_t>(key) * 8ULL;
+                        if (ctx.arena.IsWritable(slot_va, 8)) {
+                            const GuestAddr zero = 0;
+                            std::memcpy(reinterpret_cast<void*>(slot_va), &zero, 8);
+                        }
+                    }
+                    dtors_to_run.emplace_back(dit->second, saved_val);
+                }
+            }
+            if (dtors_to_run.empty()) break;
+            ResetLocalTlsCache();
+            for (const auto& [dtor_fn, val] : dtors_to_run) {
+                if (detail::IsStopRequested(ctx)) break;
+                if (auto res = ctx.InvokeGuestCallback(dtor_fn, val); !res) {
+                    log::Warn("BionicPthread", "pthread TLS key dtor failed: " + res.error());
+                }
+            }
+        }
+    }
+
+    // 3. Erase per-thread host maps so detached/exiting threads never leak memory.
+    {
+        std::lock_guard<std::mutex> lk(ctx.atexit_mu);
+        ctx.thread_atexit_handlers.erase(tid);
+    }
+    {
+        std::lock_guard<std::mutex> lk(ctx.tls_mu);
+        ctx.tls_keys.erase(tid);
+    }
+    {
+        std::lock_guard<std::mutex> lk(ctx.sync_mu);
+        ctx.thread_names.erase(tid);
+    }
+    if (tpidr_el0 != 0) {
+        std::lock_guard<std::mutex> lk(ctx.dl_mu);
+        ctx.last_dlerror_by_tid.erase(tpidr_el0);
+    }
+    ResetLocalTlsCache();
+}
+
 } // namespace
 
 void RegisterBionicPthreadSubmodule(const std::shared_ptr<BionicContext>& ctx) {
+    RegisterPthreadContext(ctx);
     detail::RegisterPthreadSyncPrimitives(ctx);
     auto& t = ctx->thunks;
 
@@ -212,10 +321,9 @@ void RegisterBionicPthreadSubmodule(const std::shared_ptr<BionicContext>& ctx) {
         st.x[0] = spawner->DetachThread(st.x[0]) ? 0ULL : 22ULL;
     });
     (void)t.Register("pthread_exit", "libc.so", [ctx](GuestCpuState& st) {
+        CleanupBionicThreadExitInternal(*ctx, st.tpidr_el0);
         detail::FlushGuestTlsHeapCache(*ctx, st.tpidr_el0);
         detail::FlushCurrentThreadHeapCache();
-        { std::lock_guard lk(ctx->tls_mu); ctx->tls_keys.erase(detail::ThreadIdentity(st)); }
-        ResetLocalTlsCache();
         if (auto* spawner = ctx->thunks.thread_spawner()) spawner->ExitCurrentThread(st.x[0]);
         st.x[0] = 0;
     });
@@ -244,7 +352,18 @@ void RegisterBionicPthreadSubmodule(const std::shared_ptr<BionicContext>& ctx) {
     (void)t.Register("pthread_gettid_np", "libc.so", [ctx](GuestCpuState& st) {
         st.x[0] = detail::ResolveGuestTid(*ctx, st, st.x[0]);
     }, false);
-    (void)t.Register("sched_yield", "libc.so", [](GuestCpuState& st) { std::this_thread::yield(); st.x[0] = 0; }, false);
+    auto yield_sleep_state = std::make_shared<detail::InterruptibleSleepState>();
+    {
+        std::lock_guard wlk(ctx->wakers_mu);
+        ctx->extra_wakers.push_back([yield_sleep_state]() {
+            { std::lock_guard lk(yield_sleep_state->mu); yield_sleep_state->stop = true; }
+            yield_sleep_state->cv.notify_all();
+        });
+    }
+    (void)t.Register("sched_yield", "libc.so", [ctx, yield_sleep_state](GuestCpuState& st) {
+        detail::HandleAdaptiveGuestYield(*ctx, *yield_sleep_state);
+        st.x[0] = 0;
+    }, false);
     (void)t.Register("sched_get_priority_min", "libc.so", [](GuestCpuState& st) { st.x[0] = 1; });
     (void)t.Register("sched_get_priority_max", "libc.so", [](GuestCpuState& st) { st.x[0] = 99; });
     (void)t.Register("sched_getaffinity", "libc.so", [ctx](GuestCpuState& st) {
@@ -301,3 +420,13 @@ void RegisterBionicPthreadSubmodule(const std::shared_ptr<BionicContext>& ctx) {
 }
 
 } // namespace nemc::thunk::bionic
+
+namespace nemc::thunk {
+
+void CleanupBionicThreadExit(ThunkTable& thunks, GuestAddr tpidr_el0) {
+    if (auto ctx = bionic::LookupPthreadContext(thunks)) {
+        bionic::CleanupBionicThreadExitInternal(*ctx, tpidr_el0);
+    }
+}
+
+} // namespace nemc::thunk

@@ -114,15 +114,76 @@ inline void OsReleaseArena(GuestAddr base, std::uint64_t reserve_bytes) noexcept
     return Result<void>::Ok();
 }
 
+#ifdef _WIN32
+using DiscardVirtualMemoryFn = DWORD(WINAPI*)(PVOID, SIZE_T);
+
+inline DiscardVirtualMemoryFn ResolveDiscardVirtualMemory() noexcept {
+    static const DiscardVirtualMemoryFn fn = []() noexcept -> DiscardVirtualMemoryFn {
+        HMODULE k32 = ::GetModuleHandleW(L"kernel32.dll");
+        if (!k32) return nullptr;
+        return reinterpret_cast<DiscardVirtualMemoryFn>(
+            reinterpret_cast<void*>(::GetProcAddress(k32, "DiscardVirtualMemory")));
+    }();
+    return fn;
+}
+
+inline bool PageHasNonZeroBytes(const std::uint8_t* page, std::size_t len) noexcept {
+    const auto* words = reinterpret_cast<const std::uint64_t*>(page);
+    const std::size_t word_count = len / sizeof(std::uint64_t);
+    for (std::size_t i = 0; i < word_count; ++i) {
+        if (words[i] != 0ULL) return true;
+    }
+    for (std::size_t i = word_count * sizeof(std::uint64_t); i < len; ++i) {
+        if (page[i] != 0U) return true;
+    }
+    return false;
+}
+
+inline void DiscardAndEvictWorkingSetWin32(void* ptr, std::size_t len) noexcept {
+    const auto discard_fn = ResolveDiscardVirtualMemory();
+    if (!discard_fn || discard_fn(ptr, static_cast<SIZE_T>(len)) != ERROR_SUCCESS) {
+        (void)::VirtualAlloc(ptr, static_cast<SIZE_T>(len), MEM_RESET, PAGE_READWRITE);
+    }
+    // VirtualUnlock on unlocked pages immediately trims them from the process Working Set
+    // while keeping MEM_COMMIT | PAGE_READWRITE intact (zero faults for concurrent readers).
+    (void)::VirtualUnlock(ptr, static_cast<SIZE_T>(len));
+}
+#endif
+
 [[nodiscard]] inline Result<void> OsDiscardWritableRange(GuestAddr start, std::uint64_t len) {
 #ifdef _WIN32
-    // Keep live RW mappings permanently committed so concurrent readers can never fault on a
-    // transient PAGE_NOACCESS hole: zero-fill for MADV_DONTNEED semantics, then MEM_RESET.
-    std::memset(reinterpret_cast<void*>(start), 0, static_cast<std::size_t>(len));
-    (void)::VirtualAlloc(reinterpret_cast<void*>(start), static_cast<SIZE_T>(len),
-                         MEM_RESET, PAGE_READWRITE);
+    // Keep live RW mappings permanently committed so concurrent readers never fault on a transient
+    // uncommitted hole: zero only dirty pages in 256 KiB chunks, then discard and evict Working Set.
+    constexpr std::uint64_t kChunkBytes = 256ULL * 1024;
+    std::uint64_t off = 0;
+    while (off < len) {
+        const std::uint64_t chunk_len = std::min<std::uint64_t>(kChunkBytes, len - off);
+        auto* chunk_ptr = reinterpret_cast<std::uint8_t*>(start + off);
+        for (std::uint64_t p = 0; p < chunk_len; p += kPageSize4K) {
+            const std::size_t page_len = static_cast<std::size_t>(
+                std::min<std::uint64_t>(kPageSize4K, chunk_len - p));
+            if (PageHasNonZeroBytes(chunk_ptr + p, page_len)) {
+                std::memset(chunk_ptr + p, 0, page_len);
+            }
+        }
+        DiscardAndEvictWorkingSetWin32(chunk_ptr, static_cast<std::size_t>(chunk_len));
+        off += chunk_len;
+    }
 #else
     (void)::madvise(reinterpret_cast<void*>(start), static_cast<std::size_t>(len), MADV_DONTNEED);
+#endif
+    return Result<void>::Ok();
+}
+
+[[nodiscard]] inline Result<void> OsDiscardWritableRangeLazy(GuestAddr start, std::uint64_t len) {
+#ifdef _WIN32
+    // MADV_FREE does not require zero-fill: discard and evict Working Set without faulting cold pages.
+    DiscardAndEvictWorkingSetWin32(reinterpret_cast<void*>(start), static_cast<std::size_t>(len));
+#elif defined(MADV_FREE)
+    (void)::madvise(reinterpret_cast<void*>(start), static_cast<std::size_t>(len), MADV_FREE);
+#else
+    (void)start;
+    (void)len;
 #endif
     return Result<void>::Ok();
 }

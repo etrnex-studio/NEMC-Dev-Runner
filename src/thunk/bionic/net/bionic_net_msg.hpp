@@ -89,10 +89,18 @@ inline void RegisterBionicNetMsgThunks(const std::shared_ptr<BionicContext>& ctx
             (void)ctx->arena.ReadBytes(dest_va, sa, addrlen);
             sa_ptr = sa;
         }
+        const LaunchMode mode = ctx->SnapshotNetMode();
         int err = 5;
-        const auto put = socks->SendTo(fd, ctx->SnapshotNetMode(), ctx->SnapshotMockProxyConfig(),
+        const auto put = socks->SendTo(fd, mode, ctx->SnapshotMockProxyConfig(),
                                        ctx->arena.HostPtr(st.x[1]), len, flags, sa_ptr, addrlen, err);
-        if (put < 0) { ctx->SetGuestErrno(st, err); st.x[0] = static_cast<std::uint64_t>(-1LL); return; }
+        if (put < 0) {
+            if (err == 13 && mode != LaunchMode::Direct) {
+                socks->BackoffFailClosedRetry(ctx->thunks.thread_spawner());
+            }
+            ctx->SetGuestErrno(st, err);
+            st.x[0] = static_cast<std::uint64_t>(-1LL);
+            return;
+        }
         st.x[0] = static_cast<std::uint64_t>(put);
     }, false);
 
@@ -186,7 +194,14 @@ inline void RegisterBionicNetMsgThunks(const std::shared_ptr<BionicContext>& ctx
             }
             const auto put = socks->SendTo(fd, mode, cfg, ctx->arena.HostPtr(iovs[0].iov_base), len,
                                            flags, dest_ptr, dest_len, err);
-            if (put < 0) { ctx->SetGuestErrno(st, err); st.x[0] = static_cast<std::uint64_t>(-1LL); return; }
+            if (put < 0) {
+                if (err == 13 && mode != LaunchMode::Direct) {
+                    socks->BackoffFailClosedRetry(ctx->thunks.thread_spawner());
+                }
+                ctx->SetGuestErrno(st, err);
+                st.x[0] = static_cast<std::uint64_t>(-1LL);
+                return;
+            }
             st.x[0] = static_cast<std::uint64_t>(put);
             return;
         }
@@ -208,7 +223,14 @@ inline void RegisterBionicNetMsgThunks(const std::shared_ptr<BionicContext>& ctx
         }
         if (flat.empty()) { st.x[0] = 0; return; }
         const auto put = socks->SendTo(fd, mode, cfg, flat.data(), flat.size(), flags, dest_ptr, dest_len, err);
-        if (put < 0) { ctx->SetGuestErrno(st, err); st.x[0] = static_cast<std::uint64_t>(-1LL); return; }
+        if (put < 0) {
+            if (err == 13 && mode != LaunchMode::Direct) {
+                socks->BackoffFailClosedRetry(ctx->thunks.thread_spawner());
+            }
+            ctx->SetGuestErrno(st, err);
+            st.x[0] = static_cast<std::uint64_t>(-1LL);
+            return;
+        }
         st.x[0] = static_cast<std::uint64_t>(put);
     }, false);
 

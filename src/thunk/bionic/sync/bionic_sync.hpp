@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <thread>
+#include <type_traits>
 
 namespace nemc::thunk::bionic::detail {
 
@@ -203,6 +204,21 @@ inline int WaitCondStateInterruptible(const BionicContext& ctx,
 }
 
 template <typename Clock>
+[[nodiscard]] inline typename Clock::time_point ClampAbsTimespecToTimePoint(
+    std::int64_t sec,
+    std::int64_t nsec) noexcept {
+    // Clamp sec before converting to nanoseconds so far-future deadlines (e.g. INT64_MAX)
+    // cannot overflow signed 64-bit nanoseconds (~9.22e9 s) into a negative past timestamp.
+    constexpr std::int64_t kMaxSafeSec = std::is_same_v<Clock, std::chrono::system_clock>
+        ? 4'000'000'000LL   // Year 2096
+        : 3'000'000'000LL;  // ~95 years steady uptime
+    const std::int64_t clamped_sec = std::clamp<std::int64_t>(sec, 0LL, kMaxSafeSec);
+    const std::int64_t clamped_nsec = std::clamp<std::int64_t>(nsec, 0LL, 999'999'999LL);
+    const auto dur_ns = std::chrono::seconds(clamped_sec) + std::chrono::nanoseconds(clamped_nsec);
+    return typename Clock::time_point(std::chrono::duration_cast<typename Clock::duration>(dur_ns));
+}
+
+template <typename Clock>
 inline int WaitCondClockUntil(const BionicContext& ctx,
                               CondState& cond,
                               std::uint32_t* cond_waiters_word,
@@ -215,9 +231,7 @@ inline int WaitCondClockUntil(const BionicContext& ctx,
         (void)mu.ReleaseAllForCondWait(mu_word, owner_tag);
         return 4;
     }
-    const auto target = typename Clock::time_point(
-        std::chrono::duration_cast<typename Clock::duration>(
-            std::chrono::seconds(sec) + std::chrono::nanoseconds(nsec)));
+    const auto target = ClampAbsTimespecToTimePoint<Clock>(sec, nsec);
     constexpr auto kSlice = std::chrono::milliseconds(50);
     int rc = 0;
     std::uint32_t saved_rec = 1;

@@ -6,6 +6,8 @@
 #include "thunk/bionic/sys/bionic_zlib_codec.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -55,27 +57,47 @@ struct ZStreamState {
 };
 
 struct ZStreamRegistry {
-    std::mutex mu;
-    std::uint64_t next_handle = 0x5A1B0001ULL;
+    static constexpr std::size_t kShards = 16U;
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324) // Intentional cache-line alignment padding for sharded zlib stream map.
+#endif
+    struct alignas(64) Shard {
+        std::mutex mu;
+        std::unordered_map<std::uint64_t, std::shared_ptr<ZStreamState>> streams;
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+    std::array<Shard, kShards> shards;
+    std::atomic<std::uint64_t> next_handle{0x5A1B0001ULL};
+    std::mutex version_mu;
     GuestAddr version_va = 0;
-    std::unordered_map<std::uint64_t, std::shared_ptr<ZStreamState>> streams;
+
+    Shard& ShardFor(std::uint64_t h) noexcept { return shards[static_cast<std::size_t>(h & (kShards - 1U))]; }
 
     std::uint64_t Create(bool is_deflate, int window_bits) {
         auto st = std::make_shared<ZStreamState>();
         st->is_deflate = is_deflate;
         st->window_bits = window_bits;
         if (!is_deflate) st->inf.Reset(window_bits);
-        std::lock_guard lk(mu);
-        const std::uint64_t h = next_handle++;
-        streams.emplace(h, std::move(st));
+        const std::uint64_t h = next_handle.fetch_add(1ULL, std::memory_order_relaxed);
+        auto& shard = ShardFor(h);
+        std::lock_guard lk(shard.mu);
+        shard.streams.emplace(h, std::move(st));
         return h;
     }
     std::shared_ptr<ZStreamState> Lookup(std::uint64_t h) {
-        std::lock_guard lk(mu);
-        auto it = streams.find(h);
-        return (it != streams.end()) ? it->second : nullptr;
+        auto& shard = ShardFor(h);
+        std::lock_guard lk(shard.mu);
+        auto it = shard.streams.find(h);
+        return (it != shard.streams.end()) ? it->second : nullptr;
     }
-    void Erase(std::uint64_t h) { std::lock_guard lk(mu); streams.erase(h); }
+    void Erase(std::uint64_t h) {
+        auto& shard = ShardFor(h);
+        std::lock_guard lk(shard.mu);
+        shard.streams.erase(h);
+    }
 };
 
 inline bool ReadZStream(const BionicContext& ctx, GuestAddr va, GuestZStream& out) noexcept {
@@ -156,7 +178,7 @@ inline void RegisterZlibThunks(const std::shared_ptr<BionicContext>& ctx) {
         st.x[0] = src_len + (src_len >> 12) + (src_len >> 14) + (src_len >> 25) + 32ULL;
     }, false, 2);
     (void)t.Register("zlibVersion", "libz.so", [ctx, reg](GuestCpuState& st) {
-        std::lock_guard lk(reg->mu);
+        std::lock_guard lk(reg->version_mu);
         if (reg->version_va == 0) reg->version_va = ctx->AllocGuestCString("1.2.13");
         st.x[0] = reg->version_va;
     }, false, 0);
