@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Policy-aware WinSock2/POSIX socket FD table supporting Direct, Fail-Closed Proxy, and offline modes.
+// nemc-size-exempt: Cohesive SocketTable covering Direct, Fail-Closed Proxy, Safaia, and Tracy policies.
 #pragma once
 
 #include "nemc/common/launch_mode.hpp"
@@ -8,6 +9,7 @@
 #include "thunk/bionic/net/bionic_proxy_tunnel.hpp"
 #include "thunk/bionic/net/bionic_safaia_policy.hpp"
 #include "thunk/bionic/net/bionic_socket_platform.hpp"
+#include "thunk/bionic/net/tracy/bionic_tracy_policy.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +37,9 @@ public:
         bool nonblocking = false;
         bool is_bound_loopback = false;
         bool is_listening = false;
+        bool is_tracy_listener = false;
+        std::string tracy_bind_addr;
+        std::uint16_t tracy_bind_port = 0;
         bool has_virtual_peer = false;
         std::array<std::uint8_t, 4> virtual_peer_ip{};
         std::uint16_t virtual_peer_port = 0;
@@ -49,6 +54,9 @@ public:
     }
     SafaiaTargetPolicy SnapshotSafaiaPolicy() const { std::lock_guard lk(mu_); return safaia_policy_; }
     bool IsLoopbackIpcEnabled() const { std::lock_guard lk(mu_); return safaia_policy_.enable_loopback_ipc; }
+    void SetTracyPolicy(const TracyConfig& cfg) { std::lock_guard lk(mu_); tracy_policy_ = BuildTracySocketPolicy(cfg); }
+    TracySocketPolicy SnapshotTracyPolicy() const { std::lock_guard lk(mu_); return tracy_policy_; }
+    bool IsShutdownRequested() const noexcept { return shutdown_.load(std::memory_order_acquire); }
 
     ~SocketTable() {
         RequestShutdown();
@@ -64,6 +72,7 @@ public:
         std::unordered_map<int, Entry> to_close;
         {
             std::lock_guard lk(mu_);
+            active_tracy_listen_fd_ = -1;
             to_close.swap(sockets_);
         }
         for (auto& [fd, e] : to_close) {
@@ -160,8 +169,59 @@ public:
     }
     int BindLoopback(int fd, const std::uint8_t* sa, std::size_t len, int& out_errno,
                      LaunchMode mode = LaunchMode::Proxy) {
-        NativeSocket s = LookupSocket(fd);
-        if (s == kInvalidNativeSocket) { out_errno = 9; return -1; }
+        NativeSocket s = kInvalidNativeSocket;
+        int sock_type = 1;
+        SafaiaTargetPolicy safaia{};
+        TracySocketPolicy tracy{};
+        const std::uint16_t port = (sa && len >= 4U)
+            ? static_cast<std::uint16_t>((static_cast<std::uint16_t>(sa[2]) << 8U) | sa[3]) : 0U;
+        bool use_tracy = false;
+        bool claimed_slot = false;
+        {
+            std::lock_guard lk(mu_);
+            auto it = sockets_.find(fd);
+            if (it == sockets_.end()) { out_errno = 9; return -1; }
+            s = it->second.sock; sock_type = it->second.sock_type;
+            safaia = safaia_policy_; tracy = tracy_policy_;
+            if (!tracy.enabled &&
+                ((sock_type == 1 && IsDefaultTracyPort(port)) || (sock_type == 2 && port == kTracyBroadcastPort))) {
+                out_errno = 13;
+                return -1;
+            }
+            if (tracy.enabled && !tracy.allow_lan && sock_type == 2 && port == kTracyBroadcastPort) {
+                out_errno = 13;
+                return -1;
+            }
+            const bool tracy_only = (mode == LaunchMode::SkipLobby && !safaia.enable_loopback_ipc);
+            use_tracy = tracy.enabled && (tracy_only || (sock_type == 1 && tracy.IsPortInWindow(port)));
+            if (use_tracy && sock_type == 1) {
+                if (active_tracy_listen_fd_ >= 0 && active_tracy_listen_fd_ != fd) { out_errno = 13; return -1; }
+                if (active_tracy_listen_fd_ < 0) {
+                    active_tracy_listen_fd_ = fd;
+                    claimed_slot = true;
+                }
+            }
+        }
+        if (use_tracy) {
+            std::string baddr; std::uint16_t bport = 0; bool is_tracy_tcp = false;
+            const int rc = BindTracyNativeSocket(s, sock_type, sa, len, tracy, baddr, bport, is_tracy_tcp, out_errno);
+            std::lock_guard lk(mu_);
+            auto it = sockets_.find(fd);
+            if (rc == 0 && it != sockets_.end()) {
+                if (is_tracy_tcp) {
+                    active_tracy_listen_fd_ = fd;
+                    it->second.is_bound_loopback = true;
+                    it->second.is_tracy_listener = true;
+                    it->second.tracy_bind_addr = std::move(baddr);
+                    it->second.tracy_bind_port = bport;
+                } else if (claimed_slot && active_tracy_listen_fd_ == fd) {
+                    active_tracy_listen_fd_ = -1;
+                }
+            } else if (claimed_slot && active_tracy_listen_fd_ == fd) {
+                active_tracy_listen_fd_ = -1;
+            }
+            return rc;
+        }
         const int rc = BindLoopbackNativeSocket(s, sa, len, out_errno, mode);
         if (rc == 0) {
             std::lock_guard lk(mu_);
@@ -172,17 +232,37 @@ public:
 
     int Listen(int fd, int backlog, int& out_errno) {
         NativeSocket s = kInvalidNativeSocket;
+        bool is_tracy = false;
         {
             std::lock_guard lk(mu_);
             auto it = sockets_.find(fd);
             if (it == sockets_.end()) { out_errno = 9; return -1; }
             if (it->second.sock_type != 1) { out_errno = 95; return -1; } // EOPNOTSUPP
             if (!it->second.is_bound_loopback) { out_errno = 13; return -1; } // EACCES (loopback-only)
+            is_tracy = it->second.is_tracy_listener;
+            if (is_tracy && active_tracy_listen_fd_ >= 0 && active_tracy_listen_fd_ != fd) { out_errno = 13; return -1; }
             s = it->second.sock;
         }
-        if (ListenNativeSocket(s, backlog, out_errno) != 0) return -1;
-        std::lock_guard lk(mu_);
-        if (auto it = sockets_.find(fd); it != sockets_.end()) { it->second.is_listening = true; ++it->second.read_epoch; }
+        if (ListenNativeSocket(s, backlog, out_errno) != 0) {
+            if (is_tracy) {
+                std::lock_guard lk(mu_);
+                if (active_tracy_listen_fd_ == fd) active_tracy_listen_fd_ = -1;
+            }
+            return -1;
+        }
+        std::string log_addr; std::uint16_t log_port = 0; bool log_tracy = false, log_lan = false;
+        {
+            std::lock_guard lk(mu_);
+            if (auto it = sockets_.find(fd); it != sockets_.end()) {
+                it->second.is_listening = true; ++it->second.read_epoch;
+                if (it->second.is_tracy_listener && tracy_policy_.enabled) {
+                    active_tracy_listen_fd_ = fd;
+                    log_tracy = true; log_addr = it->second.tracy_bind_addr;
+                    log_port = it->second.tracy_bind_port; log_lan = tracy_policy_.allow_lan;
+                }
+            }
+        }
+        if (log_tracy) LogTracyListening(log_addr, log_port, log_lan);
         return 0;
     }
 
@@ -190,17 +270,18 @@ public:
         if (shutdown_.load(std::memory_order_acquire)) { out_errno = 4; return -1; }
         NativeSocket s = kInvalidNativeSocket;
         int domain = 2;
+        bool allow_private_lan = false;
         {
             std::lock_guard lk(mu_);
             auto it = sockets_.find(fd);
             if (it == sockets_.end()) { out_errno = 9; return -1; }
             if (!it->second.is_listening || !it->second.is_bound_loopback) { out_errno = 22; return -1; }
-            s = it->second.sock;
-            domain = it->second.domain;
+            s = it->second.sock; domain = it->second.domain;
+            allow_private_lan = it->second.is_tracy_listener && tracy_policy_.enabled && tracy_policy_.allow_lan;
         }
         const bool nb = (linux_flags & 0x800) != 0;
         sockaddr_storage peer_ss{};
-        NativeSocket cli = AcceptLoopbackNativeSocket(s, nb, peer_ss, out_errno);
+        NativeSocket cli = AcceptLoopbackNativeSocket(s, nb, peer_ss, out_errno, allow_private_lan);
         if (cli == kInvalidNativeSocket) {
             if (out_errno == 11) BumpEpoch(fd, true);
             return -1;
@@ -256,19 +337,21 @@ public:
                         const void* buf, std::size_t len, int linux_flags,
                         const std::uint8_t* sa, std::size_t sa_len, int& out_errno) {
         NativeSocket s = kInvalidNativeSocket;
+        int sock_type = 1;
         SafaiaTargetPolicy safaia{};
+        TracySocketPolicy tracy{};
         {
             std::lock_guard lk(mu_);
             auto it = sockets_.find(fd);
             if (it == sockets_.end()) { out_errno = 9; return -1; }
-            s = it->second.sock;
-            safaia = safaia_policy_;
+            s = it->second.sock; sock_type = it->second.sock_type;
+            safaia = safaia_policy_; tracy = tracy_policy_;
         }
         if ((linux_flags & 0x40) != 0 && !IsNonBlocking(fd) && (PollStatus(fd, 4) & 4) == 0) {
             BumpEpoch(fd, false); out_errno = 11; return -1;
         }
         const auto rc = (sa && sa_len > 0)
-            ? SendToPolicyNativeSocket(s, mode, cfg, safaia, buf, len, sa, sa_len, out_errno)
+            ? SendToPolicyNativeSocket(s, mode, cfg, safaia, tracy, sock_type, buf, len, sa, sa_len, out_errno)
             : SendNativeSocket(s, buf, len, out_errno);
         if (rc < 0 && out_errno == 11) BumpEpoch(fd, false);
         return rc;
@@ -358,6 +441,26 @@ public:
         return true;
     }
 
+    int PollSocketsBlocking(const int* fds, const std::int16_t* events,
+                            std::int16_t* out_revents, std::size_t count, std::uint32_t wait_ms) const {
+        if (!fds || !events || !out_revents || count == 0U || count > 64U) return 0;
+        std::array<PollNativeSocketReq, 64> reqs{};
+        {
+            std::lock_guard lk(mu_);
+            for (std::size_t i = 0; i < count; ++i) {
+                reqs[i].events = events[i];
+                if (auto it = sockets_.find(fds[i]); it != sockets_.end()) {
+                    reqs[i].sock = it->second.sock;
+                    reqs[i].is_stream = (it->second.sock_type == 1);
+                    reqs[i].is_listening = it->second.is_listening;
+                }
+            }
+        }
+        const int ready = PollNativeSocketsBlocking(reqs.data(), count, wait_ms);
+        for (std::size_t i = 0; i < count; ++i) out_revents[i] = reqs[i].revents;
+        return ready;
+    }
+
     bool Close(int fd) {
         if (fd < kMinSocketFd || fd > kMaxSocketFd) return false;
         NativeSocket s = kInvalidNativeSocket;
@@ -365,6 +468,7 @@ public:
             std::lock_guard lk(mu_);
             auto it = sockets_.find(fd);
             if (it == sockets_.end()) return false;
+            if (active_tracy_listen_fd_ == fd) active_tracy_listen_fd_ = -1;
             s = it->second.sock; sockets_.erase(it);
         }
         CloseNativeSocket(s);
@@ -405,9 +509,11 @@ private:
     std::uint64_t table_id_ = NextTableId();
     std::atomic<bool> shutdown_{false};
     int next_fd_ = kMinSocketFd;
+    int active_tracy_listen_fd_ = -1;
     std::unordered_map<int, Entry> sockets_;
     ProxyTunnelMap tunnel_map_;
     SafaiaTargetPolicy safaia_policy_{};
+    TracySocketPolicy tracy_policy_{};
 };
 
 inline std::shared_ptr<SocketTable> GetOrCreateSocketTable(const ThunkTable& thunks) {

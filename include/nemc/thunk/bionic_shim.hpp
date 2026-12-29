@@ -6,6 +6,7 @@
 #include "nemc/common/launch_mode.hpp"
 #include "nemc/common/mock_proxy_config.hpp"
 #include "nemc/common/runtime_paths.hpp"
+#include "nemc/common/tracy_config.hpp"
 #include "nemc/common/types.hpp"
 #include "nemc/mem/fastmem_arena.hpp"
 #include "nemc/thunk/thunk_table.hpp"
@@ -135,6 +136,9 @@ void SetBionicSafaiaTarget(ThunkTable& thunks,
                            std::uint16_t port,
                            bool enable_loopback_ipc,
                            bool allow_lan = false);
+
+// Configures Tracy Profiler guest env vars and host-side socket policy (works across all launch modes).
+void SetBionicTracyConfig(ThunkTable& thunks, const TracyConfig& config);
 
 // Exports trusted Windows ROOT store certificates (or host CA bundle) to a PEM file for Guest TLS.
 [[nodiscard]] Result<std::size_t> ExportWindowsRootCaBundle(const std::filesystem::path& dest_pem);

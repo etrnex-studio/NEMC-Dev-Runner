@@ -267,6 +267,7 @@ Result<DryLoadSummary> RuntimeEngine::PrepareAndLoad(const EngineOptions& opts) 
     if (auto th_res = thunks_->Initialize(); !th_res) return Result<DryLoadSummary>::Err(th_res.error());
     thunk::RegisterBionicShims(*thunks_);
     thunk::SetBionicNetMode(*thunks_, opts.launch_mode);
+    thunk::SetBionicTracyConfig(*thunks_, opts.tracy);
     if (opts.enable_safaia_loopback || !opts.safaia_host.empty()) {
         thunk::SetBionicSafaiaTarget(
             *thunks_, opts.safaia_host, opts.safaia_port, opts.enable_safaia_loopback, opts.safaia_allow_lan);

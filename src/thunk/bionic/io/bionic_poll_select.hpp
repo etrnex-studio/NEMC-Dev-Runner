@@ -136,32 +136,85 @@ inline void RegisterPollAndSelectThunks(const std::shared_ptr<BionicContext>& ct
         }
 
         bool has_any_sock = false;
-        for (const auto& p : fds) if (socks->Has(p.fd)) { has_any_sock = true; break; }
+        bool has_non_sock = false;
+        std::size_t valid_sock_count = 0;
+        for (const auto& p : fds) {
+            if (p.fd < 0) continue;
+            if (socks->Has(p.fd)) {
+                has_any_sock = true;
+                ++valid_sock_count;
+            } else {
+                has_non_sock = true;
+            }
+        }
+        const bool all_valid_are_socks = !has_non_sock && valid_sock_count > 0U;
         const std::int64_t wait_ms = (timeout_ms < 0)
             ? (has_any_sock ? 1000LL : 25LL)
             : std::min<std::int64_t>(timeout_ms, 10000LL);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
         int ready = 0;
 
-        for (;;) {
-            bool any_sock = false;
-            for (auto& p : fds) {
-                p.revents = 0;
-                if (socks->Has(p.fd)) {
-                    any_sock = true;
-                    p.revents = socks->PollStatus(p.fd, p.events);
-                    if (p.revents != 0) ++ready;
-                } else if ((p.events & 1) != 0 && hub->IsPipeReadable(p.fd)) {
-                    p.revents = 1; // POLLIN
-                    ++ready;
+        bool used_blocking_select = false;
+        if (all_valid_are_socks && valid_sock_count > 0U && valid_sock_count <= 64U) {
+            used_blocking_select = true;
+            std::array<int, 64> sfds{};
+            std::array<std::int16_t, 64> sev{};
+            std::array<std::int16_t, 64> srev{};
+            std::array<std::size_t, 64> map_idx{};
+            std::size_t n_socks = 0;
+            for (std::size_t i = 0; i < nfds; ++i) {
+                fds[i].revents = 0;
+                if (fds[i].fd >= 0) {
+                    sfds[n_socks] = fds[i].fd;
+                    sev[n_socks] = fds[i].events;
+                    map_idx[n_socks] = i;
+                    ++n_socks;
                 }
             }
-            if (ready > 0 || timeout_ms == 0 || IsThreadStopRequested(*ctx)) break;
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) break;
-            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-            const auto slice = any_sock ? std::chrono::milliseconds(2) : std::chrono::milliseconds(25);
-            std::this_thread::sleep_for(std::min<std::chrono::milliseconds>(rem, slice));
+            for (;;) {
+                std::uint32_t slice_ms = 0U;
+                if (timeout_ms != 0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now < deadline) {
+                        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                        slice_ms = static_cast<std::uint32_t>(std::clamp<std::int64_t>(rem, 1LL, 50LL));
+                    }
+                }
+                ready = socks->PollSocketsBlocking(sfds.data(), sev.data(), srev.data(), n_socks, slice_ms);
+                if (ready < 0) {
+                    ready = 0;
+                    used_blocking_select = false;
+                    break;
+                }
+                if (ready > 0) {
+                    for (std::size_t k = 0; k < n_socks; ++k) fds[map_idx[k]].revents = srev[k];
+                    break;
+                }
+                if (timeout_ms == 0 || IsThreadStopRequested(*ctx) || socks->IsShutdownRequested()) break;
+                if (std::chrono::steady_clock::now() >= deadline) break;
+            }
+        }
+        if (!used_blocking_select) {
+            for (;;) {
+                bool any_sock = false;
+                for (auto& p : fds) {
+                    p.revents = 0;
+                    if (socks->Has(p.fd)) {
+                        any_sock = true;
+                        p.revents = socks->PollStatus(p.fd, p.events);
+                        if (p.revents != 0) ++ready;
+                    } else if ((p.events & 1) != 0 && hub->IsPipeReadable(p.fd)) {
+                        p.revents = 1; // POLLIN
+                        ++ready;
+                    }
+                }
+                if (ready > 0 || timeout_ms == 0 || IsThreadStopRequested(*ctx)) break;
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) break;
+                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+                const auto slice = any_sock ? std::chrono::milliseconds(2) : std::chrono::milliseconds(25);
+                std::this_thread::sleep_for(std::min<std::chrono::milliseconds>(rem, slice));
+            }
         }
 
         if (nfds > 0) (void)ctx->arena.WriteBytes(fds_va, fds.data(), nfds * sizeof(GuestPollFd));

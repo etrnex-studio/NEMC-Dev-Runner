@@ -7,6 +7,7 @@
 #include "nemc/common/log.hpp"
 #include "nemc/common/mock_proxy_config.hpp"
 #include "thunk/bionic/net/bionic_socket_platform.hpp"
+#include "thunk/bionic/net/tracy/bionic_tracy_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -147,6 +148,8 @@ inline std::int64_t SendToPolicyNativeSocket(NativeSocket s,
                                              LaunchMode mode,
                                              const MockProxyConfig& cfg,
                                              const SafaiaTargetPolicy& safaia,
+                                             const TracySocketPolicy& tracy,
+                                             int sock_type,
                                              const void* buf,
                                              std::size_t len,
                                              const std::uint8_t* sa,
@@ -160,7 +163,13 @@ inline std::int64_t SendToPolicyNativeSocket(NativeSocket s,
     const std::uint8_t* ip = nullptr;
     std::uint16_t port = 0;
     if (!BuildHostSockAddr(linux_af, sa, sa_len, ss, slen, ip, port)) { out_errno = 97; return -1; }
-    if (!IsAllowedPolicyTarget(mode, cfg, safaia, linux_af, ip, port)) {
+    const bool is_tracy_bcast = (sock_type == 2 && IsTracyBroadcastTarget(linux_af, ip, port));
+    if (is_tracy_bcast && !(tracy.enabled && tracy.allow_lan)) {
+        out_errno = 13; // EACCES
+        return -1;
+    }
+    const bool tracy_bcast_ok = is_tracy_bcast && tracy.enabled && tracy.allow_lan;
+    if (!tracy_bcast_ok && !IsAllowedPolicyTarget(mode, cfg, safaia, linux_af, ip, port)) {
         log::Warn("BionicNet", "Fail-Closed blocked sendto to disallowed endpoint port=" + std::to_string(port));
         out_errno = 13; // EACCES
         return -1;
@@ -175,7 +184,8 @@ inline std::int64_t SendToPolicyNativeSocket(NativeSocket s,
 inline NativeSocket AcceptLoopbackNativeSocket(NativeSocket listen_sock,
                                                bool nonblock,
                                                sockaddr_storage& out_peer,
-                                               int& out_errno) noexcept {
+                                               int& out_errno,
+                                               bool allow_private_lan = false) noexcept {
     socklen_t peer_len = sizeof(out_peer);
     std::memset(&out_peer, 0, sizeof(out_peer));
     NativeSocket cli = ::accept(listen_sock, reinterpret_cast<sockaddr*>(&out_peer), &peer_len);
@@ -183,7 +193,10 @@ inline NativeSocket AcceptLoopbackNativeSocket(NativeSocket listen_sock,
         out_errno = TranslateSockErr(LastHostSockErr());
         return kInvalidNativeSocket;
     }
-    if (!IsLoopbackNativePeer(out_peer)) {
+    const bool peer_ok = allow_private_lan
+        ? IsLoopbackOrPrivateLanNativePeer(out_peer)
+        : IsLoopbackNativePeer(out_peer);
+    if (!peer_ok) {
         CloseNativeSocket(cli);
         out_errno = 13; // EACCES
         return kInvalidNativeSocket;

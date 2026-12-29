@@ -275,7 +275,8 @@ ThreadQosTier ClassifyGuestThreadTier(std::string_view thread_name) noexcept {
         ContainsIgnoreCase(thread_name, "mixer") ||
         ContainsIgnoreCase(thread_name, "watchdog") ||
         ContainsIgnoreCase(thread_name, "jitcompile") ||
-        ContainsIgnoreCase(thread_name, "persist")) {
+        ContainsIgnoreCase(thread_name, "persist") ||
+        ContainsIgnoreCase(thread_name, "tracy")) {
         return ThreadQosTier::BackgroundUtility;
     }
     return ThreadQosTier::NormalWorker;

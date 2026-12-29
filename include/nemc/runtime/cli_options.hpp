@@ -6,6 +6,7 @@
 #include "nemc/common/atomic_file.hpp"
 #include "nemc/common/launch_mode.hpp"
 #include "nemc/common/mock_proxy_config.hpp"
+#include "nemc/common/tracy_config.hpp"
 #include "nemc/common/types.hpp"
 #include "nemc/runtime/engine.hpp"
 
@@ -154,6 +155,17 @@ namespace detail {
         } else if (arg == "--safaia") {
             opts.enable_safaia_loopback = true;
             if (i + 1 < args.size() && !args[i + 1].empty() && args[i + 1][0] != '-') raw_safaia = std::string(args[++i]);
+        } else if (arg == "--tracy" || arg.starts_with("--tracy=")) {
+            std::string_view spec;
+            if (arg.starts_with("--tracy=")) {
+                spec = arg.substr(8U);
+                if (spec.empty()) return Result<ParsedCliCommand>::Err("Empty value for --tracy=");
+            } else if (i + 1 < args.size() && IsLikelyTracySpecToken(args[i + 1])) {
+                spec = args[++i];
+            }
+            auto tc = ParseTracySpec(spec);
+            if (!tc) return Result<ParsedCliCommand>::Err(tc.error());
+            opts.tracy = std::move(tc.value());
         } else if (arg == "--lobby-fps-cap") {
             auto v = need_val(); std::uint64_t cap = 0;
             if (!v || !ParseUint64Strict(v.value(), cap) || cap > 1000ULL) {
@@ -244,11 +256,14 @@ namespace detail {
             if (!v || !ParseUint64Strict(v.value(), tm)) return Result<ParsedCliCommand>::Err("Invalid --timeout-ms");
             opts.timeout_ms = tm;
             timeout_explicit = true;
+        } else if (opts.apk_path.empty() && !arg.empty() && arg[0] != '-') {
+            opts.apk_path = Utf8ToHostPath(arg);
         } else {
             return Result<ParsedCliCommand>::Err("Unknown flag: " + std::string(arg));
         }
     }
 
+    if (opts.apk_path.empty()) return Result<ParsedCliCommand>::Err("Missing APK path");
     if (auto v = ValidateProfileFlags(opts); !v) return Result<ParsedCliCommand>::Err(v.error());
     if (!opts.mod_paths.empty()) {
         opts.plain_py_loader = true;
@@ -324,6 +339,15 @@ namespace detail {
             return Result<ParsedCliCommand>::Err("Missing APK path for subcommand '" + std::string(first) + "'");
         }
         if (detail::IsHelpFlag(args[2])) return Result<ParsedCliCommand>::Ok(ParsedCliCommand{.command = CliCommand::Help});
+        if (first == "run") {
+            if (args[2] == "--tracy" || args[2].starts_with("--tracy=")) {
+                return detail::ParseRunSubcommand({}, args, 2, env_ca_cert);
+            }
+            if (args[2].empty() || args[2][0] == '-') {
+                return Result<ParsedCliCommand>::Err("Missing APK path before flag: " + std::string(args[2]));
+            }
+            return detail::ParseRunSubcommand(args[2], args, 3, env_ca_cert);
+        }
         if (args[2].empty() || args[2][0] == '-') {
             return Result<ParsedCliCommand>::Err("Missing APK path before flag: " + std::string(args[2]));
         }
@@ -339,8 +363,10 @@ namespace detail {
             return Result<ParsedCliCommand>::Ok(std::move(out));
         }
         if (first == "load") return detail::ParseStorageSubcommand(CliCommand::Load, args, 3, false);
-        if (first == "boot-probe") return detail::ParseStorageSubcommand(CliCommand::BootProbe, args, 3, true);
-        return detail::ParseRunSubcommand(args[2], args, 3, env_ca_cert);
+        return detail::ParseStorageSubcommand(CliCommand::BootProbe, args, 3, true);
+    }
+    if (first == "--tracy" || first.starts_with("--tracy=")) {
+        return detail::ParseRunSubcommand({}, args, 1, env_ca_cert);
     }
     if (first[0] == '-') return Result<ParsedCliCommand>::Err("Unknown flag: " + std::string(first));
     return detail::ParseRunSubcommand(first, args, 2, env_ca_cert);

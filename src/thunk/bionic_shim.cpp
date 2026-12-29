@@ -344,6 +344,42 @@ void SetBionicSafaiaTarget(ThunkTable& thunks,
     socks->SetSafaiaPolicy(host, port, enable_loopback_ipc, eff_allow_lan);
 }
 
+void SetBionicTracyConfig(ThunkTable& thunks, const TracyConfig& config) {
+    auto ctx = GetOrCreateContext(thunks);
+    TracyConfig eff{};
+    if (config.enabled) {
+        if (auto v = ValidateTracyConfig(config); v) {
+            eff = config;
+        } else {
+            log::Warn("Tracy", "Fail-Closed rejected invalid TracyConfig: " + v.error());
+        }
+    }
+    auto socks = bionic::detail::GetOrCreateSocketTable(thunks);
+    socks->SetTracyPolicy(eff);
+
+    std::lock_guard<std::mutex> env_lk(ctx->env_mu);
+    ctx->env_vars["TRACY_NO_SYS_TRACE"] = "1";
+    ctx->env_guest_ptrs.erase("TRACY_NO_SYS_TRACE");
+    for (const char* k : {"TRACY_PORT", "TRACY_ONLY_LOCALHOST", "TRACY_ONLY_IPV4"}) {
+        ctx->env_vars.erase(k);
+        ctx->env_guest_ptrs.erase(k);
+    }
+    if (eff.enabled) {
+        if (eff.port != kDefaultTracyPort) {
+            const auto pol = socks->SnapshotTracyPolicy();
+            const std::uint16_t chosen = bionic::detail::SelectAvailableTracyPort(pol);
+            ctx->env_vars["TRACY_PORT"] = std::to_string(chosen);
+        }
+        if (!eff.allow_lan) {
+            ctx->env_vars["TRACY_ONLY_LOCALHOST"] = "1";
+            if (!eff.IsIpv6Bind()) ctx->env_vars["TRACY_ONLY_IPV4"] = "1";
+        } else if (!eff.IsIpv6Bind()) {
+            ctx->env_vars["TRACY_ONLY_IPV4"] = "1";
+        }
+    }
+    if (ctx->data.initialized) ctx->SyncEnvironArrayLocked();
+}
+
 Result<std::size_t> ExportWindowsRootCaBundle(const std::filesystem::path& dest_pem) {
     return bionic::detail::ExportHostRootCaBundlePem(dest_pem);
 }

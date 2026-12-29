@@ -84,6 +84,7 @@ NEMC-Dev-Runner/
 │  │                              mod_pack_scanner.hpp（本地模组行为包/资源包扫描、JSONC manifest 解析与 UUID 去重）、
 │  │                              process_memory.hpp（跨平台进程内存 WorkingSet/Peak/PrivateBytes 遥测）、
 │  │                              launch_mode.hpp（LaunchMode[Direct/SkipLobby/Proxy]/CocosSurfaceMode/WorldType 与看门狗裕量）、
+│  │                              tracy_config.hpp（TracyConfig CLI 解析与回环/私网 LAN Fail-Closed 端口窗口校验）、
 │  │                              world_config.hpp（零依赖 JSON/JSONC 世界创建配置解析与告警回退默认 SSOT）、
 │  │                              guest_callback.hpp（IGuestCallbackInvoker）、
 │  │                              guest_thread.hpp（IGuestThreadSpawner）、asset_provider.hpp（IAssetProvider）、
@@ -93,7 +94,7 @@ NEMC-Dev-Runner/
 │  │                              apk_asset_store.hpp（mmap + 512 MiB LRU + 后台预热 + SetSilentAudio）
 │  ├─ thunk/                      L2：thunk_table.hpp（32B FastThunkSlot、SVC 桩池与 W^X RX 内联 ARM64 池）、
 │  │                              gl_shadow_state.hpp（4 KiB PIC GL 状态影页 POD，锚定 tpidr_el0+0x180）、
-│  │                              bionic_shim.hpp（含 SetBionicNetMode 三模式策略、SetBionicSafaiaTarget、SetBionicVirtualMounts 与 ExportWindowsRootCaBundle）、android_ndk_shim.hpp、
+│  │                              bionic_shim.hpp（含 SetBionicNetMode 三模式策略、SetBionicSafaiaTarget、SetBionicTracyConfig、SetBionicVirtualMounts 与 ExportWindowsRootCaBundle）、android_ndk_shim.hpp、
 │  │                              textbox_state.hpp（复用 L0 utf_codec 的 UTF-16 代理对感知文本框状态机）、
 │  │                              font_rasterizer.hpp（IFontRasterizer DirectWrite 灰度/GDI/无头字形光栅器）、
 │  │                              graphics_backend.hpp（IGraphicsBackend、着色器缓存、指针捕获、按需 IME 开关、大厅限频与字体 Mipmap）、
@@ -132,6 +133,7 @@ NEMC-Dev-Runner/
 │  │  │  │  │                     bionic_proxy_tunnel.hpp（Fail-Closed 本地代理 CONNECT 隧道）、
 │  │  │  │  │                     bionic_safaia_policy.hpp（回环 Safaia IPC 策略与隔离校验）、
 │  │  │  │  │                     bionic_socket_platform.hpp、bionic_socket_table.hpp、bionic_sysprop.hpp
+│  │  │  │  ├─ tracy/             bionic_tracy_policy.hpp（Tracy TCP 端口窗口单槽监听与 LAN UDP 8086 Fail-Closed 策略）
 │  │  │  │  └─ tls/               bionic_win_ca.hpp（Windows 系统 ROOT CA 证书束 PEM 导出）
 │  │  │  └─ sys/                  bionic_sys.cpp（含真实 AArch64 setjmp/longjmp 寄存器上下文保存恢复）、bionic_math_zlib.cpp、bionic_cxa.hpp、bionic_dl.hpp、
 │  │  │     │                     bionic_syscall.hpp（统一防溢出可中断休眠）、bionic_time.hpp、bionic_zlib_codec.hpp、bionic_zlib_stream.hpp
@@ -199,7 +201,7 @@ NEMC-Dev-Runner/
 
 - **共享缓存与实例配置解耦**：`--cache <dir>` 仅保存只读/派生共享产物（`apks/<stem>_<crc8>/lib/arm64-v8a/*.so`、`vanilla.mcp` 硬链接源、`shader_cache/`、`jit_cache/` 默认启用且可用 `--no-jit-cache` 关闭）；可写用户数据按实例严格隔离至 `--data-dir <dir>`、`--profile <name>`（默认 `<cache>/profiles/default`）或退出自动清理的 `--ephemeral` 临时沙箱。每个配置目录通过 `<profile>/profile.json` 原子持久化固定 `device_seed`，迁移或重命名目录不改变设备身份；`SharedPreferences` 原子落盘于 `<profile>/shared_prefs/*.json`。
 - **零宿主机盘符泄漏**：所有 Guest 可见边界（`MainActivityBridge`、`AppPlatform`、`java/io/File`、`realpath` 与 `nativeJsCall` Python `execfile` 参数）一律只传递纯 Android Linux POSIX 虚拟路径（`/data/user/0/com.netease.x19/files`、`/storage/emulated/0/Android/data/com.netease.x19/files`、`.../obb/...`、`.../cache`、`/data/local/tmp`），由 `bionic_path_resolver.hpp` 的单一真源最长前缀挂载表在 `SandboxFs` 内部转换为受限宿主机路径并严守 `..` 越界拒绝。
-- **关键运行开关**：支持省略 `run` 子命令直传 `<apk>` 且默认 `direct` 模式 + 1280×720 交互窗口（`--headless` 切换为 3 帧 / 8000 ms 无头 CI）；支持 `--mode <direct|proxy|skip-lobby>`、`--skip-lobby`（等价 `skip-lobby`）、`--world [name_or_id]` / `--new-world [name]`（未显式指定模式时自动切离线 `skip-lobby`，同名或同目录 ID 存档优先重进）、`--world-config <file|json>`（JSON/JSONC 文件或内联对象自定义世界创建参数，非法/未知字段告警并安全回退）、`--mod <path>`（可重复，零拷贝只读挂载本地模组包，隐式启用 `--plain-py` 并在未指定模式/世界时默认离线进档与纯离线暂停菜单模组设置）、`--proxy [host:port]` 自动切换 `proxy` 模式（默认 `127.0.0.1:18888`，未传 `--ca-cert` 时依次读取 `NEMC_CA_CERT` 或从本地代理自动发现 `/ca.crt`）、`--allow-lan`、`--safaia [host:port]`（全模式可选回环 Safaia 调试 IPC）、`--plain-py`（首次进档原生加载明文 `.py` 行为包）、`--no-watermark`（全模式可选隐藏开发水印），以及 `--data-dir <dir>`、`--profile <name>`、`--ephemeral`、`--no-jit-cache`、`--no-native-interpose`（禁用宿主原生 x64 插桩与 `libminecraftpe.so` 8 字节序言热补丁，一键回退至纯 Guest ARM64 执行排障）、`--no-font-mipmaps`、`--no-audio`、`--lobby-fps-cap <N>`、`--ingame-ui` 与 `--show-update-ui`。
+- **关键运行开关**：支持省略 `run` 子命令直传 `<apk>` 且默认 `direct` 模式 + 1280×720 交互窗口（`--headless` 切换为 3 帧 / 8000 ms 无头 CI）；支持 `--mode <direct|proxy|skip-lobby>`、`--skip-lobby`（等价 `skip-lobby`）、`--world [name_or_id]` / `--new-world [name]`（未显式指定模式时自动切离线 `skip-lobby`，同名或同目录 ID 存档优先重进）、`--world-config <file|json>`（JSON/JSONC 文件或内联对象自定义世界创建参数，非法/未知字段告警并安全回退）、`--mod <path>`（可重复，零拷贝只读挂载本地模组包，隐式启用 `--plain-py` 并在未指定模式/世界时默认离线进档与纯离线暂停菜单模组设置）、`--proxy [host:port]` 自动切换 `proxy` 模式（默认 `127.0.0.1:18888`，未传 `--ca-cert` 时依次读取 `NEMC_CA_CERT` 或从本地代理自动发现 `/ca.crt`）、`--allow-lan`、`--safaia [host:port]`（全模式可选回环 Safaia 调试 IPC）、`--tracy [port|addr[:port]|lan]`（全模式 Fail-Closed 原生 Tracy Profiler 端口窗口监听与 LAN 广播策略）、`--plain-py`（首次进档原生加载明文 `.py` 行为包）、`--no-watermark`（全模式可选隐藏开发水印），以及 `--data-dir <dir>`、`--profile <name>`、`--ephemeral`、`--no-jit-cache`、`--no-native-interpose`（禁用宿主原生 x64 插桩与 `libminecraftpe.so` 8 字节序言热补丁，一键回退至纯 Guest ARM64 执行排障）、`--no-font-mipmaps`、`--no-audio`、`--lobby-fps-cap <N>`、`--ingame-ui` 与 `--show-update-ui`。
 
 ### 3.2 目录拆分与头文件隐私规则
 

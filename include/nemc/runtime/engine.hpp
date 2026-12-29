@@ -11,6 +11,7 @@
 #include "nemc/common/mock_proxy_config.hpp"
 #include "nemc/common/process_memory.hpp"
 #include "nemc/common/runtime_paths.hpp"
+#include "nemc/common/tracy_config.hpp"
 #include "nemc/common/types.hpp"
 #include "nemc/common/world_config.hpp"
 #include "nemc/elf/linker.hpp"
@@ -62,6 +63,7 @@ struct EngineOptions {
     std::string safaia_target;
     std::string safaia_host;
     std::uint16_t safaia_port = 0;
+    TracyConfig tracy{};
     WorldType world_type = WorldType::Flat;
     std::string world_config_spec;
     WorldCreationConfig world_config{};

@@ -42,6 +42,7 @@ inline void PrintUsage() {
         << "    --mod <path>                                  Mount local mod pack dir read-only (repeatable; auto plain-py)\n"
         << "    --plain-py                                    Load plain .py behavior packs natively on 1st world entry\n"
         << "    --safaia [host:port]                          Enable loopback MCSSafaia IPC (optional target override)\n"
+        << "    --tracy [port|addr[:port]|lan]                Expose native Tracy profiler (default 127.0.0.1:8086; protocol 83)\n"
         << "    --no-watermark                                Suppress dev launcher watermark (default: vanilla ON)\n"
         << "    --ingame-ui                                   Opt in to offline Cocos2d gui_2d in-game UI in skip-lobby\n"
         << "    --no-audio                                    Silent audio mode (skip decoding audio assets)\n"

@@ -49,6 +49,7 @@ BionicContext::BionicContext(ThunkTable& table)
     env_vars["TMPDIR"] = std::string(detail::kGuestDefaultCwd);
     env_vars["ANDROID_DATA"] = "/data";
     env_vars["ANDROID_ROOT"] = "/system";
+    env_vars["TRACY_NO_SYS_TRACE"] = "1";
 }
 
 Result<void> BionicContext::EnsureDataRegion() {

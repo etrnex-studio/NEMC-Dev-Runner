@@ -44,12 +44,32 @@ inline void RegisterBionicNetThunks(const std::shared_ptr<BionicContext>& ctx) {
         static constexpr std::uint8_t kLo4[4]{127, 0, 0, 1};
         static constexpr std::uint8_t kLo6[16]{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
         const LaunchMode mode = ctx->SnapshotNetMode();
+        const SafaiaTargetPolicy safaia = socks->SnapshotSafaiaPolicy();
+        const TracySocketPolicy tracy = socks->SnapshotTracyPolicy();
+        const bool tracy_only = (mode == LaunchMode::SkipLobby && !safaia.enable_loopback_ipc && tracy.enabled);
+        if (tracy.enabled) {
+            int taf = 2, tst = 1, tpr = 6;
+            std::array<std::uint8_t, 16> tip{};
+            std::uint16_t tport = 0;
+            const int td = DecideTracyAddrInfo(tracy, tracy_only, mode, node, ParsePortNumber(service, 0U),
+                                               hint_family, hint_socktype, hint_protocol,
+                                               taf, tst, tpr, tip, tport);
+            if (td == 1) {
+                st.x[0] = static_cast<std::uint64_t>(
+                    WriteSingleGuestAddrInfo(*ctx, taf, tst, tpr, tip.data(), tport, out_res_va));
+                return;
+            }
+            if (td < 0) {
+                socks->BackoffFailClosedRetry(ctx->thunks.thread_spawner());
+                st.x[0] = static_cast<std::uint64_t>(-2LL);
+                return;
+            }
+        }
         if (mode == LaunchMode::Direct) {
             st.x[0] = static_cast<std::uint64_t>(
                 ResolveDirectOsAddrInfo(*ctx, node, service, st.x[2], out_res_va));
             return;
         }
-        const SafaiaTargetPolicy safaia = socks->SnapshotSafaiaPolicy();
         if (mode == LaunchMode::SkipLobby) {
             if (!safaia.enable_loopback_ipc) {
                 socks->BackoffFailClosedRetry(ctx->thunks.thread_spawner());
@@ -128,16 +148,25 @@ inline void RegisterBionicNetThunks(const std::shared_ptr<BionicContext>& ctx) {
     (void)t.Register("socket", "libc.so", [ctx, socks](GuestCpuState& st) {
         const LaunchMode mode = ctx->SnapshotNetMode();
         const MockProxyConfig cfg = ctx->SnapshotMockProxyConfig();
-        const bool allowed = (mode == LaunchMode::Direct) ||
+        const int domain = static_cast<int>(st.x[0]);
+        const int type = static_cast<int>(st.x[1]);
+        const int base_type = type & 0xFF;
+        const bool general_allowed = (mode == LaunchMode::Direct) ||
             (mode == LaunchMode::Proxy && cfg.enabled && ValidateMockProxyConfig(cfg).ok()) ||
             (mode == LaunchMode::SkipLobby && socks->IsLoopbackIpcEnabled());
-        if (!allowed) {
-            ctx->SetGuestErrno(st, 97); // EAFNOSUPPORT
-            st.x[0] = static_cast<std::uint64_t>(-1LL);
-            return;
+        if (!general_allowed) {
+            const TracySocketPolicy tracy = socks->SnapshotTracyPolicy();
+            const bool af_ok = (domain == 2 || domain == 10);
+            const bool tracy_ok = tracy.enabled && af_ok &&
+                (base_type == 1 || (base_type == 2 && tracy.allow_lan));
+            if (!tracy_ok) {
+                ctx->SetGuestErrno(st, (tracy.enabled && af_ok && base_type == 2) ? 13 : 97);
+                st.x[0] = static_cast<std::uint64_t>(-1LL);
+                return;
+            }
         }
         int err = 97;
-        const int fd = socks->Create(static_cast<int>(st.x[0]), static_cast<int>(st.x[1]), static_cast<int>(st.x[2]), err);
+        const int fd = socks->Create(domain, type, static_cast<int>(st.x[2]), err);
         if (fd < 0) { ctx->SetGuestErrno(st, err); st.x[0] = static_cast<std::uint64_t>(-1LL); return; }
         st.x[0] = static_cast<std::uint64_t>(fd);
     }, false);
@@ -183,6 +212,17 @@ inline void RegisterBionicNetThunks(const std::shared_ptr<BionicContext>& ctx) {
             // SOL_SOCKET, SO_REUSEADDR(2) / SO_KEEPALIVE(9).
             int v = 0; (void)ctx->arena.ReadBytes(st.x[3], &v, 4);
             (void)socks->SetBoolOpt(fd, SOL_SOCKET, opt == 2 ? SO_REUSEADDR : SO_KEEPALIVE, v, err);
+        } else if (level == 41 && opt == 26 && st.x[3] != 0 && ctx->arena.Contains(st.x[3], 4)) {
+            // IPPROTO_IPV6(41), IPV6_V6ONLY(26): dual-stack listener compatibility on WinSock2.
+            int v = 0; (void)ctx->arena.ReadBytes(st.x[3], &v, 4);
+            (void)socks->SetBoolOpt(fd, IPPROTO_IPV6, IPV6_V6ONLY, v, err);
+        } else if (level == 1 && opt == 6 && st.x[3] != 0 && ctx->arena.Contains(st.x[3], 4)) {
+            // SOL_SOCKET(1), SO_BROADCAST(6): forward strictly when Tracy LAN broadcast is enabled.
+            const TracySocketPolicy tracy = socks->SnapshotTracyPolicy();
+            if (tracy.enabled && tracy.allow_lan) {
+                int v = 0; (void)ctx->arena.ReadBytes(st.x[3], &v, 4);
+                (void)socks->SetBoolOpt(fd, SOL_SOCKET, SO_BROADCAST, v, err);
+            }
         }
         st.x[0] = 0;
     }, false);

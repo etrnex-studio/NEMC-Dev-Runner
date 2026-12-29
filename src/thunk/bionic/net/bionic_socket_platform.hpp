@@ -126,6 +126,21 @@ inline bool IsLoopbackIpv6(const std::uint8_t* ip) noexcept {
     return ip[15] == 1U;
 }
 
+inline bool IsIpv4MappedIpv6(const std::uint8_t* ip6) noexcept {
+    if (!ip6) return false;
+    for (int i = 0; i < 10; ++i) if (ip6[i] != 0U) return false;
+    return ip6[10] == 0xFFU && ip6[11] == 0xFFU;
+}
+
+inline bool IsPrivateLanIpv4Bytes(const std::uint8_t* ip) noexcept {
+    if (!ip) return false;
+    if (ip[0] == 10U) return true;
+    if (ip[0] == 172U && ip[1] >= 16U && ip[1] <= 31U) return true;
+    if (ip[0] == 192U && ip[1] == 168U) return true;
+    if (ip[0] == 169U && ip[1] == 254U) return true;
+    return false;
+}
+
 inline bool IsLoopbackNativePeer(const sockaddr_storage& ss) noexcept {
     if (ss.ss_family == AF_INET) {
         const auto* s4 = reinterpret_cast<const sockaddr_in*>(&ss);
@@ -134,7 +149,26 @@ inline bool IsLoopbackNativePeer(const sockaddr_storage& ss) noexcept {
     }
     if (ss.ss_family == AF_INET6) {
         const auto* s6 = reinterpret_cast<const sockaddr_in6*>(&ss);
-        return IsLoopbackIpv6(s6->sin6_addr.s6_addr);
+        if (IsLoopbackIpv6(s6->sin6_addr.s6_addr)) return true;
+        return IsIpv4MappedIpv6(s6->sin6_addr.s6_addr) && s6->sin6_addr.s6_addr[12] == 127U;
+    }
+    return false;
+}
+
+inline bool IsLoopbackOrPrivateLanNativePeer(const sockaddr_storage& ss) noexcept {
+    if (IsLoopbackNativePeer(ss)) return true;
+    if (ss.ss_family == AF_INET) {
+        const auto* s4 = reinterpret_cast<const sockaddr_in*>(&ss);
+        std::uint8_t ip[4]{};
+        std::memcpy(ip, &s4->sin_addr, 4);
+        return IsPrivateLanIpv4Bytes(ip);
+    }
+    if (ss.ss_family == AF_INET6) {
+        const auto* s6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+        const std::uint8_t* b = s6->sin6_addr.s6_addr;
+        if (IsIpv4MappedIpv6(b)) return b[12] == 127U || IsPrivateLanIpv4Bytes(b + 12);
+        if ((b[0] & 0xFEU) == 0xFCU) return true;                          // ULA fc00::/7
+        if (b[0] == 0xFEU && (b[1] & 0xC0U) == 0x80U) return true;         // Link-local fe80::/10
     }
     return false;
 }
@@ -225,64 +259,91 @@ inline int ConnectDirectOsNativeSocket(NativeSocket s,
     return -1;
 }
 
+struct PollNativeSocketReq {
+    NativeSocket sock = kInvalidNativeSocket;
+    std::int16_t events = 0;
+    std::int16_t revents = 0;
+    bool is_stream = true;
+    bool is_listening = false;
+};
+
+inline int PollNativeSocketsBlocking(PollNativeSocketReq* reqs,
+                                     std::size_t count,
+                                     std::uint32_t wait_ms) noexcept {
+    if (!reqs || count == 0U) return 0;
+    fd_set rfds, wfds, efds;
+    FD_ZERO(&rfds); FD_ZERO(&wfds); FD_ZERO(&efds);
+    int ready = 0;
+    std::size_t valid_count = 0;
+#ifndef _WIN32
+    NativeSocket max_s = -1;
+#endif
+    for (std::size_t i = 0; i < count; ++i) {
+        reqs[i].revents = 0;
+        if (reqs[i].sock == kInvalidNativeSocket) { reqs[i].revents = 0x20; ++ready; continue; }
+#ifndef _WIN32
+        if (reqs[i].sock < 0 || reqs[i].sock >= FD_SETSIZE) return -1;
+#endif
+        const bool want_in = (reqs[i].events & (0x001 | 0x040)) != 0;
+        const bool want_rdhup = (reqs[i].events & 0x2000) != 0;
+        const bool want_out = (reqs[i].events & (0x004 | 0x100)) != 0;
+        if (want_in || want_rdhup) FD_SET(reqs[i].sock, &rfds);
+        if (want_out) FD_SET(reqs[i].sock, &wfds);
+        FD_SET(reqs[i].sock, &efds);
+        ++valid_count;
+#ifndef _WIN32
+        if (reqs[i].sock > max_s) max_s = reqs[i].sock;
+#endif
+    }
+    if (ready > 0 || valid_count == 0U) return ready;
+    timeval tv{static_cast<long>(wait_ms / 1000U), static_cast<long>((wait_ms % 1000U) * 1000U)};
+#ifdef _WIN32
+    const int rc = ::select(0, &rfds, &wfds, &efds, &tv);
+#else
+    const int rc = ::select(max_s + 1, &rfds, &wfds, &efds, &tv);
+#endif
+    if (rc <= 0) return 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const NativeSocket s = reqs[i].sock;
+        if (s == kInvalidNativeSocket) continue;
+        const bool want_in = (reqs[i].events & (0x001 | 0x040)) != 0;
+        const bool want_rdhup = (reqs[i].events & 0x2000) != 0;
+        const bool want_out = (reqs[i].events & (0x004 | 0x100)) != 0;
+        std::int16_t rev = 0;
+        if ((want_in || want_rdhup) && FD_ISSET(s, &rfds)) {
+            if (reqs[i].is_stream && !reqs[i].is_listening) {
+                char peek = 0;
+                const int prc = static_cast<int>(::recv(s, &peek, 1, MSG_PEEK));
+                if (prc > 0) { if (want_in) rev |= 0x001; }
+                else if (prc == 0) { if (want_in) rev |= 0x001; if (want_rdhup) rev |= 0x2000; }
+                else {
+                    const int err = LastHostSockErr();
+#ifdef _WIN32
+                    if (err == WSAEMSGSIZE) { if (want_in) rev |= 0x001; }
+                    else if (err != WSAEWOULDBLOCK) { rev |= 0x018; if (want_in) rev |= 0x001; if (want_rdhup) rev |= 0x2000; }
+#else
+                    if (err != EAGAIN && err != EWOULDBLOCK) { rev |= 0x018; if (want_in) rev |= 0x001; if (want_rdhup) rev |= 0x2000; }
+#endif
+                }
+            } else if (want_in) {
+                rev |= 0x001;
+            }
+        }
+        if (want_out && FD_ISSET(s, &wfds)) rev |= 0x004;
+        if (FD_ISSET(s, &efds)) { rev |= 0x008; if (want_out) rev |= 0x004; }
+        reqs[i].revents = rev;
+        if (rev != 0) ++ready;
+    }
+    return ready;
+}
+
 inline std::int16_t PollNativeSocketStatus(NativeSocket s,
                                            std::int16_t req_events,
                                            bool is_stream = true,
                                            bool is_listening = false) noexcept {
-    if (s == kInvalidNativeSocket) return 0x20; // POLLNVAL
-    fd_set rfds, wfds, efds;
-    FD_ZERO(&rfds); FD_ZERO(&wfds); FD_ZERO(&efds);
-    const bool want_in = (req_events & (0x001 | 0x040)) != 0;   // POLLIN | POLLRDNORM
-    const bool want_rdhup = (req_events & 0x2000) != 0;         // POLLRDHUP / EPOLLRDHUP
-    const bool want_out = (req_events & (0x004 | 0x100)) != 0;  // POLLOUT | POLLWRNORM
-    if (want_in || want_rdhup) FD_SET(s, &rfds);
-    if (want_out) FD_SET(s, &wfds);
-    FD_SET(s, &efds);
-    timeval tv{0, 0};
-#ifdef _WIN32
-    const int rc = ::select(0, &rfds, &wfds, &efds, &tv);
-#else
-    const int rc = ::select(s + 1, &rfds, &wfds, &efds, &tv);
-#endif
-    if (rc <= 0) return 0;
-    std::int16_t rev = 0;
-    if ((want_in || want_rdhup) && FD_ISSET(s, &rfds)) {
-        // Listening sockets report readiness without MSG_PEEK (avoids WSAENOTCONN -> bogus POLLERR|POLLHUP).
-        if (is_stream && !is_listening) {
-            char peek = 0;
-            const int prc = static_cast<int>(::recv(s, &peek, 1, MSG_PEEK));
-            if (prc > 0) {
-                if (want_in) rev |= 0x001;
-            } else if (prc == 0) {
-                if (want_in) rev |= 0x001;
-                if (want_rdhup) rev |= 0x2000;
-            } else {
-                const int err = LastHostSockErr();
-#ifdef _WIN32
-                if (err == WSAEMSGSIZE) { if (want_in) rev |= 0x001; }
-                else if (err != WSAEWOULDBLOCK) {
-                    rev |= 0x018; // POLLERR | POLLHUP
-                    if (want_in) rev |= 0x001;
-                    if (want_rdhup) rev |= 0x2000;
-                }
-#else
-                if (err != EAGAIN && err != EWOULDBLOCK) {
-                    rev |= 0x018;
-                    if (want_in) rev |= 0x001;
-                    if (want_rdhup) rev |= 0x2000;
-                }
-#endif
-            }
-        } else if (want_in) {
-            rev |= 0x001;
-        }
-    }
-    if (want_out && FD_ISSET(s, &wfds)) rev |= 0x004;
-    if (FD_ISSET(s, &efds)) {
-        rev |= 0x008; // POLLERR (e.g. failed non-blocking connect on WinSock2)
-        if (want_out) rev |= 0x004;
-    }
-    return rev;
+    PollNativeSocketReq req{s, req_events, 0, is_stream, is_listening};
+    (void)PollNativeSocketsBlocking(&req, 1U, 0U);
+    return req.revents;
 }
 
 inline void ConvertNativeSockAddrToLinux(const sockaddr_storage& ss,

@@ -88,6 +88,7 @@ nemc-dev-runner [run] <dev.apk> [参数...]
 | `--mod <path>` | 空 | 零拷贝只读挂载本地模组目录（可重复传参；支持单包、BP/RP 子目录或 `behavior_packs/`+`resource_packs/` 结构；隐式启用 `--plain-py`，未显式指定模式/世界时自动以离线 `skip-lobby` 进入 `NEMC_Dev_World` 并启用纯离线暂停菜单「模组设置」） |
 | `--plain-py` | 关闭 | 引擎就绪时提前注入无状态明文 `.py` 导入器，使未打包的明文行为包在首次进世界时原生加载（全启动模式通用，无需重进档或热重载） |
 | `--safaia [host:port]` | 关闭 | 开启本机回环 `MCSSafaia` 调试通信（即使在 `--skip-lobby`/`--world` 离线模式下也仅放行回环端口，不外泄公网）；传入 `host:port` 时同时注入目标地址 |
+| `--tracy [port\|addr[:port]\|lan]` | 关闭 | 暴露原生 Tracy Profiler（Protocol v83，全模式含纯 `--world`/`--skip-lobby` 通用；默认回环 `127.0.0.1:8086`，支持端口 `1024..65516`、`[::1]:8086`、`0.0.0.0:8086`、`lan` 或私网 LAN/ULA IP，Fail-Closed 拒绝公网 IP 与出站 `connect`） |
 | `--no-watermark` | 关闭 | 隐藏开发版水印（默认保留官方原样水印，三种启动模式均生效） |
 | `--ingame-ui` | 关闭（`skip-lobby`） | 在离线 `skip-lobby` 模式下显式启用游戏内 Cocos2d `gui_2d` UI（默认走极速轻量离线模式，仍保留原生单按钮暂停菜单「模组设置」） |
 | `--no-audio` | 关闭 | 静音模式，跳过音频解码以减少测试开销 |
