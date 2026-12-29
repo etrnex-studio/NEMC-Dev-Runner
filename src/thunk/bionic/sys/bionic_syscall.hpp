@@ -236,7 +236,7 @@ inline void RegisterSyscallShim(const std::shared_ptr<BionicContext>& ctx,
                 st.x[0] = ResolveCurrentGuestTid(*ctx, st);
                 return;
             case 172: // SYS_getpid
-                st.x[0] = kVirtualGuestPid;
+                st.x[0] = HostProcessId();
                 return;
             case 173: // SYS_getppid
                 st.x[0] = 1;

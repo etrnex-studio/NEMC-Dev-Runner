@@ -23,8 +23,15 @@ inline void RegisterInlineTlsAndMath(ThunkTable& t) {
         (void)t.RegisterInlineArm64(sym, "libc.so", e.Code());
     };
 
-    // Constant identity/system getters (2 insns, zero traps).
-    emit_const("getpid", static_cast<std::uint16_t>(kVirtualGuestPid));
+    // Constant identity/system getters (zero traps; 32-bit MOVZ/MOVK W0 for host PID > 65535).
+    {
+        const std::uint32_t pid = HostProcessId();
+        Arm64Emitter e;
+        e.MovzW(0, static_cast<std::uint16_t>(pid & 0xFFFFU), 0);
+        e.MovkW(0, static_cast<std::uint16_t>((pid >> 16U) & 0xFFFFU), 1);
+        e.Ret();
+        (void)t.RegisterInlineArm64("getpid", "libc.so", e.Code());
+    }
     emit_const("getppid", 1);
     emit_const("getpagesize", static_cast<std::uint16_t>(kPageSize4K));
     const GuestAddr uid_va = [&] {

@@ -418,7 +418,7 @@ SyscallOutcome LinuxSyscallDispatcher::Dispatch(std::uint32_t swinum,
             return out;
         }
         case kSysGettimeofday: state.x[0] = HandleGetTimeOfDay(state); return out;
-        case kSysGetPid:       state.x[0] = kVirtualGuestPid; return out;
+        case kSysGetPid:       state.x[0] = HostProcessId(); return out;
         case kSysGetPPid:      state.x[0] = 1; return out;
         case kSysGetUid:
         case kSysGetEUid:

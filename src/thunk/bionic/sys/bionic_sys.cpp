@@ -114,8 +114,8 @@ void RegisterTimeAndIdentity(const std::shared_ptr<BionicContext>& ctx,
         st.x[0] = 0;
     }, false, 1);
 
-    // Unified virtual PID and per-thread Guest TID via IGuestThreadSpawner / TLS.
-    (void)t.RegisterFast("getpid", "libc.so", [](void*, GuestCpuState& st) { st.x[0] = kVirtualGuestPid; }, nullptr, false, 0);
+    // Real host OS PID for getpid() (distinct per process for multi-instance Tracy), virtual TIDs for gettid().
+    (void)t.RegisterFast("getpid", "libc.so", [](void*, GuestCpuState& st) { st.x[0] = HostProcessId(); }, nullptr, false, 0);
     (void)t.RegisterFast("getppid", "libc.so", [](void*, GuestCpuState& st) { st.x[0] = 1; }, nullptr, false, 0);
     (void)t.RegisterFast("gettid", "libc.so", [](void* p, GuestCpuState& st) {
         st.x[0] = detail::ResolveCurrentGuestTid(*static_cast<BionicContext*>(p), st);

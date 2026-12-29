@@ -76,7 +76,7 @@ void TestDynarmicBasicTlsAndSvc() {
 
     auto res = cpu->CallGuestFunction(code_va, stack_top, tls.value().tpidr_el0, width_stub);
     EXPECT(res.ok());
-    EXPECT(res.value() == tls.value().stack_guard + 1920ULL + nemc::kVirtualGuestPid);
+    EXPECT(res.value() == tls.value().stack_guard + 1920ULL + static_cast<std::uint64_t>(nemc::HostProcessId()));
     const auto stats = cpu->LastExecutionStats();
     EXPECT(stats.exited_cleanly && stats.thunk_calls == 1 && stats.svc_calls == 1);
 }

@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Implements OS process memory queries (Win32 K32GetProcessMemoryInfo / Linux /proc/self/status).
 #include "nemc/common/process_memory.hpp"
+#include "nemc/common/types.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
-#elif defined(__linux__)
+#else
+#include <unistd.h>
+#ifdef __linux__
 #include <fstream>
 #include <string>
+#endif
 #endif
 
 namespace nemc {
@@ -44,6 +48,15 @@ ProcessMemorySnapshot QueryProcessMemoryUsage() noexcept {
     }
 #endif
     return snap;
+}
+
+std::uint32_t HostProcessId() noexcept {
+#ifdef _WIN32
+    const auto pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+#else
+    const auto pid = static_cast<std::uint32_t>(::getpid());
+#endif
+    return (pid != 0U) ? pid : static_cast<std::uint32_t>(kVirtualGuestPid);
 }
 
 } // namespace nemc

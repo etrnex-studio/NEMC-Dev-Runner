@@ -15,6 +15,9 @@ using ThunkId   = std::uint16_t;
 inline constexpr std::uint64_t kVirtualGuestPid = 4242ULL;
 inline constexpr std::uint64_t kVirtualGuestTid = 4242ULL;
 
+// Returns the real host OS process ID (falls back to kVirtualGuestPid only if 0).
+[[nodiscard]] std::uint32_t HostProcessId() noexcept;
+
 inline constexpr std::uint64_t kPageSize4K  = 0x1000ULL;
 inline constexpr std::uint64_t kPageSize16K = 0x4000ULL;
 inline constexpr std::uint64_t kPageSize64K = 0x10000ULL;
