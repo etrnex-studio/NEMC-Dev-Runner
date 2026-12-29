@@ -3,6 +3,7 @@
 // 3-mode network boundaries (Direct/Proxy/SkipLobby), loopback 26600, and /ca.crt fetch.
 #include "test_harness.hpp"
 #include "test_net_safaia_cases.hpp"
+#include "test_net_tracy_cases.hpp"
 #include "nemc/common/device_profile.hpp"
 #include "nemc/common/launch_mode.hpp"
 #include "nemc/common/mock_proxy_config.hpp"
@@ -419,4 +420,5 @@ void RunNetBionicTests() {
     nemc_test_net::TestRunnerHostnameAndLoopbackListenAccept<BionicTestEnv>();
     nemc_test_net::TestUdpSendtoRecvfromAndSkipLobbySafaiaIsolation<BionicTestEnv>();
     nemc_test_net::TestVirtualCaPathsAndDirectBridgePolish<BionicTestEnv>();
+    nemc_test_net::TestTracyEnvAndSocketPolicy<BionicTestEnv>();
 }

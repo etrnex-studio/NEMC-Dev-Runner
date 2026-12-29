@@ -5,6 +5,7 @@
 // nemc-size-exempt: Cohesive CLI routing, input context, script staging, and fast libm unit test suite.
 #include "nemc/byob/apk_asset_store.hpp"
 #include "nemc/common/device_profile.hpp"
+#include "nemc/common/host_thread_qos.hpp"
 #include "nemc/common/input_event.hpp"
 #include "nemc/common/launch_mode.hpp"
 #include "nemc/common/runtime_paths.hpp"
@@ -442,6 +443,71 @@ void TestDynamicCoreScalingAndFastLibm() {
 
 } // namespace
 
+void TestTracyCliFlagsAndThreadQos() {
+    auto ok = [](const std::vector<std::string_view>& a) {
+        auto r = ParseCliArgs(a);
+        EXPECT(r.ok());
+        return r.value();
+    };
+    const auto def = ok({"nemc-dev-runner", "dev.apk"});
+    EXPECT(!def.options.tracy.enabled && def.options.tracy.bind_host == "127.0.0.1" &&
+           def.options.tracy.port == 8086U && !def.options.tracy.allow_lan);
+
+    const auto bare = ok({"nemc-dev-runner", "dev.apk", "--tracy"});
+    EXPECT(bare.options.tracy.enabled && bare.options.tracy.bind_host == "127.0.0.1" &&
+           bare.options.tracy.port == 8086U && !bare.options.tracy.allow_lan);
+
+    const auto p_sp = ok({"nemc-dev-runner", "dev.apk", "--tracy", "9000"});
+    const auto p_eq = ok({"nemc-dev-runner", "dev.apk", "--tracy=9000"});
+    EXPECT(p_sp.options.tracy.enabled && p_sp.options.tracy.bind_host == "127.0.0.1" &&
+           p_sp.options.tracy.port == 9000U && !p_sp.options.tracy.allow_lan);
+    EXPECT(p_eq.options.tracy.enabled && p_eq.options.tracy.bind_host == "127.0.0.1" &&
+           p_eq.options.tracy.port == 9000U && !p_eq.options.tracy.allow_lan);
+
+    const auto any4 = ok({"nemc-dev-runner", "dev.apk", "--tracy", "0.0.0.0:8086"});
+    const auto any4_eq = ok({"nemc-dev-runner", "dev.apk", "--tracy=0.0.0.0:8086"});
+    EXPECT(any4.options.tracy.bind_host == "0.0.0.0" && any4.options.tracy.port == 8086U && any4.options.tracy.allow_lan);
+    EXPECT(any4_eq.options.tracy.bind_host == "0.0.0.0" && any4_eq.options.tracy.allow_lan);
+
+    const auto lan_ip = ok({"nemc-dev-runner", "dev.apk", "--tracy", "192.168.1.5"});
+    EXPECT(lan_ip.options.tracy.bind_host == "192.168.1.5" && lan_ip.options.tracy.port == 8086U &&
+           lan_ip.options.tracy.allow_lan && lan_ip.options.tracy.IsConcreteLanIp());
+
+    const auto lan_kw = ok({"nemc-dev-runner", "dev.apk", "--tracy", "lan"});
+    EXPECT(lan_kw.options.tracy.bind_host == "0.0.0.0" && lan_kw.options.tracy.port == 8086U && lan_kw.options.tracy.allow_lan);
+
+    const auto v6_lo = ok({"nemc-dev-runner", "dev.apk", "--tracy", "[::1]:8086"});
+    EXPECT(v6_lo.options.tracy.bind_host == "::1" && v6_lo.options.tracy.port == 8086U && !v6_lo.options.tracy.allow_lan);
+
+    const auto v6_any = ok({"nemc-dev-runner", "dev.apk", "--tracy", "[::]:8086"});
+    EXPECT(v6_any.options.tracy.bind_host == "::" && v6_any.options.tracy.port == 8086U && v6_any.options.tracy.allow_lan);
+
+    const auto v6_ula = ok({"nemc-dev-runner", "dev.apk", "--tracy", "[fd00::1]:9000"});
+    EXPECT(v6_ula.options.tracy.bind_host == "fd00::1" && v6_ula.options.tracy.port == 9000U && v6_ula.options.tracy.allow_lan);
+
+    // Bare --tracy MUST NOT swallow positional .apk path or following flags!
+    const auto lead_apk = ok({"nemc-dev-runner", "--tracy", "foo.apk"});
+    EXPECT(lead_apk.command == CliCommand::Run && lead_apk.options.apk_path == "foo.apk" &&
+           lead_apk.options.tracy.enabled && lead_apk.options.tracy.bind_host == "127.0.0.1" &&
+           lead_apk.options.tracy.port == 8086U && !lead_apk.options.tracy.allow_lan);
+    const auto run_lead_apk = ok({"nemc-dev-runner", "run", "--tracy", "foo.apk"});
+    EXPECT(run_lead_apk.options.apk_path == "foo.apk" && run_lead_apk.options.tracy.enabled);
+    const auto before_flag = ok({"nemc-dev-runner", "dev.apk", "--tracy", "--world", "dev_flat"});
+    EXPECT(before_flag.options.tracy.enabled && before_flag.options.enter_world_name == "dev_flat");
+
+    // Reject public IPs, out-of-range ports, and malformed specs.
+    for (const char* bad : {"8.8.8.8:8086", "8.8.8.8", "[2001:db8::1]:8086", "80", "1023", "65517", "65530",
+                            "0.0.0.0:80", "0.0.0.0:65530", "127.254.0.1:8086"}) {
+        EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--tracy", bad}).ok());
+    }
+    EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--tracy="}).ok());
+    EXPECT(!ParseCliArgs({"nemc-dev-runner", "dev.apk", "--tracy=foo.apk"}).ok());
+
+    // Tracy guest worker threads classify as BackgroundUtility QoS.
+    EXPECT(nemc::ClassifyGuestThreadTier("Tracy Profiler") == nemc::ThreadQosTier::BackgroundUtility);
+    EXPECT(nemc::ClassifyGuestThreadTier("Tracy DXT1") == nemc::ThreadQosTier::BackgroundUtility);
+}
+
 void RunUxInputCliTests() {
     TestDirectDefaultAndSmartCliModes();
     TestMinimalistWindowTitleFormatting();
@@ -449,5 +515,6 @@ void RunUxInputCliTests() {
     TestHybridMouseProtocolAndFlush();
     TestOfflineBattleUiAndRuntimeHookScripts();
     TestPlainPyAndSafaiaCliFlags();
+    TestTracyCliFlagsAndThreadQos();
     TestDynamicCoreScalingAndFastLibm();
 }
